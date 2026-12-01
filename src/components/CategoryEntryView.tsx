@@ -94,6 +94,8 @@ export type EntryStageKey = 'ministry' | 'dc' | 'uno' | 'ucf';
 
 interface CategoryEntryViewProps {
   db: AllocationDatabase;
+  controlledFy?: string;
+  onChangeFy?: (fy: string) => void;
   selectedCategory: AllocationCategory;
   lockedStage?: EntryStageKey | null;
   initialJump?: { memoNo: string; stage?: EntryStageKey } | null;
@@ -379,6 +381,8 @@ const STAGE_LABEL_MAP: Record<EntryStageKey, string> = {
 
 export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   db,
+  controlledFy,
+  onChangeFy,
   selectedCategory,
   lockedStage = null,
   initialJump = null,
@@ -426,10 +430,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   const [showLoadedMinistryInDC, setShowLoadedMinistryInDC] = useState(true);
   const fyOptions = useMemo(() => listFiscalYearOptions(db), [db]);
   const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
-  const [selectedFy, setSelectedFy] = useState<string>(() => getEffectiveDefaultFy(db.officer));
+  const [selectedFy, setSelectedFy] = useState<string>(() => controlledFy || getEffectiveDefaultFy(db.officer));
   useEffect(() => {
-    setSelectedFy(defaultFy);
-  }, [defaultFy]);
+    setSelectedFy(controlledFy || defaultFy);
+  }, [controlledFy, defaultFy]);
   const [activeStep, setActiveStep] = useState<StepKey>(() => {
     if (lockedStage === 'dc') return meta.requiresDC ? 'dc' : 'sub';
     if (lockedStage === 'uno' || lockedStage === 'ucf') return 'sub';
@@ -3373,7 +3377,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <select
               value={selectedFy}
-              onChange={(e) => setSelectedFy(e.target.value)}
+              onChange={(e) => {
+                setSelectedFy(e.target.value);
+                onChangeFy?.(e.target.value);
+              }}
               title="অর্থবছর অনুযায়ী রেকর্ড পৃথক করুন"
               aria-label="অর্থবছর নির্বাচন"
               className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-bold text-slate-800 cursor-pointer"

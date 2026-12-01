@@ -167,29 +167,36 @@ export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
     }
   };
 
+  const savePakkhikToArchiveOnly = (): boolean => {
+    const cleanMemo = memoNo.trim() || template.memoPrefix || 'পাক্ষিক';
+    onSaveReportMemo('lsd-pakkhik', cleanMemo, reportDate);
+    if (!onSaveArchive) return false;
+    const archiveInput = buildPakkhikArchiveInput({
+      template,
+      officer: db.officer,
+      lsdSettings,
+      memoNo: cleanMemo,
+      reportDate,
+      inspectionBookNo,
+      reportData,
+    });
+    const res = onSaveArchive(archiveInput);
+    if (!res.ok) {
+      setPdfStatus(res.error || 'পূর্ববর্তী পত্রে সংরক্ষণ করা যায়নি।');
+      return false;
+    }
+    setPdfStatus('পাক্ষিক প্রতিবেদন ও সারসংক্ষেপ স্থায়ীভাবে সংরক্ষিত হয়েছে!');
+    window.setTimeout(() => setPdfStatus(null), 4000);
+    return true;
+  };
+
   const handleFinalizeAndArchive = async () => {
     const cleanMemo = memoNo.trim();
     if (!cleanMemo) {
       setPdfStatus('চূড়ান্ত সেভ করতে অনুগ্রহ করে আগে স্মারক নম্বর লিখুন।');
       return;
     }
-    onSaveReportMemo('lsd-pakkhik', cleanMemo, reportDate);
-    if (onSaveArchive) {
-      const archiveInput = buildPakkhikArchiveInput({
-        template,
-        officer: db.officer,
-        lsdSettings,
-        memoNo: cleanMemo,
-        reportDate,
-        inspectionBookNo,
-        reportData,
-      });
-      const res = onSaveArchive(archiveInput);
-      if (!res.ok) {
-        setPdfStatus(res.error || 'পূর্ববর্তী পত্রে সংরক্ষণ করা যায়নি।');
-        return;
-      }
-    }
+    if (!savePakkhikToArchiveOnly() && onSaveArchive) return;
     await handleDownloadPdf('চূড়ান্ত স্মারকসহ পূর্ববর্তী পত্রে সেভ ও PDF তৈরি হচ্ছে...');
   };
 
@@ -241,15 +248,26 @@ export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
             </button>
 
             {onSaveArchive && (
-              <button
-                type="button"
-                disabled={isExportingPdf}
-                onClick={() => void handleFinalizeAndArchive()}
-                className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-[#E2136E] hover:bg-[#B80D58] disabled:opacity-60 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs cursor-pointer"
-              >
-                <Lock className="h-3.5 w-3.5" />
-                <span>চূড়ান্ত সেভ (স্মারকসহ) ও PDF ডাউনলোড</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={isExportingPdf}
+                  onClick={savePakkhikToArchiveOnly}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 px-3 py-1.5 text-xs font-bold text-emerald-800 cursor-pointer"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  <span>সারসংক্ষেপ সেভ</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isExportingPdf}
+                  onClick={() => void handleFinalizeAndArchive()}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-[#E2136E] hover:bg-[#B80D58] disabled:opacity-60 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs cursor-pointer"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  <span>চূড়ান্ত সেভ (স্মারকসহ) ও PDF ডাউনলোড</span>
+                </button>
+              </>
             )}
           </div>
         </div>

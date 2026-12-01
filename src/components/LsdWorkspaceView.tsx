@@ -12,6 +12,7 @@ import {
   ClipboardList,
   CloudUpload,
   Edit3,
+  Eye,
   FileText,
   Layers,
   Package,
@@ -19,6 +20,7 @@ import {
   RefreshCw,
   RotateCcw,
   Scale,
+  Search,
   Settings,
   ShoppingBag,
   Sparkles,
@@ -30,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CATEGORIES,
   DEFAULT_LSD_RECEIPT_SECTORS,
   DEFAULT_LSD_SETTINGS,
   REPORT_TEMPLATE_CATALOG,
@@ -48,11 +51,12 @@ import {
   type ReportTemplateId,
 } from '../types/allocation';
 import {
+  bnToEnDigits,
   formatBnDate,
   formatBnQty,
   getEffectiveDefaultFy,
   isDateInFiscalYear,
-  listFiscalYearOptions,
+  normDoNo,
   round3,
   toBnDigits,
   todayIsoDate,
@@ -86,6 +90,7 @@ interface LsdWorkspaceViewProps {
   db: AllocationDatabase;
   activeTab?: LsdTabKey;
   onChangeTab?: (tab: LsdTabKey) => void;
+  controlledFy?: string;
   sheetSyncState?: SheetSyncUiState;
   isSyncingSheets?: boolean;
   isGoogleSigningIn?: boolean;
@@ -117,6 +122,12 @@ interface LsdWorkspaceViewProps {
     deliveryDate: string,
     note?: string
   ) => ActionResult;
+  onRecordKhamalDirectDelivery?: (params: {
+    khamarId: string;
+    deliveryDate: string;
+    items: Array<{ doId: string; qty: number; bags: number }>;
+    note?: string;
+  }) => ActionResult;
   onRecordVInvoiceTransfer: (params: {
     vInvoiceNo: string;
     destinationCenter: string;
@@ -245,10 +256,52 @@ interface ReceiptDraftRow {
   comment: string;
 }
 
+function getDeliverySerialSortParts(del: LsdDeliveryItem): {
+  dType: 'do' | 'v-invoice' | 'crushing';
+  en: string;
+  numVal: number | null;
+} {
+  const dType = del.deliveryType || 'do';
+  const rawNo =
+    dType === 'v-invoice'
+      ? del.vInvoiceNo || del.doNo || ''
+      : dType === 'crushing'
+        ? ''
+        : del.doNo || '';
+  const en = bnToEnDigits(rawNo).trim();
+  const numMatch = en.match(/\d+/);
+  const numVal = numMatch ? Number(numMatch[0]) : null;
+  return {
+    dType,
+    en,
+    numVal: numVal !== null && Number.isFinite(numVal) ? numVal : null,
+  };
+}
+
+function compareDeliveriesByDoSerialDesc(a: LsdDeliveryItem, b: LsdDeliveryItem): number {
+  const pa = getDeliverySerialSortParts(a);
+  const pb = getDeliverySerialSortParts(b);
+
+  if (pa.numVal !== null && pb.numVal !== null) {
+    if (pb.numVal !== pa.numVal) return pb.numVal - pa.numVal;
+    const cmp = pb.en.localeCompare(pa.en, undefined, { numeric: true });
+    if (cmp !== 0) return cmp;
+  } else if (pa.numVal !== null && pb.numVal === null) {
+    return -1;
+  } else if (pa.numVal === null && pb.numVal !== null) {
+    return 1;
+  }
+
+  const dateCmp = (b.deliveryDate || '').localeCompare(a.deliveryDate || '');
+  if (dateCmp !== 0) return dateCmp;
+  return (b.createdAt || '').localeCompare(a.createdAt || '');
+}
+
 export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
   db,
   activeTab,
   onChangeTab,
+  controlledFy,
   sheetSyncState,
   isSyncingSheets,
   isGoogleSigningIn,
@@ -264,6 +317,7 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
   onDeleteKhamar,
   onAdjustShortfall,
   onRecordDelivery,
+  onRecordKhamalDirectDelivery,
   onRecordVInvoiceTransfer,
   onRecordPaddyCrushing,
   onUpdateDelivery,
@@ -293,17 +347,23 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
   const [internalTab, setInternalTab] = useState<LsdTabKey>('stock');
   const lsdTab = activeTab ?? internalTab;
   const setLsdTab = onChangeTab ?? setInternalTab;
+  const [pakkhikSubTab, setPakkhikSubTab] = useState<'report' | 'archives'>('report');
   const [editingPakkhikTpl, setEditingPakkhikTpl] = useState(false);
 
-  const fyOptions = useMemo(() => listFiscalYearOptions(db), [db]);
   const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
-  const [selectedFy, setSelectedFy] = useState<string>(() => getEffectiveDefaultFy(db.officer));
+  const [internalFy, setInternalFy] = useState<string>(() => controlledFy || getEffectiveDefaultFy(db.officer));
   useEffect(() => {
-    setSelectedFy(defaultFy);
-  }, [defaultFy]);
+    setInternalFy(controlledFy || defaultFy);
+  }, [controlledFy, defaultFy]);
+  const selectedFy = controlledFy ?? internalFy;
 
   useEffect(() => {
     setEditingPakkhikTpl(false);
+    if (lsdTab === 'archives') {
+      setPakkhikSubTab('archives');
+    } else if (lsdTab === 'pakkhik') {
+      setPakkhikSubTab('report');
+    }
   }, [lsdTab]);
 
   // Horizontal swipe pager for Receipt ⇄ Delivery
@@ -731,6 +791,20 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
   });
 
   // --- Delivery State (`বিতরণ`) ---
+  const [deliveryBasisTab, setDeliveryBasisTab] = useState<'do' | 'khamal'>('do');
+  const basisSwipeRef = useRef<{ x: number; y: number } | null>(null);
+  const [khamalFlowCommodityFilter, setKhamalFlowCommodityFilter] = useState<'ALL' | LsdCommodity>('ALL');
+  const [selectedDirectKhamarId, setSelectedDirectKhamarId] = useState<string>('');
+  const [directExpandedCategory, setDirectExpandedCategory] = useState<AllocationCategory | null>(null);
+  const [directDoSearch, setDirectDoSearch] = useState('');
+  const [directDoDrafts, setDirectDoDrafts] = useState<
+    Record<string, { checked: boolean; bags: string; qty: string }>
+  >({});
+  const [directTotalBagsInput, setDirectTotalBagsInput] = useState('');
+  const [directTotalBagsManual, setDirectTotalBagsManual] = useState(false);
+  const [directDeliveryDate, setDirectDeliveryDate] = useState(todayIsoDate());
+  const [directDeliveryNote, setDirectDeliveryNote] = useState('');
+
   const [deliveryCommodity, setDeliveryCommodity] = useState<LsdCommodity>('চাল');
   const [deliveryMode, setDeliveryMode] = useState<'do' | 'v-invoice' | 'crushing'>('do');
   const [deliveryStep, setDeliveryStep] = useState<'select-do' | 'select-khamar'>('select-do');
@@ -761,10 +835,19 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
     Record<string, { bags: string; qty: string }>
   >({});
 
-  // Delivery history filter & edit/revert state
+  // Delivery history filter, DO search, category filter, delivered khamal details & edit/revert state
   const [deliveryHistoryFilter, setDeliveryHistoryFilter] = useState<
     'ALL' | 'do' | 'v-invoice' | 'crushing'
   >('ALL');
+  const [deliveryHistorySearch, setDeliveryHistorySearch] = useState('');
+  const [deliveryHistoryCategoryFilter, setDeliveryHistoryCategoryFilter] = useState<string>('ALL');
+  const [deliveredKhamalFilterCommodity, setDeliveredKhamalFilterCommodity] = useState<
+    'ALL' | LsdCommodity
+  >('ALL');
+  const [detailKhamarId, setDetailKhamarId] = useState<string | null>(null);
+  const [confirmDetailDeleteDeliveryId, setConfirmDetailDeleteDeliveryId] = useState<string | null>(
+    null
+  );
   const [confirmRevertDeliveryId, setConfirmRevertDeliveryId] = useState<string | null>(null);
   const [editingDelivery, setEditingDelivery] = useState<LsdDeliveryItem | null>(null);
   const [editDeliveryDate, setEditDeliveryDate] = useState('');
@@ -1005,6 +1088,255 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
     }
   };
 
+  // --- Khamal-First Direct Delivery Derived Data & Handlers ---
+  const serialSortedInStockKhamals = useMemo(() => {
+    return balances
+      .filter(
+        (b) =>
+          (b.verifiedQty > 0.0005 || b.verifiedBags > 0) &&
+          (khamalFlowCommodityFilter === 'ALL' || b.khamar.commodity === khamalFlowCommodityFilter)
+      )
+      .slice()
+      .sort((a, b) => {
+        const pa = parseKhamalSerialAndCard(a.khamar);
+        const pb = parseKhamalSerialAndCard(b.khamar);
+        if (pa.serial !== null && pb.serial !== null && pa.serial !== pb.serial) {
+          return pa.serial - pb.serial;
+        }
+        if (pa.serial !== null && pb.serial === null) return -1;
+        if (pa.serial === null && pb.serial !== null) return 1;
+        const dateCmp = (a.khamar.receiptDate || '').localeCompare(b.khamar.receiptDate || '');
+        if (dateCmp !== 0) return dateCmp;
+        return bnToEnDigits(a.khamar.khamarNo).localeCompare(
+          bnToEnDigits(b.khamar.khamarNo),
+          undefined,
+          { numeric: true }
+        );
+      });
+  }, [balances, khamalFlowCommodityFilter]);
+
+  const selectedDirectKhamar = useMemo(
+    () => serialSortedInStockKhamals.find((b) => b.khamar.id === selectedDirectKhamarId) || null,
+    [serialSortedInStockKhamals, selectedDirectKhamarId]
+  );
+
+  useEffect(() => {
+    if (selectedDirectKhamarId && !selectedDirectKhamar) {
+      setSelectedDirectKhamarId('');
+      setDirectDoDrafts({});
+    }
+  }, [selectedDirectKhamarId, selectedDirectKhamar]);
+
+  const directKhamarCategoryGroups = useMemo(() => {
+    if (!selectedDirectKhamar || selectedDirectKhamar.khamar.commodity === 'ধান') return [];
+    const comm = selectedDirectKhamar.khamar.commodity;
+    const q = directDoSearch.trim().toLowerCase();
+    const qEn = bnToEnDigits(q);
+    const filteredDos = pendingDos.filter((p) => {
+      if (p.commodity !== comm) return false;
+      if (!q) return true;
+      const doNoEn = bnToEnDigits(p.doIssue.doNo || '').toLowerCase();
+      const hay = `${p.doIssue.doNo} ${doNoEn} ${p.doIssue.recipientName} ${p.doIssue.unionName || ''} ${p.doIssue.category}`.toLowerCase();
+      return hay.includes(q) || (qEn && hay.includes(qEn));
+    });
+
+    const groups = new Map<AllocationCategory, typeof filteredDos>();
+    for (const p of filteredDos) {
+      const list = groups.get(p.doIssue.category) || [];
+      list.push(p);
+      groups.set(p.doIssue.category, list);
+    }
+
+    const catOrderMap = new Map(CATEGORIES.map((c, idx) => [c.category, idx]));
+    return Array.from(groups.entries())
+      .sort(([a], [b]) => (catOrderMap.get(a) ?? 999) - (catOrderMap.get(b) ?? 999))
+      .map(([category, dos]) => ({
+        category,
+        dos: dos.slice().sort((a, b) => {
+          const na = Number(bnToEnDigits(a.doIssue.doNo).match(/\d+/)?.[0] || 0);
+          const nb = Number(bnToEnDigits(b.doIssue.doNo).match(/\d+/)?.[0] || 0);
+          if (na !== nb) return na - nb;
+          return (a.doIssue.issueDate || '').localeCompare(b.doIssue.issueDate || '');
+        }),
+        totalRemainingQty: round3(dos.reduce((s, d) => s + d.remainingQty, 0)),
+      }));
+  }, [selectedDirectKhamar, pendingDos, directDoSearch]);
+
+  const directSelectionSummary = useMemo(() => {
+    if (!selectedDirectKhamar) {
+      return {
+        count: 0,
+        perDoBagsSum: 0,
+        totalBags: 0,
+        totalQty: 0,
+        items: [] as Array<{ doId: string; qty: number; bags: number; hasManualBags: boolean }>,
+      };
+    }
+    const validIds = new Set(
+      pendingDos
+        .filter((p) => p.commodity === selectedDirectKhamar.khamar.commodity)
+        .map((p) => p.doIssue.id)
+    );
+    const items: Array<{ doId: string; qty: number; bags: number; hasManualBags: boolean }> = [];
+    let perDoBagsSum = 0;
+    let totalQty = 0;
+    for (const [doId, draft] of Object.entries(directDoDrafts)) {
+      if (!draft?.checked || !validIds.has(doId)) continue;
+      const qty = round3(Math.max(0, Number(bnToEnDigits(draft.qty)) || 0));
+      const rawBags = Number(bnToEnDigits(draft.bags)) || 0;
+      const bags = Math.max(0, Math.round(rawBags));
+      const hasManualBags = draft.bags.trim() !== '' && bags > 0;
+      if (qty > 0.0005) {
+        items.push({ doId, qty, bags, hasManualBags });
+        totalQty = round3(totalQty + qty);
+        perDoBagsSum += bags;
+      }
+    }
+    const effectiveTotalBags = directTotalBagsManual
+      ? Math.max(0, Math.round(Number(bnToEnDigits(directTotalBagsInput)) || 0))
+      : perDoBagsSum;
+    return {
+      count: items.length,
+      perDoBagsSum,
+      totalBags: effectiveTotalBags,
+      totalQty,
+      items,
+    };
+  }, [
+    selectedDirectKhamar,
+    directDoDrafts,
+    pendingDos,
+    directTotalBagsManual,
+    directTotalBagsInput,
+  ]);
+
+  const toggleDirectDoChecked = (doId: string, remainingQty: number) => {
+    setDirectDoDrafts((prev) => {
+      const cur = prev[doId];
+      if (cur?.checked) {
+        const next = { ...prev };
+        delete next[doId];
+        return next;
+      }
+      return {
+        ...prev,
+        [doId]: {
+          checked: true,
+          bags: cur?.bags || '',
+          qty: cur?.qty && Number(bnToEnDigits(cur.qty)) > 0 ? cur.qty : String(remainingQty),
+        },
+      };
+    });
+  };
+
+  const toggleDirectCategoryAll = (dos: typeof pendingDos) => {
+    const allChecked = dos.length > 0 && dos.every((d) => directDoDrafts[d.doIssue.id]?.checked);
+    setDirectDoDrafts((prev) => {
+      const next = { ...prev };
+      if (allChecked) {
+        for (const d of dos) delete next[d.doIssue.id];
+      } else {
+        for (const d of dos) {
+          const existing = next[d.doIssue.id];
+          next[d.doIssue.id] = {
+            checked: true,
+            bags: existing?.bags || '',
+            qty: existing?.qty && Number(bnToEnDigits(existing.qty)) > 0 ? existing.qty : String(d.remainingQty),
+          };
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleConfirmDirectKhamalDelivery = () => {
+    if (!selectedDirectKhamar || !onRecordKhamalDirectDelivery) {
+      showFeedback({ ok: false, error: 'খামালভিত্তিক বিতরণ সেভ হ্যান্ডলার প্রস্তুত নয়।' });
+      return;
+    }
+    if (directSelectionSummary.items.length === 0) {
+      showFeedback({ ok: false, error: 'অন্তত একটি ডিওতে টিক দিন এবং পরিমাণ নিশ্চিত করুন।' });
+      return;
+    }
+
+    const distributeBagsByQty = (
+      targetItems: Array<{ doId: string; qty: number }>,
+      totalToDistribute: number
+    ): Map<string, number> => {
+      const result = new Map<string, number>();
+      if (targetItems.length === 0 || totalToDistribute <= 0) {
+        for (const it of targetItems) result.set(it.doId, 0);
+        return result;
+      }
+      const sumQty = targetItems.reduce((s, it) => s + it.qty, 0);
+      if (sumQty <= 0) {
+        targetItems.forEach((it, idx) => result.set(it.doId, idx === 0 ? totalToDistribute : 0));
+        return result;
+      }
+      const exacts = targetItems.map((it) => {
+        const raw = (it.qty / sumQty) * totalToDistribute;
+        const floored = Math.floor(raw);
+        return { doId: it.doId, floored, rem: raw - floored };
+      });
+      let remaining = totalToDistribute - exacts.reduce((s, e) => s + e.floored, 0);
+      const ranked = [...exacts].sort((a, b) => b.rem - a.rem);
+      for (const r of ranked) {
+        if (remaining <= 0) break;
+        r.floored += 1;
+        remaining -= 1;
+      }
+      for (const e of exacts) result.set(e.doId, e.floored);
+      return result;
+    };
+
+    let finalItems: Array<{ doId: string; qty: number; bags: number }>;
+    if (!directTotalBagsManual) {
+      finalItems = directSelectionSummary.items.map((it) => ({
+        doId: it.doId,
+        qty: it.qty,
+        bags: it.bags,
+      }));
+    } else {
+      const targetTotalBags = Math.max(
+        0,
+        Math.round(Number(bnToEnDigits(directTotalBagsInput)) || 0)
+      );
+      const fixedItems = directSelectionSummary.items.filter((it) => it.hasManualBags);
+      const blankItems = directSelectionSummary.items.filter((it) => !it.hasManualBags);
+      const fixedSum = fixedItems.reduce((s, it) => s + it.bags, 0);
+
+      if (blankItems.length > 0 && fixedItems.length > 0 && targetTotalBags >= fixedSum) {
+        const distMap = distributeBagsByQty(blankItems, targetTotalBags - fixedSum);
+        finalItems = directSelectionSummary.items.map((it) => ({
+          doId: it.doId,
+          qty: it.qty,
+          bags: it.hasManualBags ? it.bags : distMap.get(it.doId) || 0,
+        }));
+      } else {
+        const distMap = distributeBagsByQty(directSelectionSummary.items, targetTotalBags);
+        finalItems = directSelectionSummary.items.map((it) => ({
+          doId: it.doId,
+          qty: it.qty,
+          bags: distMap.get(it.doId) || 0,
+        }));
+      }
+    }
+
+    const res = onRecordKhamalDirectDelivery({
+      khamarId: selectedDirectKhamar.khamar.id,
+      deliveryDate: directDeliveryDate,
+      items: finalItems,
+      note: directDeliveryNote,
+    });
+    showFeedback(res);
+    if (res.ok) {
+      setDirectDoDrafts({});
+      setDirectTotalBagsInput('');
+      setDirectTotalBagsManual(false);
+      setDirectDeliveryNote('');
+    }
+  };
+
   const toggleVInvoiceKhamar = (b: KhamarBalanceView) => {
     setVInvoiceSelected((prev) => {
       if (prev[b.khamar.id]) {
@@ -1242,20 +1574,6 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
           <span>
             খালি বস্তা: <strong className="text-indigo-700">{toBnDigits(emptyBagTotals.total)}</strong> টি
           </span>
-          <button
-            type="button"
-            onClick={() => setLsdTab(lsdTab === 'archives' ? 'stock' : 'archives')}
-            className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-bold cursor-pointer transition-colors ${
-              lsdTab === 'archives'
-                ? 'border-[#E2136E] bg-[#E2136E] text-white'
-                : 'border-rose-200 bg-rose-50 text-[#E2136E] hover:bg-rose-100'
-            }`}
-          >
-            <FileText className="h-3.5 w-3.5" />
-            <span>
-              পূর্ববর্তী পত্র ({toBnDigits((db.officialArchives || []).filter((d) => d.module === 'lsd').length)})
-            </span>
-          </button>
         </div>
       </div>
 
@@ -1376,7 +1694,7 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
       {/* TAB 1: মজুদ ও বিতরণ (Swipeable প্রাপ্তি ⇄ বিতরণ) */}
       {lsdTab === 'stock' && (
         <div className="space-y-4">
-          {/* Sub-tab Switcher: প্রাপ্তি ⇄ বিতরণ + অর্থবছর */}
+          {/* Sub-tab Switcher: প্রাপ্তি ⇄ বিতরণ */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="grid grid-cols-2 gap-2 rounded-2xl bg-slate-100 p-1.5 w-full max-w-md">
               <button
@@ -1409,19 +1727,6 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                 )}
               </button>
             </div>
-            <select
-              value={selectedFy}
-              onChange={(e) => setSelectedFy(e.target.value)}
-              title="অর্থবছর অনুযায়ী রেকর্ড পৃথক করুন"
-              className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
-            >
-              <option value="ALL">সকল অর্থবছর</option>
-              {fyOptions.map((fy) => (
-                <option key={fy} value={fy}>
-                  {fy}
-                </option>
-              ))}
-            </select>
           </div>
 
           {/* Horizontal Swipe Pager */}
@@ -2374,8 +2679,634 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
               )}
             </div>
 
-            {/* PAGE 1: বিতরণ (Commodity Sub-menu: চাল · ধান · গম -> DO / অন্য কেন্দ্রে প্রেরণ / ধান ক্রাশিং) */}
-            <div className="w-full shrink-0 snap-center snap-always space-y-5 pl-0.5">
+            {/* PAGE 1: বিতরণ (ডিও ভিত্তিক ⇄ খামাল ভিত্তিক) */}
+            <div
+              className={`w-full shrink-0 snap-center snap-always space-y-5 pl-0.5 ${
+                deliveryBasisTab === 'khamal' ? 'touch-pan-y' : ''
+              }`}
+              onTouchStart={(e) => {
+                if (e.touches.length !== 1) return;
+                basisSwipeRef.current = {
+                  x: e.touches[0].clientX,
+                  y: e.touches[0].clientY,
+                };
+              }}
+              onTouchEnd={(e) => {
+                const start = basisSwipeRef.current;
+                basisSwipeRef.current = null;
+                if (!start || e.changedTouches.length !== 1) return;
+                const dx = e.changedTouches[0].clientX - start.x;
+                const dy = e.changedTouches[0].clientY - start.y;
+                if (Math.abs(dx) < 52 || Math.abs(dy) > Math.abs(dx) * 0.75) return;
+                if (dx < 0 && deliveryBasisTab === 'do') {
+                  setDeliveryBasisTab('khamal');
+                } else if (dx > 0 && deliveryBasisTab === 'khamal') {
+                  e.stopPropagation();
+                  setDeliveryBasisTab('do');
+                }
+              }}
+            >
+              {/* Delivery Mode Toggle: ডিও ভিত্তিক ⇄ খামাল ভিত্তিক */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-slate-100 p-1 w-full max-w-sm">
+                  <button
+                    type="button"
+                    onClick={() => setDeliveryBasisTab('do')}
+                    className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                      deliveryBasisTab === 'do'
+                        ? 'bg-white text-[#E2136E] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <ClipboardList className="h-3.5 w-3.5" />
+                    <span>ডিও ভিত্তিক</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeliveryBasisTab('khamal')}
+                    className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                      deliveryBasisTab === 'khamal'
+                        ? 'bg-white text-[#E2136E] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Warehouse className="h-3.5 w-3.5" />
+                    <span>খামাল ভিত্তিক</span>
+                  </button>
+                </div>
+                <span className="text-[11px] font-semibold text-slate-500">
+                  বামে/ডানে স্লাইড করেও পরিবর্তন করা যায়
+                </span>
+              </div>
+
+              {deliveryBasisTab === 'khamal' ? (
+                <div className="space-y-4">
+                  {!selectedDirectKhamar ? (
+                    /* STEP 1: Running Khamals Grid (Hides completely once a Khamal is selected) */
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs sm:text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                          <Warehouse className="h-4 w-4 text-[#E2136E]" />
+                          <span>মজুদকৃত খামালসমূহ (ক্রমিক অনুযায়ী)</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(['ALL', 'চাল', 'গম', 'ধান'] as const).map((comm) => (
+                            <button
+                              key={`kf-${comm}`}
+                              type="button"
+                              onClick={() => setKhamalFlowCommodityFilter(comm)}
+                              className={`min-h-[32px] rounded-xl border px-2.5 py-1 text-[11px] font-bold cursor-pointer transition-colors ${
+                                khamalFlowCommodityFilter === comm
+                                  ? 'border-[#E2136E] bg-[#E2136E] text-white'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              {comm === 'ALL' ? 'সকল' : comm}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {serialSortedInStockKhamals.length === 0 ? (
+                        <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/50 py-8 text-center text-xs text-slate-500">
+                          মজুদে কোনো সক্রিয় খামাল পাওয়া যায়নি। প্রথমে «প্রাপ্তি» থেকে খামাল এন্ট্রি করুন।
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                          {serialSortedInStockKhamals.map((b) => (
+                            <button
+                              key={`kf-card-${b.khamar.id}`}
+                              type="button"
+                              onClick={() => {
+                                setSelectedDirectKhamarId(b.khamar.id);
+                                setDirectExpandedCategory(null);
+                                setDirectDoDrafts({});
+                                setDirectDoSearch('');
+                                setDirectTotalBagsInput('');
+                                setDirectTotalBagsManual(false);
+                              }}
+                              className="rounded-2xl border border-slate-200 bg-white hover:border-[#E2136E] hover:bg-rose-50/50 p-3 text-left space-y-1 transition-all cursor-pointer"
+                            >
+                              <div className="flex items-start justify-between gap-1">
+                                <span className="text-xs sm:text-sm font-bold text-slate-900 break-words leading-snug">
+                                  {toBnDigits(b.khamar.khamarNo)}
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+                                    b.khamar.commodity === 'চাল'
+                                      ? 'bg-rose-100 text-[#E2136E]'
+                                      : b.khamar.commodity === 'গম'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  {b.khamar.commodity}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">
+                                গোডাউন {toBnDigits(b.khamar.godownNo)} · {b.khamar.sectorName}
+                              </div>
+                              <div className="pt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-bold tabular-nums">
+                                <span className="text-slate-900">{formatBnQty(b.verifiedQty)} মে.টন</span>
+                                <span className="text-slate-300">·</span>
+                                <span className="text-indigo-700">{toBnDigits(b.verifiedBags)} বস্তা</span>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    /* STEP 2: Dedicated Selected-Khamal Page (Selected Khamal as Top Heading, Other Running Khamals Hidden) */
+                    <div className="space-y-4">
+                      {/* Back + Selected Khamal Heading Banner */}
+                      <div className="rounded-2xl border border-rose-200 bg-rose-50/40 p-3.5 sm:p-4 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDirectKhamarId('');
+                              setDirectExpandedCategory(null);
+                              setDirectDoDrafts({});
+                              setDirectTotalBagsInput('');
+                              setDirectTotalBagsManual(false);
+                            }}
+                            className="min-h-[36px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
+                          >
+                            <ArrowLeft className="h-3.5 w-3.5 text-[#E2136E]" />
+                            <span>সব খামালে ফিরুন</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => openShortfallModal(selectedDirectKhamar)}
+                            className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 px-3 py-1.5 text-[11px] font-bold text-amber-900 cursor-pointer"
+                          >
+                            <Scale className="h-3.5 w-3.5" />
+                            <span>ঘাটতি এডজাস্ট</span>
+                          </button>
+                        </div>
+
+                        <div className="pt-1 border-t border-rose-200/70 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-sm sm:text-base font-bold text-slate-900 flex flex-wrap items-center gap-1.5">
+                              <Warehouse className="h-4 w-4 text-[#E2136E] shrink-0" />
+                              <span>খামাল {toBnDigits(selectedDirectKhamar.khamar.khamarNo)}</span>
+                              <span className="text-xs font-semibold text-slate-600">
+                                ({selectedDirectKhamar.khamar.commodity} · গোডাউন {toBnDigits(selectedDirectKhamar.khamar.godownNo)} · {selectedDirectKhamar.khamar.sectorName})
+                              </span>
+                            </h3>
+                          </div>
+                          <div className="text-xs sm:text-sm font-bold text-slate-800 tabular-nums">
+                            মজুদ:{' '}
+                            <span className="text-[#E2136E]">
+                              {formatBnQty(selectedDirectKhamar.verifiedQty)} মে.টন
+                            </span>{' '}
+                            ·{' '}
+                            <span className="text-indigo-700">
+                              {toBnDigits(selectedDirectKhamar.verifiedBags)} বস্তা
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {selectedDirectKhamar.khamar.commodity === 'ধান' ? (
+                        <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 space-y-2.5 text-xs">
+                          <div className="font-bold text-amber-950">
+                            ধানের খামাল সরাসরি ক্রাশিং (মিল) বা অন্য কেন্দ্রে প্রেরণ করা হয়।
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeliveryBasisTab('do');
+                                switchDeliveryCommodity('ধান');
+                                setDeliveryMode('crushing');
+                              }}
+                              className="min-h-[38px] inline-flex items-center gap-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 px-3.5 py-1.5 font-bold text-white cursor-pointer"
+                            >
+                              <Building2 className="h-3.5 w-3.5" />
+                              <span>ধান ক্রাশিংয়ে যান</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeliveryBasisTab('do');
+                                switchDeliveryCommodity('ধান');
+                                setDeliveryMode('v-invoice');
+                              }}
+                              className="min-h-[38px] inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-white hover:bg-rose-50 px-3.5 py-1.5 font-bold text-[#E2136E] cursor-pointer"
+                            >
+                              <Truck className="h-3.5 w-3.5" />
+                              <span>অন্য কেন্দ্রে প্রেরণ (ভি ইনভয়েস)</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (() => {
+                        const comm = selectedDirectKhamar.khamar.commodity;
+                        const allCommPending = pendingDos.filter((p) => p.commodity === comm);
+                        const allCommCategories = categorySummaries.filter((cs) => cs.commodity === comm);
+                        const allSelected =
+                          allCommPending.length > 0 &&
+                          allCommPending.every((p) => Boolean(directDoDrafts[p.doIssue.id]?.checked));
+                        const expandedGrp = directExpandedCategory
+                          ? directKhamarCategoryGroups.find(
+                              (g) => g.category === directExpandedCategory
+                            ) || null
+                          : null;
+
+                        return (
+                          <div className="space-y-4">
+                            {/* Top Bar: Header + Select All + Search */}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="text-xs sm:text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                                <ClipboardList className="h-4 w-4 text-[#E2136E]" />
+                                <span>
+                                  {comm} বিতরণ খাত (অপেক্ষমাণ ডিও: {toBnDigits(allCommPending.length)}টি)
+                                </span>
+                              </div>
+                              {allCommPending.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleDirectCategoryAll(allCommPending)}
+                                  className="min-h-[36px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
+                                >
+                                  {allSelected ? 'সব নির্বাচন বাতিল' : 'সব ডিও খাত নির্বাচন'}
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Circular Category Icons (Matching ডিও ভিত্তিক UI) */}
+                            {allCommCategories.length > 0 && (
+                              <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-5 gap-y-4 gap-x-2.5 pt-1">
+                                {allCommCategories.map((cs) => {
+                                  const catSelectedCount = cs.dos.filter(
+                                    (d) => Boolean(directDoDrafts[d.doIssue.id]?.checked)
+                                  ).length;
+                                  const isAllCatSelected = catSelectedCount === cs.dos.length;
+                                  const isPartialCatSelected =
+                                    catSelectedCount > 0 && !isAllCatSelected;
+                                  const isExpanded = directExpandedCategory === cs.category;
+
+                                  return (
+                                    <div
+                                      key={`dk-cat-${cs.category}`}
+                                      className="flex flex-col items-center text-center gap-1.5 p-1.5 rounded-2xl hover:bg-rose-50/50 transition-colors"
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDirectCategoryAll(cs.dos)}
+                                        className="group flex flex-col items-center text-center gap-1.5 cursor-pointer w-full"
+                                      >
+                                        <div className="relative inline-flex items-center justify-center">
+                                          <span
+                                            className={`h-14 w-14 sm:h-16 sm:w-16 rounded-full border bg-rose-50 border-rose-200 text-[#E2136E] flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform ${
+                                              isAllCatSelected
+                                                ? 'ring-2 ring-[#E2136E] ring-offset-2'
+                                                : isPartialCatSelected
+                                                  ? 'ring-2 ring-amber-500 ring-offset-2'
+                                                  : ''
+                                            }`}
+                                          >
+                                            <Wheat className="h-6 w-6 sm:h-7 sm:w-7" />
+                                          </span>
+                                          <span className="absolute -top-2 left-1/2 -translate-x-1/2 inline-flex items-center rounded-full bg-amber-500 text-white border border-white shadow-xs px-2 py-0.5 text-[10px] font-bold leading-none whitespace-nowrap tabular-nums z-10">
+                                            {toBnDigits(cs.doCount)} ডিও
+                                          </span>
+                                          {isAllCatSelected && (
+                                            <span className="absolute -bottom-0.5 -right-0.5 h-5 w-5 rounded-full bg-[#E2136E] text-white border-2 border-white shadow-xs inline-flex items-center justify-center z-10">
+                                              <Check className="h-3 w-3" />
+                                            </span>
+                                          )}
+                                        </div>
+                                        <span className="text-xs font-bold text-slate-900 leading-snug line-clamp-2">
+                                          {cs.category}
+                                        </span>
+                                        <span className="text-[10.5px] font-semibold text-slate-600 tabular-nums leading-tight">
+                                          {formatBnQty(cs.totalRemainingQty)} মে.টন
+                                        </span>
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setDirectExpandedCategory(isExpanded ? null : cs.category)
+                                        }
+                                        className="min-h-[28px] rounded-full border border-slate-200 bg-white hover:border-[#E2136E] hover:text-[#E2136E] px-2.5 py-0.5 text-[10.5px] font-bold text-slate-700 cursor-pointer transition-colors"
+                                      >
+                                        {isExpanded ? 'বন্ধ করুন' : 'ডিও বাছাই'}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* Search Pending DOs */}
+                            <div className="relative">
+                              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                              <input
+                                type="text"
+                                value={directDoSearch}
+                                onChange={(e) => setDirectDoSearch(e.target.value)}
+                                placeholder="ডিও নং, খাত বা প্রাপকের নাম লিখে খুঁজুন..."
+                                className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white pl-8 pr-8 py-1.5 text-xs font-semibold focus:outline-none focus:border-[#E2136E]"
+                              />
+                              {directDoSearch && (
+                                <button
+                                  type="button"
+                                  onClick={() => setDirectDoSearch('')}
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+
+                            {/* DO Checklist (Shows selected category OR search results OR all pending categories) */}
+                            {directKhamarCategoryGroups.length === 0 ? (
+                              <div className="rounded-xl border border-dashed border-slate-300 bg-white py-6 text-center text-xs text-slate-500">
+                                {comm} পণ্যের জন্য কোনো অপেক্ষমাণ ডিও পাওয়া যায়নি।
+                              </div>
+                            ) : (
+                              <div className="space-y-3">
+                                {(directDoSearch.trim()
+                                  ? directKhamarCategoryGroups
+                                  : expandedGrp
+                                    ? [expandedGrp]
+                                    : directKhamarCategoryGroups
+                                ).map((grp) => {
+                                  const allChecked =
+                                    grp.dos.length > 0 &&
+                                    grp.dos.every((d) => directDoDrafts[d.doIssue.id]?.checked);
+                                  return (
+                                    <div
+                                      key={`kgrp-${grp.category}`}
+                                      className="rounded-2xl border border-slate-200 bg-white overflow-hidden"
+                                    >
+                                      <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-3 py-2 border-b border-slate-200">
+                                        <div className="text-xs font-bold text-slate-900">
+                                          {grp.category}{' '}
+                                          <span className="text-[11px] font-semibold text-slate-500 tabular-nums">
+                                            ({toBnDigits(grp.dos.length)}টি ডিও · {formatBnQty(grp.totalRemainingQty)} মে.টন)
+                                          </span>
+                                        </div>
+                                        <div className="flex items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => toggleDirectCategoryAll(grp.dos)}
+                                            className="min-h-[28px] rounded-lg border border-slate-300 bg-white hover:bg-slate-100 px-2.5 py-0.5 text-[11px] font-bold text-slate-700 cursor-pointer"
+                                          >
+                                            {allChecked ? 'সব বাতিল' : 'সব টিক দিন'}
+                                          </button>
+                                          {expandedGrp && !directDoSearch.trim() && (
+                                            <button
+                                              type="button"
+                                              onClick={() => setDirectExpandedCategory(null)}
+                                              className="p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                                              title="সব খাত দেখুন"
+                                            >
+                                              <X className="h-4 w-4" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+                                        {grp.dos.map((item) => {
+                                          const draft = directDoDrafts[item.doIssue.id];
+                                          const isChecked = Boolean(draft?.checked);
+                                          return (
+                                            <div
+                                              key={`kdo-${item.doIssue.id}`}
+                                              className={`px-3 py-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs transition-colors ${
+                                                isChecked ? 'bg-rose-50/50' : 'bg-white'
+                                              }`}
+                                            >
+                                              <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                                                <input
+                                                  type="checkbox"
+                                                  checked={isChecked}
+                                                  onChange={() =>
+                                                    toggleDirectDoChecked(
+                                                      item.doIssue.id,
+                                                      item.remainingQty
+                                                    )
+                                                  }
+                                                  className="h-4 w-4 accent-[#E2136E] shrink-0 cursor-pointer"
+                                                />
+                                                <div className="min-w-0">
+                                                  <div className="font-bold text-slate-900 leading-snug">
+                                                    ডিও নং {toBnDigits(item.doIssue.doNo)} · {item.doIssue.recipientName}
+                                                  </div>
+                                                  <div className="text-[10.5px] text-slate-500">
+                                                    {formatBnDate(item.doIssue.issueDate)}
+                                                    {item.doIssue.unionName ? ` · ${item.doIssue.unionName}` : ''}
+                                                  </div>
+                                                </div>
+                                              </label>
+
+                                              <div className="flex items-center gap-2 shrink-0 ml-6 sm:ml-0">
+                                                <div>
+                                                  <label className="block text-[9.5px] font-bold text-slate-500 mb-0.5 text-center">
+                                                    বস্তা (ঐচ্ছিক)
+                                                  </label>
+                                                  <input
+                                                    type="number"
+                                                    min="0"
+                                                    placeholder="বস্তা"
+                                                    value={draft?.bags ?? ''}
+                                                    onChange={(e) => {
+                                                      const val = e.target.value;
+                                                      setDirectTotalBagsManual(false);
+                                                      setDirectDoDrafts((prev) => {
+                                                        const cur = prev[item.doIssue.id];
+                                                        const autoCheck =
+                                                          (Number(bnToEnDigits(val)) || 0) > 0 ||
+                                                          Boolean(cur?.checked);
+                                                        return {
+                                                          ...prev,
+                                                          [item.doIssue.id]: {
+                                                            checked: autoCheck,
+                                                            bags: val,
+                                                            qty:
+                                                              cur?.qty && Number(bnToEnDigits(cur.qty)) > 0
+                                                                ? cur.qty
+                                                                : String(item.remainingQty),
+                                                          },
+                                                        };
+                                                      });
+                                                    }}
+                                                    className="w-20 min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-bold text-center tabular-nums focus:outline-none focus:border-[#E2136E]"
+                                                  />
+                                                </div>
+
+                                                <div>
+                                                  <label className="block text-[9.5px] font-bold text-slate-500 mb-0.5 text-right">
+                                                    পরিমাণ ({formatBnQty(item.remainingQty)} মে.টন)
+                                                  </label>
+                                                  <input
+                                                    type="number"
+                                                    step="0.001"
+                                                    min="0"
+                                                    max={item.remainingQty}
+                                                    placeholder={String(item.remainingQty)}
+                                                    value={
+                                                      isChecked
+                                                        ? (draft?.qty ?? String(item.remainingQty))
+                                                        : ''
+                                                    }
+                                                    onChange={(e) => {
+                                                      const val = e.target.value;
+                                                      setDirectDoDrafts((prev) => ({
+                                                        ...prev,
+                                                        [item.doIssue.id]: {
+                                                          checked:
+                                                            (Number(bnToEnDigits(val)) || 0) > 0,
+                                                          bags: prev[item.doIssue.id]?.bags || '',
+                                                          qty: val,
+                                                        },
+                                                      }));
+                                                    }}
+                                                    className={`w-24 min-h-[34px] rounded-lg border px-2 py-1 text-xs font-bold text-right tabular-nums focus:outline-none focus:border-[#E2136E] ${
+                                                      isChecked
+                                                        ? 'border-[#E2136E] bg-white text-[#E2136E]'
+                                                        : 'border-slate-200 bg-slate-50 text-slate-500'
+                                                    }`}
+                                                  />
+                                                </div>
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* Bottom Two Fields: Total Qty (Auto-sum) + Total Bags (Editable) & Save Bar */}
+                            {(() => {
+                              const remQty = round3(
+                                selectedDirectKhamar.verifiedQty - directSelectionSummary.totalQty
+                              );
+                              const remBags =
+                                selectedDirectKhamar.verifiedBags - directSelectionSummary.totalBags;
+                              const overQty = remQty < -0.0005;
+                              const overBags = remBags < 0;
+                              const totalBagsDisplay = directTotalBagsManual
+                                ? directTotalBagsInput
+                                : directSelectionSummary.perDoBagsSum > 0
+                                  ? String(directSelectionSummary.perDoBagsSum)
+                                  : '';
+                              return (
+                                <div className="rounded-2xl border border-rose-200 bg-white p-3.5 sm:p-4 space-y-3 shadow-xs">
+                                  {/* Two Side-by-Side Total Fields */}
+                                  <div className="grid grid-cols-2 gap-3">
+                                    <div>
+                                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                        মোট পরিমাণ (মে.টন) · ({toBnDigits(directSelectionSummary.count)}টি ডিও)
+                                      </label>
+                                      <div className="w-full min-h-[42px] rounded-xl border border-rose-200 bg-rose-50/50 px-3 py-2 text-sm font-bold text-[#E2136E] tabular-nums flex items-center justify-between">
+                                        <span>{formatBnQty(directSelectionSummary.totalQty)}</span>
+                                        <span className="text-[11px] font-semibold text-slate-500">মে.টন</span>
+                                      </div>
+                                    </div>
+
+                                    <div>
+                                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                        মোট বস্তার সংখ্যা (টি)
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        max={selectedDirectKhamar.verifiedBags}
+                                        placeholder="মোট বস্তা লিখুন..."
+                                        value={totalBagsDisplay}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          if (val === '') {
+                                            setDirectTotalBagsManual(false);
+                                            setDirectTotalBagsInput('');
+                                          } else {
+                                            setDirectTotalBagsManual(true);
+                                            setDirectTotalBagsInput(val);
+                                          }
+                                        }}
+                                        className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold text-indigo-700 tabular-nums focus:outline-none focus:border-[#E2136E]"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                                    <div>
+                                      <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                                        বিতরণের তারিখ
+                                      </label>
+                                      <input
+                                        type="date"
+                                        value={directDeliveryDate}
+                                        onChange={(e) => setDirectDeliveryDate(e.target.value)}
+                                        className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 font-semibold"
+                                      />
+                                    </div>
+                                    <div className="sm:col-span-2">
+                                      <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                                        মন্তব্য (ঐচ্ছিক)
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={directDeliveryNote}
+                                        onChange={(e) => setDirectDeliveryNote(e.target.value)}
+                                        placeholder="খামাল ভিত্তিক বিতরণ নোট..."
+                                        className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-3 py-1.5"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  {(overQty || overBags) && (
+                                    <div className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-[11px] font-bold text-rose-900 flex items-center gap-1.5">
+                                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                                      <span>
+                                        খামালের অবশিষ্ট মজুদের ({formatBnQty(selectedDirectKhamar.verifiedQty)} মে.টন /{' '}
+                                        {toBnDigits(selectedDirectKhamar.verifiedBags)} বস্তা) চেয়ে বেশি বিতরণ নির্বাচন করা হয়েছে।
+                                      </span>
+                                    </div>
+                                  )}
+
+                                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                                    <div
+                                      className={`text-[11px] sm:text-xs font-bold tabular-nums ${
+                                        overQty || overBags ? 'text-rose-700' : 'text-slate-700'
+                                      }`}
+                                    >
+                                      খামালে অবশিষ্ট থাকবে: {formatBnQty(remQty)} মে.টন ({toBnDigits(remBags)} বস্তা)
+                                    </div>
+
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        directSelectionSummary.count === 0 || overQty || overBags
+                                      }
+                                      onClick={handleConfirmDirectKhamalDelivery}
+                                      className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-[#E2136E] hover:bg-[#B80D58] disabled:opacity-50 px-5 py-2 text-xs sm:text-sm font-bold text-white shadow-xs cursor-pointer"
+                                    >
+                                      <CheckCircle2 className="h-4 w-4" />
+                                      <span>বিতরণ নিশ্চিত করুন</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
               {/* Commodity Sub-Menu inside বিতরণ (Upazila-style Circular Icons: চাল · ধান · গম) */}
               <div className="grid grid-cols-3 gap-2.5 max-w-md pt-1">
                 {(
@@ -3140,7 +4071,7 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                           })}
                       </div>
                       {(() => {
-                        const catDeliveredList = [...deliveries]
+                        const catDeliveredList = deliveries
                           .filter(
                             (del) =>
                               (del.deliveryType || 'do') === 'do' &&
@@ -3149,7 +4080,7 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                               (selectedFy === 'ALL' ||
                                 isDateInFiscalYear(del.deliveryDate, selectedFy, db.officer))
                           )
-                          .reverse();
+                          .sort(compareDeliveriesByDoSerialDesc);
                         if (catDeliveredList.length === 0) return null;
                         return (
                           <div className="pt-2 border-t border-slate-200 space-y-1.5">
@@ -3377,174 +4308,515 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                   )}
                 </div>
               )}
+                </>
+              )}
 
-              {/* Recent LSD Delivery History */}
-              <div className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 space-y-2.5">
+              {/* Delivered DOs & Deliveries Table (Shown ONLY under ডিও ভিত্তিক) */}
+              {deliveryBasisTab === 'do' && (() => {
+                const fyTypeDeliveries = deliveries.filter((del) => {
+                  const dType = del.deliveryType || 'do';
+                  if (deliveryHistoryFilter !== 'ALL' && dType !== deliveryHistoryFilter) {
+                    return false;
+                  }
+                  if (
+                    selectedFy !== 'ALL' &&
+                    !isDateInFiscalYear(del.deliveryDate, selectedFy, db.officer)
+                  ) {
+                    return false;
+                  }
+                  return true;
+                });
+
+                const getDeliveryCategoryLabel = (del: LsdDeliveryItem) => {
+                  const dType = del.deliveryType || 'do';
+                  if (del.category?.trim()) return del.category.trim();
+                  if (dType === 'v-invoice') return 'অন্য কেন্দ্রে প্রেরণ';
+                  if (dType === 'crushing') return 'ধান ক্রাশিং';
+                  return 'অন্যান্য';
+                };
+
+                const categoryCountMap = new Map<string, number>();
+                for (const del of fyTypeDeliveries) {
+                  const cLabel = getDeliveryCategoryLabel(del);
+                  categoryCountMap.set(cLabel, (categoryCountMap.get(cLabel) || 0) + 1);
+                }
+
+                const standardCatNames: string[] = CATEGORIES.map((c) => c.category);
+                const orderedCategoryNames: string[] = [
+                  ...standardCatNames.filter((name) => categoryCountMap.has(name)),
+                  ...Array.from(categoryCountMap.keys()).filter(
+                    (name) => !(standardCatNames as readonly string[]).includes(name)
+                  ),
+                ];
+
+                const qRaw = deliveryHistorySearch.trim().toLowerCase();
+                const qEn = bnToEnDigits(qRaw);
+                const qDo = normDoNo(deliveryHistorySearch);
+
+                const filteredDeliveries = fyTypeDeliveries
+                  .filter((del) => {
+                    const catLabel = getDeliveryCategoryLabel(del);
+                    if (
+                      deliveryHistoryCategoryFilter !== 'ALL' &&
+                      catLabel !== deliveryHistoryCategoryFilter
+                    ) {
+                      return false;
+                    }
+                    if (!qRaw) return true;
+                    const dNo = del.doNo || '';
+                    const vNo = del.vInvoiceNo || '';
+                    return (
+                      dNo.toLowerCase().includes(qRaw) ||
+                      bnToEnDigits(dNo).toLowerCase().includes(qEn) ||
+                      toBnDigits(dNo).toLowerCase().includes(qRaw) ||
+                      (Boolean(qDo) && normDoNo(dNo).includes(qDo)) ||
+                      vNo.toLowerCase().includes(qRaw) ||
+                      bnToEnDigits(vNo).toLowerCase().includes(qEn) ||
+                      (Boolean(qDo) && normDoNo(vNo).includes(qDo)) ||
+                      (del.recipientName || '').toLowerCase().includes(qRaw) ||
+                      (del.destinationCenter || '').toLowerCase().includes(qRaw) ||
+                      (del.millName || '').toLowerCase().includes(qRaw) ||
+                      catLabel.toLowerCase().includes(qRaw)
+                    );
+                  })
+                  .sort(compareDeliveriesByDoSerialDesc);
+
+                const hasActiveHistoryFilter =
+                  deliveryHistoryFilter !== 'ALL' ||
+                  deliveryHistoryCategoryFilter !== 'ALL' ||
+                  deliveryHistorySearch.trim().length > 0;
+
+                const doById = new Map(db.doIssues.map((d) => [d.id, d]));
+
+                return (
+                  <div className="rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs sm:text-sm font-bold text-slate-900">
+                        বিতরণকৃত ডিও ও প্রেরণ তালিকা ({toBnDigits(filteredDeliveries.length)}টি)
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {(
+                          [
+                            { key: 'ALL', label: 'সকল' },
+                            { key: 'do', label: 'ডিও' },
+                            { key: 'v-invoice', label: 'অন্য কেন্দ্রে প্রেরণ' },
+                            { key: 'crushing', label: 'ধান ক্রাশিং' },
+                          ] as const
+                        ).map((f) => (
+                          <button
+                            key={f.key}
+                            type="button"
+                            onClick={() => {
+                              setDeliveryHistoryFilter(f.key);
+                              if (f.key === 'v-invoice' || f.key === 'crushing') {
+                                setDeliveryHistoryCategoryFilter('ALL');
+                              }
+                            }}
+                            className={`min-h-[30px] rounded-lg px-2 py-1 text-[10.5px] sm:text-[11px] font-bold border cursor-pointer ${
+                              deliveryHistoryFilter === f.key
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Search by DO Number + Category-wise Filtering */}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <div className="relative sm:col-span-7">
+                        <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={deliveryHistorySearch}
+                          onChange={(e) => setDeliveryHistorySearch(e.target.value)}
+                          placeholder="ডিও নং বা প্রাপকের নাম লিখে সার্চ করুন..."
+                          aria-label="ডিও নাম্বার সার্চ"
+                          className="w-full min-h-[36px] rounded-lg border border-slate-300 bg-white pl-8 pr-7 py-1 text-xs font-semibold text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#E2136E]"
+                        />
+                        {deliveryHistorySearch && (
+                          <button
+                            type="button"
+                            onClick={() => setDeliveryHistorySearch('')}
+                            title="সার্চ মুছুন"
+                            aria-label="সার্চ মুছুন"
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="sm:col-span-5">
+                        <select
+                          value={deliveryHistoryCategoryFilter}
+                          onChange={(e) => setDeliveryHistoryCategoryFilter(e.target.value)}
+                          aria-label="খাতভিত্তিক ফিল্টার"
+                          className="w-full min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 cursor-pointer focus:outline-none focus:border-[#E2136E]"
+                        >
+                          <option value="ALL">
+                            সকল খাত ({toBnDigits(fyTypeDeliveries.length)}টি)
+                          </option>
+                          {orderedCategoryNames.map((catName) => (
+                            <option key={catName} value={catName}>
+                              {catName} ({toBnDigits(categoryCountMap.get(catName) || 0)}টি)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {filteredDeliveries.length === 0 ? (
+                      <div className="py-4 text-center space-y-2">
+                        <div className="text-xs text-slate-500">
+                          {hasActiveHistoryFilter
+                            ? 'সার্চ বা খাত অনুযায়ী কোনো বিতরণকৃত ডিও পাওয়া যায়নি।'
+                            : 'এখনো কোনো বিতরণ বা প্রেরণ রেকর্ড করা হয়নি।'}
+                        </div>
+                        {hasActiveHistoryFilter && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeliveryHistoryFilter('ALL');
+                              setDeliveryHistoryCategoryFilter('ALL');
+                              setDeliveryHistorySearch('');
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
+                          >
+                            ফিল্টার রিসেট করুন
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-slate-200 overflow-hidden">
+                      <table className="w-full table-fixed border-collapse text-[10px] sm:text-xs">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-800 font-bold border-b border-slate-200">
+                            <th className="w-[22%] px-1.5 py-2 text-left border-r border-slate-200 align-top">
+                              ডিও নং ও তারিখ
+                            </th>
+                            <th className="w-[26%] px-1.5 py-2 text-left border-r border-slate-200 align-top">
+                              খাত ও প্রাপক
+                            </th>
+                            <th className="w-[32%] px-1.5 py-2 text-left border-r border-slate-200 align-top">
+                              পরিমাণ, খামাল ও তারিখ
+                            </th>
+                            <th className="w-[20%] px-1.5 py-2 text-center align-top">
+                              অ্যাকশন
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {filteredDeliveries.map((del, rowIdx) => {
+                            const totQty = round3(
+                              del.khamarAllocations.reduce((s, a) => s + a.qty, 0)
+                            );
+                            const totBags = del.khamarAllocations.reduce((s, a) => s + a.bags, 0);
+                            const dType = del.deliveryType || 'do';
+                            const matchedDo = del.doId ? doById.get(del.doId) : undefined;
+                            const doDateText = matchedDo?.issueDate
+                              ? formatBnDate(matchedDo.issueDate)
+                              : formatBnDate(del.deliveryDate);
+                            const docLabel =
+                              dType === 'v-invoice'
+                                ? `ভি-ইনভয়েস ${toBnDigits(del.vInvoiceNo || del.doNo)}`
+                                : dType === 'crushing'
+                                  ? 'ক্রাশিং'
+                                  : `ডিও ${toBnDigits(del.doNo)}`;
+                            const sectorLabel =
+                              dType === 'v-invoice'
+                                ? `অন্য কেন্দ্রে প্রেরণ (${del.commodity})`
+                                : dType === 'crushing'
+                                  ? `ধান ক্রাশিং (${del.commodity})`
+                                  : del.category;
+                            const recipientLabel =
+                              dType === 'v-invoice'
+                                ? del.destinationCenter || del.recipientName
+                                : dType === 'crushing'
+                                  ? del.millName || del.recipientName
+                                  : del.recipientName;
+                            const isConfirmingDelete = confirmRevertDeliveryId === del.id;
+                            return (
+                              <tr
+                                key={del.id}
+                                className={rowIdx % 2 === 0 ? 'bg-white' : 'bg-slate-50/60'}
+                              >
+                                <td className="px-1.5 py-2 border-r border-slate-200 align-top break-words">
+                                  <div className="font-bold text-slate-900 leading-tight tabular-nums">
+                                    {docLabel}
+                                  </div>
+                                  <div className="text-[9.5px] sm:text-[11px] text-slate-600 mt-0.5 tabular-nums leading-tight">
+                                    {doDateText}
+                                  </div>
+                                </td>
+                                <td className="px-1.5 py-2 border-r border-slate-200 align-top break-words">
+                                  <div className="font-bold text-slate-800 leading-tight">
+                                    {sectorLabel}
+                                  </div>
+                                  <div className="text-[9.5px] sm:text-[11px] text-slate-600 mt-0.5 leading-tight">
+                                    {recipientLabel}
+                                  </div>
+                                </td>
+                                <td className="px-1.5 py-2 border-r border-slate-200 align-top break-words tabular-nums">
+                                  <div className="font-bold text-[#E2136E] leading-tight">
+                                    {formatBnQty(totQty)} মে.টন
+                                    {totBags > 0 ? ` (${toBnDigits(totBags)} ব.)` : ''}
+                                  </div>
+                                  <div className="text-[9.5px] sm:text-[11px] text-slate-700 mt-0.5 leading-tight">
+                                    {del.khamarAllocations
+                                      .map((a) => `খামাল ${toBnDigits(a.khamarNo)}`)
+                                      .join(', ')}
+                                  </div>
+                                  <div className="text-[9.5px] sm:text-[11px] text-slate-500 mt-0.5 leading-tight">
+                                    বিতরণ: {formatBnDate(del.deliveryDate)}
+                                  </div>
+                                </td>
+                                <td className="px-1 py-1.5 align-top">
+                                  <div className="flex flex-col gap-1 items-stretch">
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditDeliveryModal(del)}
+                                      className="min-h-[26px] inline-flex items-center justify-center gap-0.5 rounded-md border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-1.5 py-0.5 text-[10px] sm:text-[11px] font-bold text-indigo-800 cursor-pointer"
+                                    >
+                                      <Edit3 className="h-3 w-3 shrink-0" />
+                                      <span>এডিট</span>
+                                    </button>
+                                    {isConfirmingDelete ? (
+                                      <div className="flex flex-col gap-1 rounded-md border border-rose-300 bg-rose-50 p-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRevertDeliveryItem(del)}
+                                          className="rounded bg-rose-600 hover:bg-rose-700 px-1 py-0.5 text-[9.5px] font-bold text-white cursor-pointer"
+                                        >
+                                          নিশ্চিত
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmRevertDeliveryId(null)}
+                                          className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[9.5px] font-bold text-slate-700 cursor-pointer"
+                                        >
+                                          না
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmRevertDeliveryId(del.id)}
+                                        className="min-h-[26px] inline-flex items-center justify-center gap-0.5 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 px-1.5 py-0.5 text-[10px] sm:text-[11px] font-bold text-rose-700 cursor-pointer"
+                                      >
+                                        <Trash2 className="h-3 w-3 shrink-0" />
+                                        <span>ডিলিট</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Separate Table: Delivered Khamals List (`বিতরণকৃত খামাল` — Shown ONLY under খামাল ভিত্তিক) */}
+              {deliveryBasisTab === 'khamal' && (
+              <div className="rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs sm:text-sm font-bold text-slate-900">
-                    সাম্প্রতিক বিতরণ ও প্রেরণ রেকর্ড ({toBnDigits(deliveries.length)}টি)
+                  <div className="text-xs sm:text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                    <Layers className="h-4 w-4 text-[#E2136E] shrink-0" />
+                    <span>বিতরণকৃত খামাল</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
-                    {(
-                      [
-                        { key: 'ALL', label: 'সকল' },
-                        { key: 'do', label: 'ডিও' },
-                        { key: 'v-invoice', label: 'অন্য কেন্দ্রে প্রেরণ' },
-                        { key: 'crushing', label: 'ধান ক্রাশিং' },
-                      ] as const
-                    ).map((f) => (
+                    {(['ALL', 'চাল', 'ধান', 'গম'] as const).map((c) => (
                       <button
-                        key={f.key}
+                        key={c}
                         type="button"
-                        onClick={() => setDeliveryHistoryFilter(f.key)}
-                        className={`min-h-[32px] rounded-lg px-2.5 py-1 text-[11px] font-bold border cursor-pointer ${
-                          deliveryHistoryFilter === f.key
+                        onClick={() => setDeliveredKhamalFilterCommodity(c)}
+                        className={`min-h-[30px] rounded-lg px-2 py-1 text-[10.5px] sm:text-[11px] font-bold border cursor-pointer ${
+                          deliveredKhamalFilterCommodity === c
                             ? 'bg-slate-900 text-white border-slate-900'
                             : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                         }`}
                       >
-                        {f.label}
+                        {c === 'ALL' ? 'সকল' : c}
                       </button>
                     ))}
                   </div>
                 </div>
+
                 {(() => {
-                  const filteredDeliveries = [...deliveries]
-                    .filter((del) => {
-                      const dType = del.deliveryType || 'do';
-                      if (deliveryHistoryFilter !== 'ALL' && dType !== deliveryHistoryFilter) {
-                        return false;
-                      }
-                      if (
-                        selectedFy !== 'ALL' &&
-                        !isDateInFiscalYear(del.deliveryDate, selectedFy, db.officer)
-                      ) {
-                        return false;
-                      }
-                      return true;
-                    })
-                    .reverse();
-                  if (filteredDeliveries.length === 0) {
+                  const deliveredKhamals = balances.filter((b) => {
+                    if (b.deliveredQty <= 0.0005 && b.deliveredBags <= 0) return false;
+                    if (
+                      deliveredKhamalFilterCommodity !== 'ALL' &&
+                      b.khamar.commodity !== deliveredKhamalFilterCommodity
+                    ) {
+                      return false;
+                    }
+                    return true;
+                  });
+
+                  if (deliveredKhamals.length === 0) {
                     return (
                       <div className="text-xs text-slate-500 py-4 text-center">
-                        এখনো কোনো বিতরণ বা প্রেরণ রেকর্ড করা হয়নি।
+                        এখনো কোনো খামাল থেকে বিতরণ করা হয়নি।
                       </div>
                     );
                   }
+
                   return (
-                    <div className="space-y-2 max-h-96 overflow-y-auto">
-                      {filteredDeliveries.map((del) => {
-                        const tot = del.khamarAllocations.reduce((s, a) => s + a.qty, 0);
-                        const dType = del.deliveryType || 'do';
-                        const headline =
-                          dType === 'v-invoice'
-                            ? `ভি ইনভয়েস ${toBnDigits(del.vInvoiceNo || del.doNo)} · অন্য কেন্দ্রে প্রেরণ (${del.commodity}) · ${del.destinationCenter || del.recipientName}`
-                            : dType === 'crushing'
-                              ? `ধান ক্রাশিং · ${del.millName || del.recipientName}`
-                              : `ডিও ${toBnDigits(del.doNo)} · ${del.category} · ${del.recipientName}`;
-                        const isConfirmingRevert = confirmRevertDeliveryId === del.id;
-                        return (
-                          <div
-                            key={del.id}
-                            className="rounded-xl border border-slate-200 bg-slate-50/50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="font-bold text-slate-900">{headline}</div>
-                              <div className="text-[11px] text-slate-600 mt-0.5 tabular-nums">
-                                {formatBnDate(del.deliveryDate)} ·{' '}
-                                {del.khamarAllocations
-                                  .map(
-                                    (a) =>
-                                      `খামাল ${toBnDigits(a.khamarNo)} (${toBnDigits(a.bags)} বস্তা / ${formatBnQty(a.qty)} মে.টন)`
-                                  )
-                                  .join(' + ')}
-                                {del.note ? ` · ${del.note}` : ''}
-                              </div>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                              <span className="font-bold text-[#E2136E] tabular-nums mr-1">
-                                {formatBnQty(tot)} মে.টন
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => openEditDeliveryModal(del)}
-                                title="খামাল, বস্তা ও পরিমাণ এডিট করুন"
-                                className="min-h-[30px] inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-2 py-1 text-[11px] font-bold text-indigo-800 cursor-pointer"
-                              >
-                                <Edit3 className="h-3 w-3" />
-                                <span>এডিট</span>
-                              </button>
-                              {isConfirmingRevert ? (
-                                <div className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-1.5 py-0.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRevertDeliveryItem(del)}
-                                    className="rounded bg-amber-600 hover:bg-amber-700 px-2 py-0.5 text-[10.5px] font-bold text-white cursor-pointer"
-                                  >
-                                    {dType === 'do' ? 'পেন্ডিংয়ে ফেরত নিশ্চিত' : 'বাতিল নিশ্চিত'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmRevertDeliveryId(null)}
-                                    className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10.5px] font-bold text-slate-700 cursor-pointer"
-                                  >
-                                    না
-                                  </button>
+                    <div className="rounded-xl border border-slate-200 overflow-hidden">
+                      <table className="w-full table-fixed border-collapse text-[10px] sm:text-xs">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-800 font-bold border-b border-slate-200">
+                            <th className="w-[24%] px-1.5 py-2 text-left border-r border-slate-200 align-top">
+                              খামাল নাম্বার
+                            </th>
+                            <th className="w-[20%] px-1.5 py-2 text-right border-r border-slate-200 align-top">
+                              মোট প্রাপ্তি
+                            </th>
+                            <th className="w-[20%] px-1.5 py-2 text-right border-r border-slate-200 align-top">
+                              মোট বিতরণ
+                            </th>
+                            <th className="w-[15%] px-1.5 py-2 text-right border-r border-slate-200 align-top">
+                              ঘাটতি
+                            </th>
+                            <th className="w-[21%] px-1 py-2 text-center align-top">
+                              অ্যাকশন
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {deliveredKhamals.map((b, idx) => (
+                            <tr
+                              key={b.khamar.id}
+                              className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/60'}
+                            >
+                              <td className="px-1.5 py-2 border-r border-slate-200 align-top break-words">
+                                <div className="font-bold text-slate-900 leading-tight">
+                                  {toBnDigits(b.khamar.khamarNo)}
                                 </div>
-                              ) : dType === 'do' ? (
+                                <div className="text-[9.5px] sm:text-[10.5px] text-slate-500 mt-0.5 leading-tight">
+                                  {b.khamar.commodity} · গোডাউন {toBnDigits(b.khamar.godownNo)}
+                                </div>
+                              </td>
+                              <td className="px-1.5 py-2 border-r border-slate-200 text-right align-top tabular-nums">
+                                <div className="font-bold text-slate-900 leading-tight">
+                                  {formatBnQty(b.khamar.initialQty)}
+                                </div>
+                                <div className="text-[9.5px] text-slate-500 mt-0.5 leading-tight">
+                                  {toBnDigits(b.khamar.initialBags)} ব.
+                                </div>
+                              </td>
+                              <td className="px-1.5 py-2 border-r border-slate-200 text-right align-top tabular-nums">
+                                <div className="font-bold text-[#E2136E] leading-tight">
+                                  {formatBnQty(b.deliveredQty)}
+                                </div>
+                                <div className="text-[9.5px] text-slate-500 mt-0.5 leading-tight">
+                                  {toBnDigits(b.deliveredBags)} ব.
+                                </div>
+                              </td>
+                              <td className="px-1.5 py-2 border-r border-slate-200 text-right align-top tabular-nums">
+                                <div
+                                  className={`font-bold leading-tight ${
+                                    b.shortfallQty > 0.0005 ? 'text-amber-700' : 'text-slate-600'
+                                  }`}
+                                >
+                                  {formatBnQty(b.shortfallQty)}
+                                </div>
+                              </td>
+                              <td className="px-1 py-1.5 text-center align-top">
                                 <button
                                   type="button"
-                                  onClick={() => setConfirmRevertDeliveryId(del.id)}
-                                  title="বিতরণ বাতিল করে সংশ্লিষ্ট খাতের পেন্ডিংয়ে ফেরত পাঠান"
-                                  className="min-h-[30px] inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 px-2 py-1 text-[11px] font-bold text-amber-900 cursor-pointer"
+                                  onClick={() => {
+                                    setDetailKhamarId(b.khamar.id);
+                                    setConfirmDetailDeleteDeliveryId(null);
+                                  }}
+                                  className="w-full min-h-[28px] inline-flex items-center justify-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-1.5 py-1 text-[10px] sm:text-[11px] font-bold text-indigo-800 cursor-pointer leading-tight"
                                 >
-                                  <RotateCcw className="h-3 w-3" />
-                                  <span>পেন্ডিংয়ে ফেরত</span>
+                                  <Eye className="h-3 w-3 shrink-0" />
+                                  <span>বিস্তারিত দেখুন</span>
                                 </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmRevertDeliveryId(del.id)}
-                                  title="মুছুন"
-                                  className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 cursor-pointer"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   );
                 })()}
               </div>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* TAB 2: পাক্ষিক প্রতিবেদন */}
-      {lsdTab === 'pakkhik' && (
-        <PakkhikReportView
-          db={db}
-          onSaveReportMemo={onSaveReportMemo}
-          onEditTemplate={() => setEditingPakkhikTpl(true)}
-          onSaveArchive={onSaveArchive}
-        />
-      )}
+      {/* TAB 2: পাক্ষিক প্রতিবেদন ও পূর্ববর্তী পত্র / সারসংক্ষেপ */}
+      {(lsdTab === 'pakkhik' || lsdTab === 'archives') && (
+        <div className="space-y-4">
+          <div className="no-print flex flex-wrap items-center justify-between gap-2">
+            <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-slate-100 p-1 w-full max-w-md">
+              <button
+                type="button"
+                onClick={() => {
+                  setPakkhikSubTab('report');
+                  if (lsdTab !== 'pakkhik') setLsdTab('pakkhik');
+                }}
+                className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  pakkhikSubTab === 'report'
+                    ? 'bg-white text-[#E2136E] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                <span>পাক্ষিক প্রতিবেদন</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPakkhikSubTab('archives');
+                  if (lsdTab !== 'pakkhik') setLsdTab('pakkhik');
+                }}
+                className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  pakkhikSubTab === 'archives'
+                    ? 'bg-white text-[#E2136E] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ClipboardList className="h-3.5 w-3.5" />
+                <span>
+                  পূর্ববর্তী পত্র ও সারসংক্ষেপ ({toBnDigits((db.officialArchives || []).filter((d) => d.module === 'lsd').length)})
+                </span>
+              </button>
+            </div>
+          </div>
 
-      {/* TAB 2B: এলএসডি পূর্ববর্তী পত্র */}
-      {lsdTab === 'archives' && (
-        <OfficialArchiveView
-          module="lsd"
-          db={db}
-          onUpdateArchiveIntentional={
-            onUpdateArchiveIntentional || (() => ({ ok: false, error: 'অনুপস্থিত' }))
-          }
-          onDeleteArchive={onDeleteArchive || (() => ({ ok: false, error: 'অনুপস্থিত' }))}
-          onNotify={(ok, text) => showFeedback({ ok, message: ok ? text : undefined, error: ok ? undefined : text })}
-        />
+          {pakkhikSubTab === 'archives' ? (
+            <OfficialArchiveView
+              module="lsd"
+              db={db}
+              onUpdateArchiveIntentional={
+                onUpdateArchiveIntentional || (() => ({ ok: false, error: 'অনুপস্থিত' }))
+              }
+              onDeleteArchive={onDeleteArchive || (() => ({ ok: false, error: 'অনুপস্থিত' }))}
+              onNotify={(ok, text) =>
+                showFeedback({ ok, message: ok ? text : undefined, error: ok ? undefined : text })
+              }
+            />
+          ) : (
+            <PakkhikReportView
+              db={db}
+              onSaveReportMemo={onSaveReportMemo}
+              onEditTemplate={() => setEditingPakkhikTpl(true)}
+              onSaveArchive={onSaveArchive}
+            />
+          )}
+        </div>
       )}
 
       {/* TAB 3: এলএসডি সেটিংস */}
@@ -4348,10 +5620,241 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
           </div>
         </div>
       )}
+      {/* Modal: Delivered Khamal Details (`বিতরণকৃত খামালের বিস্তারিত ও ডিও এডিট`) */}
+      {detailKhamarId && (() => {
+        const bal = balances.find((x) => x.khamar.id === detailKhamarId);
+        if (!bal) return null;
+        const khamalDeliveries = deliveries
+          .map((del) => {
+            const alloc = (del.khamarAllocations || []).find((a) => a.khamarId === bal.khamar.id);
+            if (!alloc) return null;
+            return { del, alloc };
+          })
+          .filter((x): x is { del: LsdDeliveryItem; alloc: LsdDeliveryItem['khamarAllocations'][number] } =>
+            Boolean(x)
+          )
+          .sort((a, b) => compareDeliveriesByDoSerialDesc(a.del, b.del));
+        const doById = new Map(db.doIssues.map((d) => [d.id, d]));
+
+        return (
+          <div
+            className="no-print fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-2.5 sm:p-4"
+            onClick={() => setDetailKhamarId(null)}
+          >
+            <div
+              className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white border border-slate-200 shadow-xl p-3.5 sm:p-4 space-y-3"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-2 pb-2 border-b border-slate-200">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    বিতরণকৃত খামালের বিস্তারিত — {toBnDigits(bal.khamar.khamarNo)}
+                  </h3>
+                  <div className="text-[11px] text-slate-600 mt-0.5">
+                    {bal.khamar.commodity} · গোডাউন {toBnDigits(bal.khamar.godownNo)} ·{' '}
+                    {bal.khamar.sectorName} · প্রাপ্তি: {formatBnDate(bal.khamar.receiptDate)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailKhamarId(null)}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer shrink-0"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums">
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-2">
+                  <div className="text-slate-500">মোট প্রাপ্তি</div>
+                  <div className="font-bold text-slate-900 mt-0.5">
+                    {formatBnQty(bal.khamar.initialQty)} মে.টন
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    {toBnDigits(bal.khamar.initialBags)} বস্তা
+                  </div>
+                </div>
+                <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-2">
+                  <div className="text-rose-700">মোট বিতরণ</div>
+                  <div className="font-bold text-[#E2136E] mt-0.5">
+                    {formatBnQty(bal.deliveredQty)} মে.টন
+                  </div>
+                  <div className="text-[10px] text-rose-700/80">
+                    {toBnDigits(bal.deliveredBags)} বস্তা
+                  </div>
+                </div>
+                <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-2">
+                  <div className="text-amber-800">খামালের ঘাটতি</div>
+                  <div className="font-bold text-amber-900 mt-0.5">
+                    {formatBnQty(bal.shortfallQty)} মে.টন
+                  </div>
+                </div>
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-2">
+                  <div className="text-emerald-800">অবশিষ্ট মজুদ</div>
+                  <div className="font-bold text-emerald-900 mt-0.5">
+                    {formatBnQty(bal.verifiedQty)} মে.টন
+                  </div>
+                  <div className="text-[10px] text-emerald-800/80">
+                    {toBnDigits(bal.verifiedBags)} বস্তা
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs font-bold text-slate-900">
+                  এই খামাল থেকে বিতরণকৃত সকল খাতের ডিও ({toBnDigits(khamalDeliveries.length)}টি)
+                </div>
+
+                {khamalDeliveries.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 py-6 text-center text-xs text-slate-500">
+                    এই খামাল থেকে কোনো ডিও বিতরণ পাওয়া যায়নি।
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-slate-200 overflow-hidden">
+                    <table className="w-full table-fixed border-collapse text-[10px] sm:text-xs">
+                      <thead>
+                        <tr className="bg-slate-100 text-slate-800 font-bold border-b border-slate-200">
+                          <th className="w-[23%] px-1.5 py-2 text-left border-r border-slate-200 align-top">
+                            ডিও নং ও তারিখ
+                          </th>
+                          <th className="w-[28%] px-1.5 py-2 text-left border-r border-slate-200 align-top">
+                            খাত ও প্রাপক
+                          </th>
+                          <th className="w-[28%] px-1.5 py-2 text-left border-r border-slate-200 align-top">
+                            খামাল থেকে বিতরণ
+                          </th>
+                          <th className="w-[21%] px-1 py-2 text-center align-top">
+                            অ্যাকশন
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {khamalDeliveries.map(({ del, alloc }, rIdx) => {
+                          const dType = del.deliveryType || 'do';
+                          const matchedDo = del.doId ? doById.get(del.doId) : undefined;
+                          const doDateText = matchedDo?.issueDate
+                            ? formatBnDate(matchedDo.issueDate)
+                            : formatBnDate(del.deliveryDate);
+                          const docLabel =
+                            dType === 'v-invoice'
+                              ? `ভি-ইনভয়েস ${toBnDigits(del.vInvoiceNo || del.doNo)}`
+                              : dType === 'crushing'
+                                ? 'ক্রাশিং'
+                                : `ডিও ${toBnDigits(del.doNo)}`;
+                          const sectorLabel =
+                            dType === 'v-invoice'
+                              ? `অন্য কেন্দ্রে প্রেরণ (${del.commodity})`
+                              : dType === 'crushing'
+                                ? `ধান ক্রাশিং (${del.commodity})`
+                                : del.category;
+                          const recipientLabel =
+                            dType === 'v-invoice'
+                              ? del.destinationCenter || del.recipientName
+                              : dType === 'crushing'
+                                ? del.millName || del.recipientName
+                                : del.recipientName;
+                          const isConfirmingDel = confirmDetailDeleteDeliveryId === del.id;
+                          return (
+                            <tr
+                              key={`${bal.khamar.id}-${del.id}`}
+                              className={rIdx % 2 === 0 ? 'bg-white' : 'bg-slate-50/60'}
+                            >
+                              <td className="px-1.5 py-2 border-r border-slate-200 align-top break-words">
+                                <div className="font-bold text-slate-900 leading-tight tabular-nums">
+                                  {docLabel}
+                                </div>
+                                <div className="text-[9.5px] sm:text-[11px] text-slate-600 mt-0.5 tabular-nums leading-tight">
+                                  {doDateText}
+                                </div>
+                              </td>
+                              <td className="px-1.5 py-2 border-r border-slate-200 align-top break-words">
+                                <div className="font-bold text-slate-800 leading-tight">
+                                  {sectorLabel}
+                                </div>
+                                <div className="text-[9.5px] sm:text-[11px] text-slate-600 mt-0.5 leading-tight">
+                                  {recipientLabel}
+                                </div>
+                              </td>
+                              <td className="px-1.5 py-2 border-r border-slate-200 align-top break-words tabular-nums">
+                                <div className="font-bold text-[#E2136E] leading-tight">
+                                  {formatBnQty(alloc.qty)} মে.টন
+                                </div>
+                                <div className="text-[9.5px] sm:text-[11px] text-slate-700 mt-0.5 leading-tight">
+                                  {toBnDigits(alloc.bags)} বস্তা
+                                </div>
+                                <div className="text-[9.5px] sm:text-[11px] text-slate-500 mt-0.5 leading-tight">
+                                  তাং: {formatBnDate(del.deliveryDate)}
+                                </div>
+                              </td>
+                              <td className="px-1 py-1.5 align-top">
+                                <div className="flex flex-col gap-1 items-stretch">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditDeliveryModal(del)}
+                                    className="min-h-[26px] inline-flex items-center justify-center gap-0.5 rounded-md border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-1.5 py-0.5 text-[10px] sm:text-[11px] font-bold text-indigo-800 cursor-pointer"
+                                  >
+                                    <Edit3 className="h-3 w-3 shrink-0" />
+                                    <span>এডিট</span>
+                                  </button>
+                                  {isConfirmingDel ? (
+                                    <div className="flex flex-col gap-1 rounded-md border border-rose-300 bg-rose-50 p-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          handleRevertDeliveryItem(del);
+                                          setConfirmDetailDeleteDeliveryId(null);
+                                        }}
+                                        className="rounded bg-rose-600 hover:bg-rose-700 px-1 py-0.5 text-[9.5px] font-bold text-white cursor-pointer"
+                                      >
+                                        নিশ্চিত
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDetailDeleteDeliveryId(null)}
+                                        className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[9.5px] font-bold text-slate-700 cursor-pointer"
+                                      >
+                                        না
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDetailDeleteDeliveryId(del.id)}
+                                      className="min-h-[26px] inline-flex items-center justify-center gap-0.5 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 px-1.5 py-0.5 text-[10px] sm:text-[11px] font-bold text-rose-700 cursor-pointer"
+                                    >
+                                      <Trash2 className="h-3 w-3 shrink-0" />
+                                      <span>ডিলিট</span>
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDetailKhamarId(null)}
+                  className="min-h-[36px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-4 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
+                >
+                  বন্ধ করুন
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Modal: Edit Delivery (`বিতরণকৃত ডিও / প্রেরণ এডিট — খামাল, পরিমাণ ও বস্তা`) */}
       {editingDelivery && (
         <div
-          className="no-print fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4"
+          className="no-print fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-3 sm:p-4"
           onClick={() => setEditingDelivery(null)}
         >
           <div

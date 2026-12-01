@@ -48,7 +48,15 @@ import {
   hasPopulatedAccountsData,
 } from './shared/allocSheetsSync';
 import { type VoiceCommandResult } from './shared/aiClient';
-import { formatBnQty, round3, toBnDigits } from './shared/bnUtils';
+import {
+  bnToEnDigits,
+  formatBnQty,
+  getEffectiveDefaultFy,
+  listFiscalYearOptions,
+  round3,
+  toBnDigits,
+} from './shared/bnUtils';
+import { ensureAccountsData, listAvailableFys } from './shared/accountsEngine';
 import { computeEnrichedProjects } from './shared/projectHelpers';
 import { useAllocationStore } from './store/useAllocationStore';
 import { AccountsWorkspaceView, type AccountsTabKey } from './components/AccountsWorkspaceView';
@@ -199,6 +207,25 @@ function formatCompactBnMt(qty: number): string {
   return toBnDigits(String(r));
 }
 
+function normalizeHeaderFy(raw: string): string {
+  const en = bnToEnDigits(raw).trim();
+  const m4 = en.match(/^(\d{4})-(\d{4})$/);
+  if (m4) return toBnDigits(`${m4[1]}-${m4[2].slice(-2)}`);
+  const m2 = en.match(/^(\d{4})-(\d{2})$/);
+  if (m2) return toBnDigits(`${m2[1]}-${m2[2]}`);
+  return raw;
+}
+
+function formatShortFyLabel(fy: string): string {
+  if (fy === 'ALL') return 'সকল';
+  const en = bnToEnDigits(fy).trim();
+  const m4 = en.match(/^(\d{4})-(\d{4})$/);
+  if (m4) return toBnDigits(`${m4[1].slice(-2)}-${m4[2].slice(-2)}`);
+  const m2 = en.match(/^(\d{4})-(\d{2})$/);
+  if (m2) return toBnDigits(`${m2[1].slice(-2)}-${m2[2]}`);
+  return toBnDigits(fy);
+}
+
 export default function App() {
   const androidBridgeState = useMemo(() => {
     if (typeof window === 'undefined') return null;
@@ -224,6 +251,27 @@ function MainApplication() {
   const [activeStage, setActiveStage] = useState<TopStageKey>('ministry');
   const [lsdTab, setLsdTab] = useState<LsdTabKey>('stock');
   const [accountsTab, setAccountsTab] = useState<AccountsTabKey>('allocations');
+
+  const defaultFy = useMemo(
+    () => getEffectiveDefaultFy(store.db.officer),
+    [store.db.officer]
+  );
+  const [selectedFy, setSelectedFy] = useState<string>(() =>
+    getEffectiveDefaultFy(store.db.officer)
+  );
+  useEffect(() => {
+    setSelectedFy(defaultFy);
+  }, [defaultFy]);
+
+  const headerFyOptions = useMemo(() => {
+    const set = new Set<string>(listFiscalYearOptions(store.db));
+    const acc = ensureAccountsData(store.db.accounts, store.db.officer);
+    for (const fy of listAvailableFys(acc)) {
+      set.add(normalizeHeaderFy(fy));
+    }
+    set.add(defaultFy);
+    return Array.from(set).sort((a, b) => bnToEnDigits(a).localeCompare(bnToEnDigits(b)));
+  }, [store.db, defaultFy]);
 
   // Entry view & Pending Projects workspace
   const [selectedEntryCat, setSelectedEntryCat] = useState<AllocationCategory | null>(null);
@@ -1061,6 +1109,34 @@ function MainApplication() {
                     ? 'খাদ্য গুদামের মজুদ, বিতরণ ও পাক্ষিক প্রতিবেদন'
                     : store.db.officer.officeLine1 || 'উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়'}
                 </p>
+                <div
+                  className="mt-0.5 flex items-center gap-1"
+                  onTouchStart={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <div className="relative inline-flex items-center gap-1 rounded-full bg-black/20 hover:bg-black/30 border border-white/25 px-2 py-0.5 text-[10px] sm:text-[10.5px] font-bold text-white cursor-pointer transition-colors">
+                    <span className="opacity-90 pointer-events-none">অর্থবছর:</span>
+                    <span className="pointer-events-none tabular-nums">
+                      {formatShortFyLabel(selectedFy)}
+                    </span>
+                    <ChevronDown className="h-2.5 w-2.5 opacity-90 pointer-events-none" />
+                    <select
+                      aria-label="অর্থবছর পরিবর্তন করুন"
+                      value={selectedFy}
+                      onChange={(e) => setSelectedFy(e.target.value)}
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer text-slate-900"
+                    >
+                      {appModule !== 'accounts' && (
+                        <option value="ALL">সকল অর্থবছর</option>
+                      )}
+                      {headerFyOptions.map((fy) => (
+                        <option key={`hdr-fy-${fy}`} value={fy}>
+                          {fy}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -1455,6 +1531,7 @@ function MainApplication() {
               db={store.db}
               activeTab={lsdTab}
               onChangeTab={setLsdTab}
+              controlledFy={selectedFy}
               sheetSyncState={store.sheetSyncState}
               isSyncingSheets={store.isSyncingSheets}
               isGoogleSigningIn={store.isGoogleSigningIn}
@@ -1481,6 +1558,7 @@ function MainApplication() {
               onDeleteKhamar={store.deleteLsdKhamar}
               onAdjustShortfall={store.adjustLsdKhamarShortfall}
               onRecordDelivery={store.recordLsdDelivery}
+              onRecordKhamalDirectDelivery={store.recordLsdKhamalDirectDelivery}
               onRecordVInvoiceTransfer={store.recordLsdVInvoiceTransfer}
               onRecordPaddyCrushing={store.recordLsdPaddyCrushing}
               onUpdateDelivery={store.updateLsdDelivery}
@@ -1494,6 +1572,9 @@ function MainApplication() {
               onUpdateTemplate={store.updateReportTemplate}
               onResetTemplate={store.resetReportTemplate}
               onUpdateOfficer={store.updateOfficerProfile}
+              onSaveArchive={store.saveOfficialArchive}
+              onUpdateArchiveIntentional={store.updateOfficialArchiveIntentional}
+              onDeleteArchive={store.deleteOfficialArchive}
             />
           )}
 
@@ -1503,6 +1584,8 @@ function MainApplication() {
               db={store.db}
               activeTab={accountsTab}
               onChangeTab={setAccountsTab}
+              controlledFy={selectedFy === 'ALL' ? defaultFy : selectedFy}
+              onChangeFy={setSelectedFy}
               googleUser={store.googleUser}
               hasGoogleToken={store.hasGoogleToken}
               isSyncingSheets={store.isSyncingSheets}
@@ -1534,6 +1617,7 @@ function MainApplication() {
               {showPendingWorkspace ? (
                 <PendingProjectsWorkspace
                   db={store.db}
+                  controlledFy={selectedFy}
                   isUnlocked={isProjectUnlocked}
                   onUnlock={() => setIsProjectUnlocked(true)}
                   onLock={() => setIsProjectUnlocked(false)}
@@ -1560,6 +1644,8 @@ function MainApplication() {
               ) : selectedEntryCat ? (
                 <CategoryEntryView
                   db={store.db}
+                  controlledFy={selectedFy}
+                  onChangeFy={setSelectedFy}
                   selectedCategory={selectedEntryCat}
                   lockedStage={lockedEntryStage}
                   initialJump={entryJumpMemo}
@@ -2058,6 +2144,8 @@ function MainApplication() {
               db={store.db}
               activeTab={doTab}
               onChangeTab={setDoTab}
+              controlledFy={selectedFy}
+              onChangeFy={setSelectedFy}
               initialCategory={doInitialCategory}
               lockedCategory={doLockedCategory}
               onBack={() => handleSwitchSection('entry')}
@@ -2076,6 +2164,8 @@ function MainApplication() {
           {appModule === 'upazila' && section === 'registers' && (
             <RegistersView
               db={store.db}
+              controlledFy={selectedFy}
+              onChangeFy={setSelectedFy}
               activeRegisterId={activeRegisterId}
               openTrigger={registerOpenTrigger}
               onSelectRegister={setActiveRegisterId}
@@ -2088,6 +2178,8 @@ function MainApplication() {
           {appModule === 'upazila' && section === 'reports' && (
             <ReportsView
               db={store.db}
+              controlledFy={selectedFy}
+              onChangeFy={setSelectedFy}
               activeReportId={activeReportId}
               onSelectReport={setActiveReportId}
               onSaveReportMemo={store.saveReportMemo}
@@ -2095,6 +2187,9 @@ function MainApplication() {
               onUpdateOfficer={store.updateOfficerProfile}
               onEditTemplate={(tplId) => handleEditTemplate(tplId, 'reports')}
               onChangeOrientation={handleChangeOrientation}
+              onSaveArchive={store.saveOfficialArchive}
+              onUpdateArchiveIntentional={store.updateOfficialArchiveIntentional}
+              onDeleteArchive={store.deleteOfficialArchive}
             />
           )}
 

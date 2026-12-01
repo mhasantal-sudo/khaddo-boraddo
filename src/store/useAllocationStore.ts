@@ -3019,7 +3019,8 @@ export function useAllocationStore() {
         memoDate?: string;
         title?: string;
         periodLabel?: string;
-        frozenPayload: unknown;
+        orientation?: 'portrait' | 'landscape';
+        frozenPayload?: unknown;
       }
     ): ActionResult => {
       const target = (dbRef.current.officialArchives || []).find((x) => x.id === id);
@@ -3038,7 +3039,10 @@ export function useAllocationStore() {
                 title: patch.title !== undefined ? patch.title.trim() : item.title,
                 periodLabel:
                   patch.periodLabel !== undefined ? patch.periodLabel : item.periodLabel,
-                frozenPayload: patch.frozenPayload,
+                orientation:
+                  patch.orientation !== undefined ? patch.orientation : item.orientation,
+                frozenPayload:
+                  patch.frozenPayload !== undefined ? patch.frozenPayload : item.frozenPayload,
                 isLocked: true,
                 editCount: (item.editCount || 0) + 1,
                 updatedAt: nowIso,
@@ -3422,6 +3426,128 @@ export function useAllocationStore() {
       return {
         ok: true,
         message: `${toBnDigits(created.length)}টি ডিও-এর মোট ${toBnDigits(sim.totalAllocatedQty)} মে.টন খামাল থেকে বিতরণ সম্পন্ন হয়েছে!`,
+        warning: sheetWarn,
+      };
+    },
+    []
+  );
+
+  const recordLsdKhamalDirectDelivery = useCallback(
+    (params: {
+      khamarId: string;
+      deliveryDate: string;
+      items: Array<{ doId: string; qty: number; bags: number }>;
+      note?: string;
+    }): ActionResult => {
+      if (!params.khamarId) {
+        return { ok: false, error: 'অনুগ্রহ করে একটি খামাল নির্বাচন করুন।' };
+      }
+      const cleanItems = (params.items || [])
+        .map((it) => ({
+          doId: it.doId,
+          qty: round3(Math.max(0, Number(it.qty) || 0)),
+          bags: Math.max(0, Math.round(Number(it.bags) || 0)),
+        }))
+        .filter((it) => it.qty > 0.0005);
+
+      if (cleanItems.length === 0) {
+        return { ok: false, error: 'বিতরণের জন্য অন্তত একটি ডিও ও পরিমাণ নির্বাচন করুন।' };
+      }
+
+      const curDb = dbRef.current;
+      const khamars = curDb.lsdKhamars || [];
+      const deliveries = curDb.lsdDeliveries || [];
+      const balances = computeKhamarBalances(khamars, deliveries);
+      const bal = balances.find((b) => b.khamar.id === params.khamarId);
+      if (!bal) {
+        return { ok: false, error: 'নির্বাচিত খামালটি পাওয়া যায়নি।' };
+      }
+
+      const totalQty = round3(cleanItems.reduce((s, it) => s + it.qty, 0));
+      const totalBags = cleanItems.reduce((s, it) => s + it.bags, 0);
+
+      if (totalQty > bal.verifiedQty + 0.0005) {
+        return {
+          ok: false,
+          error: `খামাল ${toBnDigits(bal.khamar.khamarNo)}-এ অবশিষ্ট মজুদ ${toBnDigits(bal.verifiedQty)} মে.টন — এর চেয়ে বেশি (${toBnDigits(totalQty)} মে.টন) বিতরণ করা যাবে না।`,
+        };
+      }
+      if (totalBags > bal.verifiedBags) {
+        return {
+          ok: false,
+          error: `খামাল ${toBnDigits(bal.khamar.khamarNo)}-এ ${toBnDigits(bal.verifiedBags)}টির বেশি বস্তা নেই (${toBnDigits(totalBags)} বস্তা দেওয়া হয়েছে)।`,
+        };
+      }
+
+      const { pendingDos } = getPendingDOsForLsd(curDb.doIssues, deliveries);
+      const pendingById = new Map(pendingDos.map((p) => [p.doIssue.id, p]));
+      const nowIso = new Date().toISOString();
+      const created: LsdDeliveryItem[] = [];
+
+      for (const it of cleanItems) {
+        const pending = pendingById.get(it.doId);
+        if (!pending) {
+          return { ok: false, error: 'নির্বাচিত একটি ডিও পেন্ডিং তালিকায় নেই।' };
+        }
+        if (pending.commodity !== bal.khamar.commodity) {
+          return {
+            ok: false,
+            error: `ডিও নং ${toBnDigits(pending.doIssue.doNo)} (${pending.commodity}) এই খামালের পণ্য (${bal.khamar.commodity})-এর সাথে মিলছে না।`,
+          };
+        }
+        if (it.qty > pending.remainingQty + 0.0005) {
+          return {
+            ok: false,
+            error: `ডিও নং ${toBnDigits(pending.doIssue.doNo)}-এর অবশিষ্ট পরিমাণ ${toBnDigits(pending.remainingQty)} মে.টনের বেশি দেওয়া যাবে না।`,
+          };
+        }
+        created.push({
+          id: uid('ldel'),
+          deliveryType: 'do',
+          deliveryDate: params.deliveryDate || todayIsoDate(),
+          doId: pending.doIssue.id,
+          doNo: pending.doIssue.doNo,
+          category: pending.doIssue.category,
+          commodity: pending.commodity,
+          recipientName: pending.doIssue.recipientName,
+          totalRequestedQty: pending.remainingQty,
+          khamarAllocations: [
+            {
+              khamarId: bal.khamar.id,
+              khamarNo: bal.khamar.khamarNo,
+              godownNo: bal.khamar.godownNo,
+              bags: it.bags,
+              qty: it.qty,
+            },
+          ],
+          note: params.note?.trim() || undefined,
+          createdAt: nowIso,
+        });
+      }
+
+      setDb((prev) => ({
+        ...prev,
+        lsdDeliveries: [...(prev.lsdDeliveries || []), ...created],
+      }));
+
+      const cfg = sheetsConfigRef.current;
+      const tId = extractSpreadsheetId(cfg.spreadsheetId);
+      const gUrl = String(cfg.appsScriptUrl || '').trim();
+      const tKey = getWriteTargetKey(tId, gUrl);
+      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
+      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
+      const sheetWarn =
+        cfg.autoSync === false
+          ? 'অটো-সিঙ্ক বন্ধ থাকায় বিতরণটি শুধু অ্যাপে আছে; Google Sheet-এ পাঠাতে "শিটে সেভ করুন" চাপুন।'
+          : !tId && !gUrl
+            ? 'মূল Google Sheet সংযুক্ত না থাকায় বিতরণটি শুধু অ্যাপে আছে।'
+            : !hasAuthOrGas || !confirmed
+              ? 'Google Sheet-এ সেভ হতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
+              : undefined;
+
+      return {
+        ok: true,
+        message: `খামাল ${toBnDigits(bal.khamar.khamarNo)} থেকে ${toBnDigits(created.length)}টি ডিও-এর ${toBnDigits(totalQty)} মে.টন (${toBnDigits(totalBags)} বস্তা) বিতরণ সম্পন্ন হয়েছে!`,
         warning: sheetWarn,
       };
     },
@@ -6242,6 +6368,7 @@ export function useAllocationStore() {
     deleteLsdKhamar,
     adjustLsdKhamarShortfall,
     recordLsdDelivery,
+    recordLsdKhamalDirectDelivery,
     recordLsdVInvoiceTransfer,
     recordLsdPaddyCrushing,
     updateLsdDelivery,

@@ -745,7 +745,7 @@ export function buildPakkhikReportData(
   const sectorMap = new Map(sectors.map((s) => [s.id, s]));
 
   const balances = computeKhamarBalances(khamars, deliveries, periodInfo.periodEndIso).filter(
-    (b) => b.recordQty > 0.0005 || b.recordBags > 0
+    (b) => b.verifiedQty > 0.0005 || (b.shortfallQty <= 0.0005 && b.verifiedBags > 0)
   );
 
   const commodityOrder: LsdCommodity[] = ['চাল', 'গম', 'ধান'];
@@ -775,7 +775,6 @@ export function buildPakkhikReportData(
     let totalRecordQty = 0;
     let totalVerifiedBags = 0;
     let totalVerifiedQty = 0;
-    let totalShortfallQty = 0;
 
     for (const [sectorLabel, grpItems] of groupMap.entries()) {
       const sorted = [...grpItems].sort((a, b) => {
@@ -791,19 +790,16 @@ export function buildPakkhikReportData(
       let subRecordQty = 0;
       let subVerifiedBags = 0;
       let subVerifiedQty = 0;
-      let subShortfallQty = 0;
 
       const rows = sorted.map((b) => {
-        subRecordBags += b.recordBags;
-        subRecordQty = round3(subRecordQty + b.recordQty);
+        subRecordBags += b.verifiedBags;
+        subRecordQty = round3(subRecordQty + b.verifiedQty);
         subVerifiedBags += b.verifiedBags;
         subVerifiedQty = round3(subVerifiedQty + b.verifiedQty);
-        subShortfallQty = round3(subShortfallQty + b.shortfallQty);
 
         const sec = sectorMap.get(b.khamar.sectorId);
         const comment =
           b.khamar.comment?.trim() ||
-          b.khamar.shortfallNote?.trim() ||
           sec?.reportGroupLabel?.trim() ||
           b.khamar.sectorName;
 
@@ -812,12 +808,12 @@ export function buildPakkhikReportData(
           godownNo: b.khamar.godownNo || '০১',
           khamarNo: b.khamar.khamarNo,
           commodity,
-          recordBags: b.recordBags,
-          recordQty: b.recordQty,
+          recordBags: b.verifiedBags,
+          recordQty: b.verifiedQty,
           verifiedBags: b.verifiedBags,
           verifiedQty: b.verifiedQty,
           shortfallBags: 0,
-          shortfallQty: b.shortfallQty,
+          shortfallQty: 0,
           comment,
         };
       });
@@ -826,7 +822,6 @@ export function buildPakkhikReportData(
       totalRecordQty = round3(totalRecordQty + subRecordQty);
       totalVerifiedBags += subVerifiedBags;
       totalVerifiedQty = round3(totalVerifiedQty + subVerifiedQty);
-      totalShortfallQty = round3(totalShortfallQty + subShortfallQty);
 
       groups.push({
         sectorLabel,
@@ -835,7 +830,7 @@ export function buildPakkhikReportData(
         subRecordQty,
         subVerifiedBags,
         subVerifiedQty,
-        subShortfallQty,
+        subShortfallQty: 0,
       });
     }
 
@@ -846,7 +841,7 @@ export function buildPakkhikReportData(
       totalRecordQty,
       totalVerifiedBags,
       totalVerifiedQty,
-      totalShortfallQty,
+      totalShortfallQty: 0,
     });
   }
 
@@ -856,7 +851,7 @@ export function buildPakkhikReportData(
       recordQty: round3(acc.recordQty + sec.totalRecordQty),
       verifiedBags: acc.verifiedBags + sec.totalVerifiedBags,
       verifiedQty: round3(acc.verifiedQty + sec.totalVerifiedQty),
-      shortfallQty: round3(acc.shortfallQty + sec.totalShortfallQty),
+      shortfallQty: 0,
     }),
     { recordBags: 0, recordQty: 0, verifiedBags: 0, verifiedQty: 0, shortfallQty: 0 }
   );
@@ -865,13 +860,13 @@ export function buildPakkhikReportData(
   const emptyBagBalances = computeEmptyBagBalances(
     db.lsdEmptyBags || [],
     periodInfo.periodEndIso
-  );
+  ).filter((item) => item.verifiedBags > 0);
 
   const bagSummaryRows: PakkhikBagSummaryRow[] = emptyBagBalances.map((item, idx) => ({
     serial: idx + 1,
     godownNo: item.godownNo,
     bagTypeLabel: item.bagType === '৫০ কেজি' ? '৫০ কেজির বস্তা' : '৩০ কেজির বস্তা',
-    recordBags: item.recordBags,
+    recordBags: item.verifiedBags,
     verifiedBags: item.verifiedBags,
   }));
 

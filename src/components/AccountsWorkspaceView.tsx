@@ -138,6 +138,8 @@ type SettingsSubKey =
 
 interface AccountsWorkspaceViewProps {
   db: AllocationDatabase;
+  controlledFy?: string;
+  onChangeFy?: (fy: string) => void;
   activeTab?: AccountsTabKey;
   onChangeTab?: (tab: AccountsTabKey) => void;
   googleUser?: GoogleAuthUser | null;
@@ -226,6 +228,8 @@ function getSectorGraphic(code: string, name: string): SectorGraphicMeta {
 
 export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   db,
+  controlledFy,
+  onChangeFy,
   activeTab,
   onChangeTab,
   googleUser,
@@ -270,13 +274,17 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   };
 
   const globalDefaultAccountsFy = useMemo(() => {
+    if (controlledFy && controlledFy !== 'ALL') {
+      const convertedCtrl = toAccountsFyFormat(controlledFy);
+      if (/^\d{4}-\d{4}$/.test(convertedCtrl)) return convertedCtrl;
+    }
     if (db.officer?.defaultFiscalYear && db.officer.defaultFiscalYear !== 'AUTO') {
       const converted = toAccountsFyFormat(db.officer.defaultFiscalYear);
       if (/^\d{4}-\d{4}$/.test(converted)) return converted;
     }
     const autoConverted = toAccountsFyFormat(getEffectiveDefaultFy(db.officer));
     return /^\d{4}-\d{4}$/.test(autoConverted) ? autoConverted : accounts.settings.fy;
-  }, [db.officer, accounts.settings.fy]);
+  }, [controlledFy, db.officer, accounts.settings.fy]);
 
   const [selectedFy, setSelectedFy] = useState<string>(() => globalDefaultAccountsFy || accounts.settings.fy);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -1188,7 +1196,14 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
             <span className="font-bold text-slate-700">অর্থবছর:</span>
             <select
               value={normFy}
-              onChange={(e) => setSelectedFy(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                setSelectedFy(val);
+                if (onChangeFy) {
+                  const m = bnToEnDigits(val).match(/^(\d{4})-(\d{4})$/);
+                  if (m) onChangeFy(toBnDigits(`${m[1]}-${m[2].slice(-2)}`));
+                }
+              }}
               className="bg-transparent font-bold text-[#E2136E] outline-none cursor-pointer"
             >
               {availableFys.map((f) => (

@@ -57,6 +57,7 @@ import { ScannedLetterViewerModal } from './ScannedLetterViewerModal';
 
 interface PendingProjectsWorkspaceProps {
   db: AllocationDatabase;
+  controlledFy?: string;
   isUnlocked: boolean;
   onUnlock: () => void;
   onLock: () => void;
@@ -123,6 +124,7 @@ const NON_PROJECT_UNO_CATS: AllocationCategory[] = [
 
 export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> = ({
   db,
+  controlledFy,
   isUnlocked,
   onUnlock,
   onLock,
@@ -142,10 +144,10 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
   const [activeTab, setActiveTab] = useState<PendingViewTab>('all-year');
   const [catFilter, setCatFilter] = useState<AllocationCategory | 'ALL'>('ALL');
   const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
-  const [fyFilter, setFyFilter] = useState<string>(() => getEffectiveDefaultFy(db.officer));
+  const [fyFilter, setFyFilter] = useState<string>(() => controlledFy || getEffectiveDefaultFy(db.officer));
   React.useEffect(() => {
-    setFyFilter(defaultFy);
-  }, [defaultFy]);
+    setFyFilter(controlledFy || defaultFy);
+  }, [controlledFy, defaultFy]);
   const [unionFilter, setUnionFilter] = useState<string>('ALL');
   const [selectedDcKey, setSelectedDcKey] = useState<string>('ALL');
 

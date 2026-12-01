@@ -120,6 +120,8 @@ type ReportParentGroup = 'monthly' | 'orders' | 'dealer' | 'do';
 
 interface ReportsViewProps {
   db: AllocationDatabase;
+  controlledFy?: string;
+  onChangeFy?: (fy: string) => void;
   activeReportId: ReportSectionId;
   onSelectReport: (id: ReportSectionId) => void;
   onSaveReportMemo: (key: string, no: string, date: string) => void;
@@ -258,6 +260,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   onSaveArchive,
   onUpdateArchiveIntentional,
   onDeleteArchive,
+  controlledFy,
+  onChangeFy,
 }) => {
   const now = new Date();
   const docRef = useRef<OfficialA4DocumentHandle>(null);
@@ -268,7 +272,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     findGroupForReport(activeReportId)
   );
   const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
-  const [selectedFy, setSelectedFy] = useState<string>(() => defaultFy);
+  const [selectedFy, setSelectedFy] = useState<string>(() => controlledFy || defaultFy);
   const [month0, setMonth0] = useState(now.getMonth());
   const [year, setYear] = useState(now.getFullYear());
   const [selectedFoodMemo, setSelectedFoodMemo] = useState('');
@@ -277,8 +281,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const [prevKernelDraft, setPrevKernelDraft] = useState<string | null>(null);
 
   useEffect(() => {
-    setSelectedFy(defaultFy);
-  }, [defaultFy]);
+    setSelectedFy(controlledFy || defaultFy);
+  }, [controlledFy, defaultFy]);
 
   const fyOptions = useMemo(() => {
     const dates = [
@@ -1934,7 +1938,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 </label>
                 <select
                   value={selectedFy}
-                  onChange={(e) => setSelectedFy(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedFy(e.target.value);
+                    onChangeFy?.(e.target.value);
+                  }}
                   className="w-full sm:max-w-xs min-h-[42px] rounded-xl border border-slate-300 px-3 py-1.5 bg-white font-bold"
                 >
                   <option value="ALL">সকল অর্থবছর</option>

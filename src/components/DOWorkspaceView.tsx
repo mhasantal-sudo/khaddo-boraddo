@@ -55,6 +55,8 @@ export type DOTabKey = 'do-book' | 'do-issue';
 
 interface DOWorkspaceViewProps {
   db: AllocationDatabase;
+  controlledFy?: string;
+  onChangeFy?: (fy: string) => void;
   activeTab: DOTabKey;
   onChangeTab: (tab: DOTabKey) => void;
   initialCategory?: AllocationCategory | 'ALL';
@@ -122,6 +124,8 @@ interface DOWorkspaceViewProps {
 
 export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
   db,
+  controlledFy,
+  onChangeFy,
   activeTab,
   onChangeTab,
   initialCategory = 'ALL',
@@ -171,10 +175,10 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
 
   const fyOptions = useMemo(() => listFiscalYearOptions(db), [db]);
   const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
-  const [selectedFy, setSelectedFy] = useState<string>(() => getEffectiveDefaultFy(db.officer));
+  const [selectedFy, setSelectedFy] = useState<string>(() => controlledFy || getEffectiveDefaultFy(db.officer));
   useEffect(() => {
-    setSelectedFy(defaultFy);
-  }, [defaultFy]);
+    setSelectedFy(controlledFy || defaultFy);
+  }, [controlledFy, defaultFy]);
 
   useEffect(() => {
     if (lockedCategory) {
@@ -882,7 +886,10 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <select
                   value={selectedFy}
-                  onChange={(e) => setSelectedFy(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedFy(e.target.value);
+                    onChangeFy?.(e.target.value);
+                  }}
                   title="অর্থবছর নির্বাচন"
                   className="min-h-[44px] rounded-xl border border-slate-300 px-2.5 py-2 bg-white font-bold"
                 >

@@ -52,6 +52,8 @@ import {
 
 interface RegistersViewProps {
   db: AllocationDatabase;
+  controlledFy?: string;
+  onChangeFy?: (fy: string) => void;
   activeRegisterId: RegisterId;
   openTrigger?: number;
   onSelectRegister: (regId: RegisterId) => void;
@@ -83,6 +85,8 @@ const REGISTER_ICON_META: Record<
 
 export const RegistersView: React.FC<RegistersViewProps> = ({
   db,
+  controlledFy,
+  onChangeFy,
   activeRegisterId,
   openTrigger = 0,
   onSelectRegister,
@@ -93,7 +97,7 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
   const [showIconGrid, setShowIconGrid] = useState<boolean>(openTrigger === 0);
 
   const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
-  const [selectedFy, setSelectedFy] = useState<string>(() => defaultFy);
+  const [selectedFy, setSelectedFy] = useState<string>(() => controlledFy || defaultFy);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -108,10 +112,10 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
     }
   }, [openTrigger]);
 
-  // Keep selectedFy aligned if user changes default FY in Settings
+  // Keep selectedFy aligned if user changes top header FY or default FY in Settings
   useEffect(() => {
-    setSelectedFy(defaultFy);
-  }, [defaultFy]);
+    setSelectedFy(controlledFy || defaultFy);
+  }, [controlledFy, defaultFy]);
 
   const fyOptions = useMemo(() => {
     const dates = [
@@ -350,6 +354,7 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
               value={selectedFy}
               onChange={(e) => {
                 setSelectedFy(e.target.value);
+                onChangeFy?.(e.target.value);
                 setStartDate('');
                 setEndDate('');
               }}
