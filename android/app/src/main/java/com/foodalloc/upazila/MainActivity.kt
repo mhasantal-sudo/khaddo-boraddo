@@ -51,7 +51,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var retryButton: MaterialButton
     private lateinit var assetLoader: WebViewAssetLoader
 
-    private val initialUrl = "https://ais-dev-b7q6p6ji3rthtro2omrjyj-222504639342.asia-northeast1.run.app"
+    private val initialUrl = "https://appassets.androidplatform.net/index.html"
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var pendingAuthCallbackJson: String? = null
     private var isPageLoaded = false
@@ -226,41 +226,61 @@ class MainActivity : AppCompatActivity() {
                         if (window.__androidDownloadHooked) return;
                         window.__androidDownloadHooked = true;
                         window.__androidBlobMap = window.__androidBlobMap || {};
+
+                        if (window.AndroidBlobBridge && window.AndroidBlobBridge.printCurrentPage) {
+                            window.print = function() {
+                                window.AndroidBlobBridge.printCurrentPage();
+                            };
+                        }
+
                         var origCreate = URL.createObjectURL;
                         URL.createObjectURL = function(blob) {
                             var url = origCreate.call(URL, blob);
                             if (blob) {
                                 window.__androidBlobMap[url] = blob;
-                                var bType = (blob.type || '').toLowerCase();
-                                if (bType.indexOf('csv') !== -1 || bType.indexOf('json') !== -1 || bType.indexOf('pdf') !== -1) {
-                                    var reader = new FileReader();
-                                    reader.onloadend = function() {
-                                        var ext = bType.indexOf('pdf') !== -1 ? 'pdf' : (bType.indexOf('csv') !== -1 ? 'csv' : 'json');
-                                        if (window.AndroidBlobBridge) {
-                                            window.AndroidBlobBridge.saveBase64File(reader.result, 'khaddo-boraddo-' + Date.now() + '.' + ext, bType);
-                                        }
-                                    };
-                                    reader.readAsDataURL(blob);
-                                }
                             }
                             return url;
                         };
-                        document.addEventListener('click', function(ev) {
-                            var a = ev.target && ev.target.closest ? ev.target.closest('a[download]') : null;
-                            if (!a) return;
+
+                        var handledAnchors = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+                        function handleAnchorDownload(a, ev) {
+                            if (!a || !window.AndroidBlobBridge) return false;
+                            if (handledAnchors && handledAnchors.has(a)) return true;
                             var href = a.getAttribute('href') || '';
-                            var fname = a.getAttribute('download') || 'khaddo-boraddo-file';
-                            if (href.indexOf('data:') === 0 && window.AndroidBlobBridge) {
-                                ev.preventDefault();
+                            var fname = a.getAttribute('download') || '';
+                            if (!fname && href.indexOf('blob:') !== 0 && href.indexOf('data:') !== 0) return false;
+                            if (!fname) fname = 'khaddo-boraddo-file';
+
+                            if (href.indexOf('data:') === 0) {
+                                if (ev && ev.preventDefault) ev.preventDefault();
+                                if (handledAnchors) handledAnchors.add(a);
                                 window.AndroidBlobBridge.saveBase64File(href, fname, '');
-                            } else if (href.indexOf('blob:') === 0 && window.__androidBlobMap[href] && window.AndroidBlobBridge) {
-                                ev.preventDefault();
+                                return true;
+                            }
+                            if (href.indexOf('blob:') === 0 && window.__androidBlobMap[href]) {
+                                if (ev && ev.preventDefault) ev.preventDefault();
+                                if (handledAnchors) handledAnchors.add(a);
                                 var b = window.__androidBlobMap[href];
                                 var r = new FileReader();
                                 r.onloadend = function() {
                                     window.AndroidBlobBridge.saveBase64File(r.result, fname, b.type || '');
                                 };
                                 r.readAsDataURL(b);
+                                return true;
+                            }
+                            return false;
+                        }
+
+                        var origAnchorClick = HTMLAnchorElement.prototype.click;
+                        HTMLAnchorElement.prototype.click = function() {
+                            if (handleAnchorDownload(this, null)) return;
+                            return origAnchorClick.apply(this, arguments);
+                        };
+
+                        document.addEventListener('click', function(ev) {
+                            var a = ev.target && ev.target.closest ? ev.target.closest('a[download]') : null;
+                            if (a) {
+                                handleAnchorDownload(a, ev);
                             }
                         }, true);
                     })();
@@ -311,7 +331,7 @@ class MainActivity : AppCompatActivity() {
     inner class AndroidBlobBridge {
         @JavascriptInterface
         fun saveBase64File(base64Data: String, fileName: String, mimeType: String) {
-            runOnUiThread {
+            Thread {
                 try {
                     val cleanBase64 = if (base64Data.contains(",")) base64Data.substringAfter(",") else base64Data
                     val bytes = Base64.decode(cleanBase64, Base64.DEFAULT)
@@ -319,6 +339,7 @@ class MainActivity : AppCompatActivity() {
                     val resolvedMime = when {
                         mimeType.isNotBlank() -> mimeType
                         safeName.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
+                        safeName.endsWith(".xlsx", ignoreCase = true) -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                         safeName.endsWith(".json", ignoreCase = true) -> "application/json"
                         safeName.endsWith(".zip", ignoreCase = true) -> "application/zip"
                         safeName.endsWith(".txt", ignoreCase = true) -> "text/plain"
@@ -339,16 +360,25 @@ class MainActivity : AppCompatActivity() {
                             contentResolver.update(uri, values, null, null)
                         }
                     } else {
-                        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                        if (!dir.exists()) dir.mkdirs()
-                        val outFile = File(dir, safeName)
+                        val targetDir = try {
+                            val pubDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                            if (!pubDir.exists()) pubDir.mkdirs()
+                            pubDir
+                        } catch (_: Exception) {
+                            getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                        }
+                        val outFile = File(targetDir, safeName)
                         FileOutputStream(outFile).use { it.write(bytes) }
                     }
-                    Toast.makeText(this@MainActivity, "ফাইল ডাউনলোড সম্পন্ন: $safeName", Toast.LENGTH_LONG).show()
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "ফাইল ডাউনলোড সম্পন্ন: $safeName", Toast.LENGTH_LONG).show()
+                    }
                 } catch (e: Exception) {
-                    Toast.makeText(this@MainActivity, "সেভ ব্যর্থ: ${e.message}", Toast.LENGTH_LONG).show()
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "সেভ ব্যর্থ: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
-            }
+            }.start()
         }
 
         @JavascriptInterface

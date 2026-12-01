@@ -1071,8 +1071,9 @@ async function startServer() {
     const config: AndroidAppConfig = {
       ...DEFAULT_ANDROID_CONFIG,
       ...incoming,
+      targetUrl: DEFAULT_ANDROID_CONFIG.targetUrl,
       versionCode: Number(incoming.versionCode ?? DEFAULT_ANDROID_CONFIG.versionCode),
-      bundleOfflineAssets: hasDist,
+      bundleOfflineAssets: true,
     };
 
     const errors = validateAndroidConfig(config);
@@ -1349,7 +1350,8 @@ async function startServer() {
         ...(typeof req.query.packageName === 'string' && req.query.packageName.trim()
           ? { packageName: req.query.packageName.trim() }
           : {}),
-        bundleOfflineAssets: hasDist,
+        targetUrl: DEFAULT_ANDROID_CONFIG.targetUrl,
+        bundleOfflineAssets: true,
       };
 
       packageWebSourceIntoZip(zip, __dirname, '');
@@ -1444,10 +1446,8 @@ async function startServer() {
         ...(typeof body.packageName === 'string' && body.packageName.trim()
           ? { packageName: body.packageName.trim() }
           : {}),
-        ...(typeof body.targetUrl === 'string' && body.targetUrl.trim()
-          ? { targetUrl: body.targetUrl.trim() }
-          : {}),
-        bundleOfflineAssets: false,
+        targetUrl: DEFAULT_ANDROID_CONFIG.targetUrl,
+        bundleOfflineAssets: true,
       };
 
       packageWebSourceIntoZip(zip, __dirname, '');

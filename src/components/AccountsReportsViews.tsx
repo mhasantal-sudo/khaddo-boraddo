@@ -71,7 +71,7 @@ import {
   toHtmlDateInputValue,
   triggerDatePicker,
 } from '../shared/bnUtils';
-import { triggerBlobDownload } from '../shared/downloadUtils';
+import { triggerBlobDownload, triggerSafePrint } from '../shared/downloadUtils';
 
 type ActionResult = { ok: boolean; message?: string; error?: string };
 
@@ -1335,7 +1335,7 @@ export const Reg1View: React.FC<{
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => triggerSafePrint()}
                 className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5 text-[#E2136E]" />
@@ -1634,7 +1634,7 @@ export const Reg2View: React.FC<{
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={() => triggerSafePrint()}
             className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
           >
             <Printer className="h-3.5 w-3.5 text-[#E2136E]" />
@@ -1891,7 +1891,7 @@ export const SalaryScheduleView: React.FC<{
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => triggerSafePrint()}
                 className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5 text-[#E2136E]" />
@@ -2530,7 +2530,7 @@ export const KhaScheduleView: React.FC<{
             </button>
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() => triggerSafePrint()}
               className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
             >
               <Printer className="h-3.5 w-3.5 text-[#E2136E]" />
@@ -2838,7 +2838,7 @@ export const SurrenderView: React.FC<{
               )}
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => triggerSafePrint()}
                 className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5 text-[#E2136E]" />
@@ -3107,7 +3107,7 @@ export const ProcurementDemandView: React.FC<{
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => triggerSafePrint()}
                 className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5 text-[#E2136E]" />
@@ -3748,7 +3748,7 @@ export const MexpView: React.FC<{
               )}
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => triggerSafePrint()}
                 className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5 text-[#E2136E]" />
@@ -4254,7 +4254,7 @@ export const ReimbursementReportView: React.FC<{
               )}
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => triggerSafePrint()}
                 className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5 text-[#E2136E]" />

@@ -47,7 +47,7 @@ import {
   triggerDatePicker,
   uid,
 } from '../shared/bnUtils';
-import { triggerBlobDownload } from '../shared/downloadUtils';
+import { triggerBlobDownload, triggerSafePrint } from '../shared/downloadUtils';
 import {
   buildPreOctSalaryRoster,
   buildSalaryEmployeeRoster,
@@ -2235,7 +2235,7 @@ export const AccountsCashBookView: React.FC<{
 
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() => triggerSafePrint()}
               className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 font-bold text-slate-800 cursor-pointer whitespace-nowrap"
             >
               <Printer className="h-3.5 w-3.5 text-[#E2136E]" />

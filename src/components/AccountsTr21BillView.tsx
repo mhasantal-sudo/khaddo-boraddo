@@ -53,6 +53,7 @@ import {
   triggerDatePicker,
 } from '../shared/bnUtils';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
+import { triggerBlobDownload, triggerSafePrint } from '../shared/downloadUtils';
 
 type ActionResult = { ok: boolean; billId?: string; message?: string; error?: string };
 
@@ -666,7 +667,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
         pdf.addImage(cv.toDataURL('image/jpeg', 0.96), 'JPEG', 0, 0, 210, imgHeight);
       }
       const fname = `TR-Form-21_${editing?.voucher || 'Bill'}_${normFy}.pdf`.replace(/[^\w\-.]+/g, '_');
-      pdf.save(fname);
+      triggerBlobDownload(pdf.output('blob'), fname);
       onNotify?.(true, 'টি.আর. ফরম ২১ পিডিএফ ডাউনলোড হয়েছে।');
     } catch (err) {
       onNotify?.(
@@ -895,7 +896,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={() => triggerSafePrint()}
             className="min-h-[38px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
           >
             <Printer className="h-4 w-4 text-[#E2136E]" />

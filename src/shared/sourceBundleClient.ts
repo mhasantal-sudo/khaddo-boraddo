@@ -160,7 +160,8 @@ export async function fetchAndroidSourceFilesWithFallback(
     ...DEFAULT_ANDROID_CONFIG,
     appName: appName?.trim() || DEFAULT_ANDROID_CONFIG.appName,
     packageName: packageName?.trim() || DEFAULT_ANDROID_CONFIG.packageName,
-    targetUrl: typeof window !== 'undefined' ? window.location.origin : DEFAULT_ANDROID_CONFIG.targetUrl,
+    targetUrl: DEFAULT_ANDROID_CONFIG.targetUrl,
+    bundleOfflineAssets: true,
   };
   try {
     const res = await fetch(`${apiBaseOrigin}/api/android-source-files`, {

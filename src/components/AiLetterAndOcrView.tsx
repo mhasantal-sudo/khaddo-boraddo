@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import html2canvas from 'html2canvas-pro';
 import { jsPDF } from 'jspdf';
 import * as XLSX from 'xlsx';
+import { triggerBlobDownload } from '../shared/downloadUtils';
 import {
   BookMarked,
   Camera,
@@ -810,7 +811,11 @@ export const AiLetterAndOcrView: React.FC<AiLetterAndOcrViewProps> = ({
     const ws = XLSX.utils.aoa_to_sheet(aoa);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'OCR_Table');
-    XLSX.writeFile(wb, `${(table.title || 'ocr-table').slice(0, 30)}.xlsx`);
+    const wbOut = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+    const excelBlob = new Blob([wbOut], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    triggerBlobDownload(excelBlob, `${(table.title || 'ocr-table').slice(0, 30)}.xlsx`);
   };
 
   const filteredTemplates = useMemo(() => {

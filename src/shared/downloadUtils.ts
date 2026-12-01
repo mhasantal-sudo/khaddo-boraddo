@@ -1,5 +1,18 @@
 interface AndroidBlobBridgeSaveHandle {
   saveBase64File?: (dataUrl: string, fileName: string, mimeType: string) => void;
+  printCurrentPage?: () => void;
+}
+
+export function triggerSafePrint(): void {
+  if (typeof window === 'undefined') return;
+  const bridge = (
+    window as unknown as { AndroidBlobBridge?: AndroidBlobBridgeSaveHandle }
+  ).AndroidBlobBridge;
+  if (bridge?.printCurrentPage) {
+    bridge.printCurrentPage();
+    return;
+  }
+  window.print();
 }
 
 export function triggerBlobDownload(blob: Blob, fileName: string): void {

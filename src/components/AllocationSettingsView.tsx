@@ -818,7 +818,8 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
         ...DEFAULT_ANDROID_CONFIG,
         appName: apkAppName.trim() || DEFAULT_ANDROID_CONFIG.appName,
         packageName: apkPackage.trim() || DEFAULT_ANDROID_CONFIG.packageName,
-        targetUrl: isAndroidWebViewOrigin() ? LIVE_PWA_APP_URL : window.location.origin,
+        targetUrl: DEFAULT_ANDROID_CONFIG.targetUrl,
+        bundleOfflineAssets: true,
         webSeed: { db, sheetsConfig },
       };
       const res = await fetch(`${apiBaseOrigin}/api/build-android-project`, {
@@ -955,7 +956,8 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
             isPrivateRepo: ghPrivateRepo,
             appName: apkAppName.trim() || DEFAULT_ANDROID_CONFIG.appName,
             packageName: apkPackage.trim() || DEFAULT_ANDROID_CONFIG.packageName,
-            targetUrl: isAndroidWebViewOrigin() ? LIVE_PWA_APP_URL : window.location.origin,
+            targetUrl: DEFAULT_ANDROID_CONFIG.targetUrl,
+            bundleOfflineAssets: true,
           }),
         });
         const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -4404,16 +4406,12 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
           apkAppName.trim() || DEFAULT_ANDROID_CONFIG.appName
         )}&packageName=${encodeURIComponent(
           apkPackage.trim() || DEFAULT_ANDROID_CONFIG.packageName
-        )}&targetUrl=${encodeURIComponent(
-          isAndroidWebViewOrigin() ? LIVE_PWA_APP_URL : currentOrigin
-        )}`;
+        )}&targetUrl=${encodeURIComponent(DEFAULT_ANDROID_CONFIG.targetUrl)}`;
         const fullAndroidZipUrl = `${serverBase}/api/build-android-project?appName=${encodeURIComponent(
           apkAppName.trim() || DEFAULT_ANDROID_CONFIG.appName
         )}&packageName=${encodeURIComponent(
           apkPackage.trim() || DEFAULT_ANDROID_CONFIG.packageName
-        )}&targetUrl=${encodeURIComponent(
-          isAndroidWebViewOrigin() ? LIVE_PWA_APP_URL : currentOrigin
-        )}`;
+        )}&targetUrl=${encodeURIComponent(DEFAULT_ANDROID_CONFIG.targetUrl)}`;
 
         const copyDirectLink = async (urlToCopy: string, label: string) => {
           try {

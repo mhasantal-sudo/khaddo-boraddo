@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
+import { triggerBlobDownload } from '../shared/downloadUtils';
 import {
   ArrowLeft,
   ArrowRightLeft,
@@ -1873,7 +1874,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     wsInfo['!cols'] = [{ wch: 18 }, { wch: 36 }, { wch: 26 }];
     XLSX.utils.book_append_sheet(wb, wsInfo, 'Instructions');
 
-    XLSX.writeFile(wb, `${selectedCategory}-প্রকল্প-টেম্পলেট.xlsx`);
+    const wbOut = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+    const excelBlob = new Blob([wbOut], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    triggerBlobDownload(excelBlob, `${selectedCategory}-প্রকল্প-টেম্পলেট.xlsx`);
     setFeedback({ ok: true, text: 'প্রকল্প এক্সেল টেম্পলেট ডাউনলোড হয়েছে।' });
   };
 
