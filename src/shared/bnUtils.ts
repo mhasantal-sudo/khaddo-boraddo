@@ -833,14 +833,25 @@ export function namesFuzzyMatch(a: string | null | undefined, b: string | null |
   return false;
 }
 
+export function isPlaceholderUnion(s: string | null | undefined): boolean {
+  const base = bnToEnDigits(String(s ?? ''))
+    .normalize('NFC')
+    .trim()
+    .toLowerCase();
+  if (!base || /^[\u2014\u2013\-_.()—–\s]+$/.test(base)) return true;
+  return ['নেই', 'n/a', 'na', 'nil', 'none', 'null'].includes(base);
+}
+
 export function unionsLikelyMatch(a: string | null | undefined, b: string | null | undefined): boolean {
-  const clean = (s: string | null | undefined) =>
-    bnToEnDigits(String(s ?? ''))
+  const clean = (s: string | null | undefined) => {
+    if (isPlaceholderUnion(s)) return '';
+    return bnToEnDigits(String(s ?? ''))
       .normalize('NFC')
       .trim()
       .toLowerCase()
       .replace(/(ইউনিয়ন|ইউনিয়ন|ইউপি|পৌরসভা|উপজেলা|সদর|union|pourashava|municipality|upazila)/g, '')
-      .replace(/[.,।\-_\s]+/g, '');
+      .replace(/[.,।\-_\u2014\u2013()—–\s]+/g, '');
+  };
   const ca = clean(a);
   const cb = clean(b);
   if (!ca || !cb) return false;

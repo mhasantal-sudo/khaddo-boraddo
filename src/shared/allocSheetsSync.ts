@@ -41,7 +41,7 @@ import {
 } from '../types/allocation';
 import { createDefaultLetterTemplates } from './letterTemplates';
 import { SOURCE_DATA_SPREADSHEET_ID, type DriveSpreadsheetFile } from '../types/grain';
-import { bnToEnDigits, fiscalYearLabel, isChallanOnOrBeforeDo, isFireServiceLabel, isSamePartyName, memosLikelyMatch, namesFuzzyMatch, namesLikelyMatch, normChallanNo, normDoNo, normMemoNo, normPersonName, parseMonthYear, parseNum, round2, round3, toBnDigits, toIsoDateStr, uid } from './bnUtils';
+import { bnToEnDigits, fiscalYearLabel, isChallanOnOrBeforeDo, isFireServiceLabel, isPlaceholderUnion, isSamePartyName, memosLikelyMatch, namesFuzzyMatch, namesLikelyMatch, normChallanNo, normDoNo, normMemoNo, normPersonName, parseMonthYear, parseNum, round2, round3, toBnDigits, toIsoDateStr, uid, unionsLikelyMatch } from './bnUtils';
 import { callGasAction } from './gasBridge';
 import {
   GoogleAuthExpiredError,
@@ -1831,13 +1831,17 @@ export function buildAllocationDbFromRawTables(
       accounts,
       officer
     ).bundle;
-    if (chunkedAccountsBackup && Array.isArray(chunkedAccountsBackup.bills) && chunkedAccountsBackup.bills.length > 0) {
-      const backupBillById = new Map(chunkedAccountsBackup.bills.map((b) => [b.id, b]));
-      accounts = {
-        ...accounts,
-        bills: accounts.bills.map((b) => {
+    if (chunkedAccountsBackup) {
+      let nextBills = accounts.bills;
+      if (Array.isArray(chunkedAccountsBackup.bills) && chunkedAccountsBackup.bills.length > 0) {
+        const backupBillById = new Map(chunkedAccountsBackup.bills.map((b) => [b.id, b]));
+        nextBills = accounts.bills.map((b) => {
           const bk = backupBillById.get(b.id);
-          if (!bk || !isSalaryBillRecord(b)) return b;
+          if (!bk) return b;
+          const lockedCarry = !b.entriesLocked && bk.entriesLocked ? { entriesLocked: true } : {};
+          if (!isSalaryBillRecord(b)) {
+            return Object.keys(lockedCarry).length > 0 ? { ...b, ...lockedCarry } : b;
+          }
           const bEntries = b.salaryEmployeeEntries || [];
           const bkEntries = bk.salaryEmployeeEntries || [];
           const bHasCorruption =
@@ -1865,9 +1869,10 @@ export function buildAllocationDbFromRawTables(
           const shouldTakeBackupEntries =
             bkEntries.length > 0 &&
             !bkHasCorruption &&
-            (bEntries.length === 0 || bHasCorruption);
+            (bEntries.length === 0 || (bHasCorruption && !b.entriesLocked));
           return {
             ...b,
+            ...lockedCarry,
             ...(!b.salaryBreakdown?.length && bk.salaryBreakdown?.length
               ? { salaryBreakdown: bk.salaryBreakdown }
               : {}),
@@ -1885,7 +1890,56 @@ export function buildAllocationDbFromRawTables(
                 }
               : {}),
           };
-        }),
+        });
+      }
+
+      let nextPayMaster = accounts.payMaster;
+      if (Array.isArray(chunkedAccountsBackup.payMaster) && chunkedAccountsBackup.payMaster.length > 0) {
+        const pmNormKey = (p: AccountsDataBundle['payMaster'][number]) =>
+          `${bnToEnDigits(p.fy || '').trim()}::${String(p.name || '').trim().toLowerCase()}`;
+        if (accounts.payMaster.length === 0) {
+          nextPayMaster = chunkedAccountsBackup.payMaster;
+        } else {
+          const bkById = new Map(chunkedAccountsBackup.payMaster.map((p) => [p.id, p]));
+          const bkByName = new Map(chunkedAccountsBackup.payMaster.map((p) => [pmNormKey(p), p]));
+          const matchedBkIds = new Set<string>();
+          nextPayMaster = accounts.payMaster.map((p) => {
+            const bk = bkById.get(p.id) || bkByName.get(pmNormKey(p));
+            if (!bk) return p;
+            matchedBkIds.add(bk.id);
+            const bkUpdated = String(bk.updatedAt || '');
+            const pUpdated = String(p.updatedAt || '');
+            const bkNewer =
+              Boolean(bkUpdated) && (!pUpdated || bkUpdated > pUpdated);
+            const chosen = bkNewer ? bk : p;
+            const other = bkNewer ? p : bk;
+            const chosenDed = accNum(chosen.deduction);
+            const otherDed = accNum(other.deduction);
+            return {
+              ...chosen,
+              ...(chosenDed <= 0 && otherDed > 0 ? { deduction: otherDed } : {}),
+              ...(!chosen.updatedAt && other.updatedAt ? { updatedAt: other.updatedAt } : {}),
+              ...(!chosen.createdAt && other.createdAt ? { createdAt: other.createdAt } : {}),
+            };
+          });
+          const latestTabUpdated = accounts.payMaster.reduce(
+            (mx, p) => (p.updatedAt && p.updatedAt > mx ? p.updatedAt : mx),
+            ''
+          );
+          const tabKeys = new Set(accounts.payMaster.map(pmNormKey));
+          for (const bk of chunkedAccountsBackup.payMaster) {
+            if (matchedBkIds.has(bk.id) || tabKeys.has(pmNormKey(bk))) continue;
+            if (bk.updatedAt && (!latestTabUpdated || bk.updatedAt > latestTabUpdated)) {
+              nextPayMaster.push(bk);
+            }
+          }
+        }
+      }
+
+      accounts = {
+        ...accounts,
+        bills: nextBills,
+        payMaster: nextPayMaster,
       };
     }
   } else if (chunkedAccountsBackup) {
@@ -2606,12 +2660,95 @@ export function reconcileChallansAndDOs(db: AllocationDatabase): AllocationDatab
     return u;
   });
 
+  // Sync UNO Suballocation recipient/union/memo edits into already-issued UNO-based DOs
+  // (only for !requiresChallan categories like ভিডাব্লিউভি / ভিজিএফ মৎস্য; never alter Upazila dealer DOs)
+  const unoSubByNormId = new Map<string, UNOSuballocation>();
+  for (const u of enrichedUnoSubs) {
+    if (u.id && !CATEGORY_BY_NAME[u.category]?.requiresChallan) {
+      unoSubByNormId.set(normMemoNo(u.id), u);
+    }
+  }
+  const syncedDosFromUno = enrichedDos.map((d) => {
+    if (CATEGORY_BY_NAME[d.category]?.requiresChallan) return d;
+    let matchedUno: UNOSuballocation | undefined;
+    if (d.dealerAllocationId) {
+      const byId = unoSubByNormId.get(normMemoNo(d.dealerAllocationId));
+      if (
+        byId &&
+        byId.category === d.category &&
+        (!d.unoMemo || !byId.unoMemo || memosLikelyMatch(d.unoMemo, byId.unoMemo))
+      ) {
+        matchedUno = byId;
+      }
+    }
+    if (!matchedUno && d.unoMemo) {
+      const sameMemoQty = enrichedUnoSubs.filter(
+        (u) =>
+          u.category === d.category &&
+          !CATEGORY_BY_NAME[u.category]?.requiresChallan &&
+          u.unoMemo &&
+          memosLikelyMatch(u.unoMemo, d.unoMemo) &&
+          Math.abs((u.allocationQty || 0) - (d.allocationQty || 0)) <= 0.05 &&
+          ((!isPlaceholderUnion(u.unionName) &&
+            !isPlaceholderUnion(d.unionName) &&
+            unionsLikelyMatch(u.unionName, d.unionName)) ||
+            namesFuzzyMatch(u.recipientName, d.recipientName))
+      );
+      if (sameMemoQty.length === 1) {
+        matchedUno = sameMemoQty[0];
+      }
+    }
+    if (!matchedUno) return d;
+    const nextRecipient = matchedUno.recipientName.trim() || d.recipientName;
+    const nextUnion = !isPlaceholderUnion(matchedUno.unionName)
+      ? matchedUno.unionName.trim()
+      : d.unionName;
+    const nextUnoMemo = matchedUno.unoMemo.trim() || d.unoMemo;
+    const nextAllocId = d.dealerAllocationId || matchedUno.id;
+    if (
+      nextRecipient === d.recipientName &&
+      nextUnion === d.unionName &&
+      nextUnoMemo === d.unoMemo &&
+      nextAllocId === d.dealerAllocationId
+    ) {
+      return d;
+    }
+    return {
+      ...d,
+      dealerAllocationId: nextAllocId,
+      recipientName: nextRecipient,
+      unionName: nextUnion,
+      unoMemo: nextUnoMemo,
+    };
+  });
+
+  const updatedDoRecipientById = new Map<string, string>();
+  const updatedDoRecipientByNo = new Map<string, string>();
+  for (const d of syncedDosFromUno) {
+    updatedDoRecipientById.set(d.id, d.recipientName);
+    const nk = normDoNo(d.doNo);
+    if (nk) updatedDoRecipientByNo.set(`${d.category}::${nk}`, d.recipientName);
+  }
+  const syncedLsdDeliveries = (db.lsdDeliveries || []).map((del) => {
+    if (del.deliveryType && del.deliveryType !== 'do') return del;
+    const nextName =
+      (del.doId ? updatedDoRecipientById.get(del.doId) : undefined) ||
+      (del.doNo && del.category
+        ? updatedDoRecipientByNo.get(`${del.category}::${normDoNo(del.doNo)}`)
+        : undefined);
+    if (nextName && nextName !== del.recipientName) {
+      return { ...del, recipientName: nextName };
+    }
+    return del;
+  });
+
   return {
     ...db,
     unoSuballocations: enrichedUnoSubs,
     dealerSuballocations: enrichedSubs,
     challans: enrichedChallans,
-    doIssues: enrichedDos,
+    doIssues: syncedDosFromUno,
+    lsdDeliveries: syncedLsdDeliveries,
   };
 }
 
@@ -2716,9 +2853,10 @@ export function hasPopulatedAccountsData(
 export function mergeAllocationDatabasesPreserveLocal(
   localDb: AllocationDatabase,
   remoteDb: AllocationDatabase,
-  opts?: { deletedChallanKeys?: Set<string> }
+  opts?: { deletedChallanKeys?: Set<string>; preferLocal?: boolean }
 ): { merged: AllocationDatabase; preservedCount: number } {
   let preservedCount = 0;
+  const preferLocal = Boolean(opts?.preferLocal);
 
   const mergeByKey = <T>(
     remoteArr: T[] | undefined,
@@ -2728,6 +2866,27 @@ export function mergeAllocationDatabasesPreserveLocal(
     const safeRemote = Array.isArray(remoteArr) ? remoteArr : [];
     const safeLocal = Array.isArray(localArr) ? localArr : [];
     if (safeLocal.length === 0) return safeRemote;
+    if (preferLocal) {
+      const seen = new Set<string>();
+      for (const l of safeLocal) {
+        for (const k of getKeys(l)) {
+          if (k) seen.add(k);
+        }
+      }
+      const remoteOnly: T[] = [];
+      for (const r of safeRemote) {
+        const keys = getKeys(r).filter(Boolean);
+        const alreadyPresent = keys.some((k) => seen.has(k));
+        if (!alreadyPresent) {
+          remoteOnly.push(r);
+          for (const k of keys) seen.add(k);
+        }
+      }
+      if (JSON.stringify(safeLocal) !== JSON.stringify(safeRemote)) {
+        preservedCount += 1;
+      }
+      return remoteOnly.length > 0 ? [...safeLocal, ...remoteOnly] : safeLocal;
+    }
     const seen = new Set<string>();
     for (const r of safeRemote) {
       for (const k of getKeys(r)) {
@@ -2785,26 +2944,53 @@ export function mergeAllocationDatabasesPreserveLocal(
 
   // Challans: preserve unsynced local entries unless explicitly deleted locally
   const remoteChallans = Array.isArray(remoteDb.challans) ? remoteDb.challans : [];
-  const remoteChallanKeys = new Set<string>();
-  for (const c of remoteChallans) {
-    const n = normChallanNo(c.challanNo);
-    if (n) remoteChallanKeys.add(`${n}::${c.challanType}`);
-    if (c.id) remoteChallanKeys.add(`id::${c.id}`);
-  }
-  const extraChallans = (Array.isArray(localDb.challans) ? localDb.challans : []).filter((c) => {
-    const n = normChallanNo(c.challanNo);
-    const k = n ? `${n}::${c.challanType}` : `id::${c.id}`;
-    if (opts?.deletedChallanKeys?.has(k)) return false;
-    if (remoteChallanKeys.has(k) || (c.id && remoteChallanKeys.has(`id::${c.id}`))) {
-      return false;
+  const localChallans = Array.isArray(localDb.challans) ? localDb.challans : [];
+  let challans: ChallanRecord[];
+  if (preferLocal && localChallans.length > 0) {
+    const localChallanKeys = new Set<string>();
+    for (const c of localChallans) {
+      const n = normChallanNo(c.challanNo);
+      if (n) localChallanKeys.add(`${n}::${c.challanType}`);
+      if (c.id) localChallanKeys.add(`id::${c.id}`);
     }
-    preservedCount += 1;
-    return true;
-  });
-  const challans =
-    extraChallans.length > 0
-      ? sortChallansCleanly(deduplicateChallanRecords([...remoteChallans, ...extraChallans]))
-      : remoteChallans;
+    const extraRemoteChallans = remoteChallans.filter((c) => {
+      const n = normChallanNo(c.challanNo);
+      const k = n ? `${n}::${c.challanType}` : `id::${c.id}`;
+      if (opts?.deletedChallanKeys?.has(k)) return false;
+      if (localChallanKeys.has(k) || (c.id && localChallanKeys.has(`id::${c.id}`))) {
+        return false;
+      }
+      return true;
+    });
+    if (JSON.stringify(localChallans) !== JSON.stringify(remoteChallans)) {
+      preservedCount += 1;
+    }
+    challans =
+      extraRemoteChallans.length > 0
+        ? sortChallansCleanly(deduplicateChallanRecords([...localChallans, ...extraRemoteChallans]))
+        : localChallans;
+  } else {
+    const remoteChallanKeys = new Set<string>();
+    for (const c of remoteChallans) {
+      const n = normChallanNo(c.challanNo);
+      if (n) remoteChallanKeys.add(`${n}::${c.challanType}`);
+      if (c.id) remoteChallanKeys.add(`id::${c.id}`);
+    }
+    const extraChallans = localChallans.filter((c) => {
+      const n = normChallanNo(c.challanNo);
+      const k = n ? `${n}::${c.challanType}` : `id::${c.id}`;
+      if (opts?.deletedChallanKeys?.has(k)) return false;
+      if (remoteChallanKeys.has(k) || (c.id && remoteChallanKeys.has(`id::${c.id}`))) {
+        return false;
+      }
+      preservedCount += 1;
+      return true;
+    });
+    challans =
+      extraChallans.length > 0
+        ? sortChallansCleanly(deduplicateChallanRecords([...remoteChallans, ...extraChallans]))
+        : remoteChallans;
+  }
 
   const foodDealers = mergeByKey(remoteDb.foodDealers, localDb.foodDealers, (d) => [
     d.id,
@@ -2866,16 +3052,97 @@ export function mergeAllocationDatabasesPreserveLocal(
   if (!hasPopulatedAccountsData(remoteDb.accounts) && hasPopulatedAccountsData(localDb.accounts)) {
     accounts = localDb.accounts;
     preservedCount += 1;
+  } else if (preferLocal && localDb.accounts && remoteDb.accounts) {
+    const la = localDb.accounts;
+    const ra = remoteDb.accounts;
+    const mergedReg1 = mergeByKey(ra.reg1, la.reg1, (r) => [r.id]);
+    const mergedBills = mergeByKey(ra.bills, la.bills, (b) => [b.id]);
+    const pmKey = (p: AccountsDataBundle['payMaster'][number]) =>
+      `${bnToEnDigits(p.fy || '').trim()}::${p.id}`;
+    const pmNameKey = (p: AccountsDataBundle['payMaster'][number]) =>
+      `${bnToEnDigits(p.fy || '').trim()}::${String(p.name || '').trim().toLowerCase()}`;
+    const raPmByKey = new Map(ra.payMaster.map((p) => [pmKey(p), p]));
+    const raPmByName = new Map(ra.payMaster.map((p) => [pmNameKey(p), p]));
+    const seenPmKeys = new Set<string>();
+    const mergedPayMaster: AccountsDataBundle['payMaster'] = [];
+    for (const lp of la.payMaster) {
+      const rp = raPmByKey.get(pmKey(lp)) || raPmByName.get(pmNameKey(lp));
+      seenPmKeys.add(pmKey(lp));
+      seenPmKeys.add(pmNameKey(lp));
+      if (!rp) {
+        mergedPayMaster.push(lp);
+        continue;
+      }
+      const lUpd = String(lp.updatedAt || '');
+      const rUpd = String(rp.updatedAt || '');
+      const takeRemote = Boolean(rUpd && lUpd && rUpd > lUpd);
+      const chosen = takeRemote ? rp : lp;
+      const other = takeRemote ? lp : rp;
+      const chosenDed = accNum(chosen.deduction);
+      const otherDed = accNum(other.deduction);
+      mergedPayMaster.push({
+        ...chosen,
+        ...(chosenDed <= 0 && otherDed > 0 ? { deduction: otherDed } : {}),
+        ...(!chosen.updatedAt && other.updatedAt ? { updatedAt: other.updatedAt } : {}),
+        ...(!chosen.createdAt && other.createdAt ? { createdAt: other.createdAt } : {}),
+      });
+    }
+    for (const rp of ra.payMaster) {
+      if (seenPmKeys.has(pmKey(rp)) || seenPmKeys.has(pmNameKey(rp))) continue;
+      mergedPayMaster.push(rp);
+    }
+    const mergedSalary = mergeByKey(ra.salary, la.salary, (s) => [s.id]);
+    const mergedKha = mergeByKey(ra.kha, la.kha, (k) => [k.id, `${k.fy}::${k.code}`]);
+    const mergedMexp = mergeByKey(ra.mexp, la.mexp, (m) => [m.id, `${m.fy}::${m.month}`]);
+    const mergedNotes = mergeByKey(ra.notes, la.notes, (n) => [n.id, `${n.fy}::${n.key}`]);
+    const mergedSectors = mergeByKey(ra.sectors, la.sectors, (s) => [s.code]);
+    const mergedTaxRates = { ...(ra.taxRates || {}), ...(la.taxRates || {}) };
+    const mergedProcByFy = {
+      ...(ra.settings?.procRatesByFy || {}),
+      ...(la.settings?.procRatesByFy || {}),
+    };
+    accounts = {
+      settings: {
+        ...(ra.settings || {}),
+        ...(la.settings || {}),
+        procRatesByFy: mergedProcByFy,
+      },
+      sectors: mergedSectors,
+      taxRates: mergedTaxRates,
+      reg1: mergedReg1,
+      bills: mergedBills,
+      payMaster: mergedPayMaster,
+      salary: mergedSalary,
+      kha: mergedKha,
+      mexp: mergedMexp,
+      notes: mergedNotes,
+    };
+    if (JSON.stringify(la) !== JSON.stringify(ra)) {
+      preservedCount += 1;
+    }
+  } else if (preferLocal && localDb.accounts && !remoteDb.accounts) {
+    accounts = localDb.accounts;
+    preservedCount += 1;
   } else if (remoteDb.accounts && localDb.accounts) {
     const localBillById = new Map((localDb.accounts.bills || []).map((b) => [b.id, b]));
     const remoteBillIds = new Set((remoteDb.accounts.bills || []).map((b) => b.id));
     let billPreserved = false;
     const mergedBills = (remoteDb.accounts.bills || []).map((rb) => {
       const lb = localBillById.get(rb.id);
-      if (!lb || !isSalaryBillRecord(rb)) return rb;
+      if (!lb) return rb;
+      const lockedCarry = !rb.entriesLocked && lb.entriesLocked ? { entriesLocked: true } : {};
+      if (!isSalaryBillRecord(rb)) {
+        if (Object.keys(lockedCarry).length > 0) {
+          billPreserved = true;
+          return { ...rb, ...lockedCarry };
+        }
+        return rb;
+      }
       const rEntries = rb.salaryEmployeeEntries || [];
       const lEntries = lb.salaryEmployeeEntries || [];
-      if (lEntries.length === 0) return rb;
+      if (lEntries.length === 0) {
+        return Object.keys(lockedCarry).length > 0 ? { ...rb, ...lockedCarry } : rb;
+      }
       const rGross = (rb.items || []).reduce((s, it) => s + accNum(it.amt), 0);
       const lGross = (lb.items || []).reduce((s, it) => s + accNum(it.amt), 0);
       if (Math.abs(rGross - lGross) > 1) return rb;
@@ -2899,10 +3166,11 @@ export function mergeAllocationDatabasesPreserveLocal(
         });
         return c.dedCorrupted || c.grossCorrupted;
       })();
-      if (!lCorrupt && (rEntries.length === 0 || rCorrupt)) {
+      if (!lCorrupt && (rEntries.length === 0 || (rCorrupt && !rb.entriesLocked))) {
         billPreserved = true;
         return {
           ...rb,
+          ...lockedCarry,
           salaryEmployeeEntries: lEntries,
           salaryEmployeeNames: lb.salaryEmployeeNames || lEntries.map((e) => e.name),
           deds: lb.deds?.length ? lb.deds : rb.deds,
@@ -2911,29 +3179,62 @@ export function mergeAllocationDatabasesPreserveLocal(
             : {}),
         };
       }
+      if (Object.keys(lockedCarry).length > 0) {
+        billPreserved = true;
+        return { ...rb, ...lockedCarry };
+      }
       return rb;
     });
     const extraLocalBills = (localDb.accounts.bills || []).filter((lb) => !remoteBillIds.has(lb.id));
     if (extraLocalBills.length > 0) billPreserved = true;
 
-    const localPmByKey = new Map(
-      (localDb.accounts.payMaster || []).map((p) => [`${p.fy}::${p.id}`, p])
-    );
+    const pmKey = (p: AccountsDataBundle['payMaster'][number]) =>
+      `${bnToEnDigits(p.fy || '').trim()}::${p.id}`;
+    const pmNameKey = (p: AccountsDataBundle['payMaster'][number]) =>
+      `${bnToEnDigits(p.fy || '').trim()}::${String(p.name || '').trim().toLowerCase()}`;
+    const localPmByKey = new Map((localDb.accounts.payMaster || []).map((p) => [pmKey(p), p]));
+    const localPmByName = new Map((localDb.accounts.payMaster || []).map((p) => [pmNameKey(p), p]));
+    const matchedLocalPmIds = new Set<string>();
     let pmPreserved = false;
     const mergedPayMaster = (remoteDb.accounts.payMaster || []).map((rp) => {
-      const lp = localPmByKey.get(`${rp.fy}::${rp.id}`);
-      if (lp && accNum(rp.deduction) <= 0 && accNum(lp.deduction) > 0) {
+      const lp = localPmByKey.get(pmKey(rp)) || localPmByName.get(pmNameKey(rp));
+      if (!lp) return rp;
+      matchedLocalPmIds.add(lp.id);
+      const lUpd = String(lp.updatedAt || '');
+      const rUpd = String(rp.updatedAt || '');
+      if (lUpd && (!rUpd || lUpd > rUpd)) {
+        pmPreserved = true;
+        const lDed = accNum(lp.deduction);
+        const rDed = accNum(rp.deduction);
+        return {
+          ...lp,
+          ...(lDed <= 0 && rDed > 0 ? { deduction: rDed } : {}),
+        };
+      }
+      if (accNum(rp.deduction) <= 0 && accNum(lp.deduction) > 0) {
         pmPreserved = true;
         return { ...rp, deduction: lp.deduction };
       }
       return rp;
     });
+    const maxRemotePmUpdated = (remoteDb.accounts.payMaster || []).reduce(
+      (mx, rp) => (rp.updatedAt && rp.updatedAt > mx ? rp.updatedAt : mx),
+      ''
+    );
+    const extraLocalPm = (localDb.accounts.payMaster || []).filter((lp) => {
+      if (matchedLocalPmIds.has(lp.id)) return false;
+      if ((remoteDb.accounts?.payMaster || []).length === 0) return true;
+      return Boolean(lp.updatedAt && (!maxRemotePmUpdated || lp.updatedAt > maxRemotePmUpdated));
+    });
+    if (extraLocalPm.length > 0) {
+      pmPreserved = true;
+    }
 
     if (billPreserved || pmPreserved) {
       accounts = {
         ...remoteDb.accounts,
         bills: [...mergedBills, ...extraLocalBills],
-        payMaster: mergedPayMaster,
+        payMaster: [...mergedPayMaster, ...extraLocalPm],
       };
       preservedCount += 1;
     }
@@ -2951,7 +3252,7 @@ export function mergeAllocationDatabasesPreserveLocal(
   );
 
   const merged = reconcileChallansAndDOs({
-    ...remoteDb,
+    ...(preferLocal ? localDb : remoteDb),
     ministryAllocations,
     dcAllocations,
     dealerSuballocations,
@@ -2967,7 +3268,11 @@ export function mergeAllocationDatabasesPreserveLocal(
     millers,
     rates,
     lsdReceiptSectors:
-      lsdReceiptSectors.length > 0 ? lsdReceiptSectors : remoteDb.lsdReceiptSectors,
+      lsdReceiptSectors.length > 0
+        ? lsdReceiptSectors
+        : preferLocal
+          ? localDb.lsdReceiptSectors
+          : remoteDb.lsdReceiptSectors,
     lsdKhamars,
     lsdDeliveries,
     lsdEmptyBags,
@@ -4470,6 +4775,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     salaryEmployeeNames: ['salaryemployeenames'],
     salaryMonth: ['salarymonth', 'বেতনেরমাস'],
     salaryEmployeeEntriesJson: ['salaryemployeeentriesjson', 'salaryemployeeentries'],
+    entriesLocked: ['entrieslocked', 'locked'],
     id: ['id'],
   },
   accountsPayMaster: {
@@ -4481,6 +4787,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     nid: ['nid'],
     deduction: ['deduction', 'totaldeduction', 'মোটকর্তন', 'কর্তন'],
     itemsJson: ['itemsjson'],
+    updatedAt: ['updatedat', 'lastupdated'],
     id: ['id'],
   },
   accountsSalary: {
@@ -4808,7 +5115,12 @@ export function projectPayloadRowsForExistingSheet(
   existingGrid: unknown[][],
   localePreferMdy = false
 ): { startRow: number; rows: Array<Array<string | number>> } {
-  if (payload.key === 'settings' || !existingGrid || existingGrid.length === 0) {
+  if (
+    payload.key === 'settings' ||
+    payload.key === 'accountsSettings' ||
+    !existingGrid ||
+    existingGrid.length === 0
+  ) {
     return { startRow: 1, rows: payload.rows };
   }
 
@@ -4936,6 +5248,7 @@ export function projectPayloadRowsForExistingSheet(
       'salaryEmployeeNames',
       'salaryMonth',
       'salaryEmployeeEntriesJson',
+      'entriesLocked',
     ]) {
       const extraIdx = activeHeaders.findIndex((h) => normColKey(h) === normColKey(extraBillCol));
       const alreadyInTarget = targetHeaders.some(
@@ -4943,6 +5256,17 @@ export function projectPayloadRowsForExistingSheet(
       );
       if (extraIdx >= 0 && !alreadyInTarget) {
         targetHeaders.push(extraBillCol);
+      }
+    }
+  }
+  if (payload.key === 'accountsPayMaster') {
+    for (const extraPmCol of ['deduction', 'updatedAt']) {
+      const extraIdx = activeHeaders.findIndex((h) => normColKey(h) === normColKey(extraPmCol));
+      const alreadyInTarget = targetHeaders.some(
+        (h) => activeAliasToIncomingIdx.get(normColKey(h)) === extraIdx
+      );
+      if (extraIdx >= 0 && !alreadyInTarget) {
+        targetHeaders.push(extraPmCol);
       }
     }
   }
@@ -5308,7 +5632,12 @@ var OLD_ID_FIRST_MAP_ = {
 
 function projectRowsForSheet_(sheet, t, isUsLocale) {
   var rows = t.rows;
-  if (t.key === 'settings' || t.name === 'Alloc_Settings') {
+  if (
+    t.key === 'settings' ||
+    t.name === 'Alloc_Settings' ||
+    t.key === 'accountsSettings' ||
+    t.name === 'Accounts_Settings'
+  ) {
     return { startRow: 1, rows: rows };
   }
   var lastRow = sheet.getLastRow();
@@ -5449,7 +5778,7 @@ function projectRowsForSheet_(sheet, t, isUsLocale) {
   if (!hasId && idInIdx >= 0) targetHeaders.push('id');
   if (needsChallanType) targetHeaders.push('challanType');
   if (t.key === 'accountsBills') {
-    var extraBillCols = ['withdrawn','withdrawDate','withdrawMonth','stampDeduction','billKind','salarySubType','salaryBreakdownJson','salaryEmployeeNames','salaryMonth','salaryEmployeeEntriesJson'];
+    var extraBillCols = ['withdrawn','withdrawDate','withdrawMonth','stampDeduction','billKind','salarySubType','salaryBreakdownJson','salaryEmployeeNames','salaryMonth','salaryEmployeeEntriesJson','entriesLocked'];
     for (var eb = 0; eb < extraBillCols.length; eb++) {
       var ebName = extraBillCols[eb];
       var ebNorm = normColKey_(ebName);
@@ -5463,6 +5792,24 @@ function projectRowsForSheet_(sheet, t, isUsLocale) {
           if (aliasMap[normColKey_(targetHeaders[eh2])] === ebInIdx) { foundEb = true; break; }
         }
         if (!foundEb) targetHeaders.push(ebName);
+      }
+    }
+  }
+  if (t.key === 'accountsPayMaster') {
+    var extraPmCols = ['deduction','updatedAt'];
+    for (var ep = 0; ep < extraPmCols.length; ep++) {
+      var epName = extraPmCols[ep];
+      var epNorm = normColKey_(epName);
+      var epInIdx = -1;
+      for (var ii3 = 0; ii3 < incomingHeaders.length; ii3++) {
+        if (normColKey_(incomingHeaders[ii3]) === epNorm) { epInIdx = ii3; break; }
+      }
+      if (epInIdx >= 0) {
+        var foundEp = false;
+        for (var eh3 = 0; eh3 < targetHeaders.length; eh3++) {
+          if (aliasMap[normColKey_(targetHeaders[eh3])] === epInIdx) { foundEp = true; break; }
+        }
+        if (!foundEp) targetHeaders.push(epName);
       }
     }
   }
@@ -5839,12 +6186,39 @@ function chunkSettingEntries(key: string, jsonStr: string): Array<[string, strin
   ];
 }
 
+function sanitizeSheetPayloadCell(val: unknown): string | number {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : 0;
+  }
+  if (typeof val === 'boolean') {
+    return val ? 'TRUE' : 'FALSE';
+  }
+  let s = String(val).replace(/\0/g, '');
+  if (s.length > 49500) {
+    s = s.slice(0, 49500);
+  }
+  if (
+    /^[=+@]/.test(s) ||
+    (s.startsWith('-') && !/^-\d+(?:\.\d+)?$/.test(s))
+  ) {
+    s = `'${s}`;
+  }
+  return s;
+}
+
+function sanitizeSheetPayloadRows(rows: Array<Array<string | number>>): Array<Array<string | number>> {
+  return rows.map((row) => row.map((cell) => sanitizeSheetPayloadCell(cell)));
+}
+
 export function buildAllocationSheetPayloads(
   db: AllocationDatabase,
   opts?: { skipChallansTab?: boolean }
 ): BuiltSheetTabPayload[] {
   const grProjectsList = db.projects.filter((r) => r.category === 'জি আর');
   const kabikhaProjectsList = db.projects.filter((r) => r.category !== 'জি আর');
+  const ensuredAccounts = ensureAccountsData(db.accounts, db.officer);
+  const accountsRows = buildAccountsRowsForTabs(ensuredAccounts);
 
   const allTabs: BuiltSheetTabPayload[] = [
     {
@@ -6342,7 +6716,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsSettings.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsSettings,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).settingsRows,
+      rows: accountsRows.settingsRows,
     },
     {
       key: 'accountsSectors',
@@ -6350,7 +6724,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsSectors.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsSectors,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).sectorsRows,
+      rows: accountsRows.sectorsRows,
     },
     {
       key: 'accountsTaxRates',
@@ -6358,7 +6732,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsTaxRates.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsTaxRates,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).taxRatesRows,
+      rows: accountsRows.taxRatesRows,
     },
     {
       key: 'accountsReg1',
@@ -6366,7 +6740,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsReg1.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsReg1,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).reg1Rows,
+      rows: accountsRows.reg1Rows,
     },
     {
       key: 'accountsBills',
@@ -6374,7 +6748,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsBills.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsBills,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).billsRows,
+      rows: accountsRows.billsRows,
     },
     {
       key: 'accountsPayMaster',
@@ -6382,7 +6756,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsPayMaster.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsPayMaster,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).payMasterRows,
+      rows: accountsRows.payMasterRows,
     },
     {
       key: 'accountsSalary',
@@ -6390,7 +6764,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsSalary.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsSalary,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).salaryRows,
+      rows: accountsRows.salaryRows,
     },
     {
       key: 'accountsKha',
@@ -6398,7 +6772,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsKha.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsKha,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).khaRows,
+      rows: accountsRows.khaRows,
     },
     {
       key: 'accountsMexp',
@@ -6406,7 +6780,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsMexp.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsMexp,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).mexpRows,
+      rows: accountsRows.mexpRows,
     },
     {
       key: 'accountsNotes',
@@ -6414,7 +6788,7 @@ export function buildAllocationSheetPayloads(
       aliases: ALLOC_SHEET_TABS.accountsNotes.aliases,
       exactOnly: true,
       columnAliases: TAB_COLUMN_ALIASES.accountsNotes,
-      rows: buildAccountsRowsForTabs(ensureAccountsData(db.accounts, db.officer)).notesRows,
+      rows: accountsRows.notesRows,
     },
     {
       key: 'settings',
@@ -6433,7 +6807,7 @@ export function buildAllocationSheetPayloads(
         ...chunkSettingEntries('lsdDeliveries', JSON.stringify(db.lsdDeliveries || [])),
         ...chunkSettingEntries('lsdEmptyBags', JSON.stringify(db.lsdEmptyBags || [])),
         ...chunkSettingEntries('lsdSettings', JSON.stringify(db.lsdSettings || DEFAULT_LSD_SETTINGS)),
-        ...chunkSettingEntries('accounts', JSON.stringify(ensureAccountsData(db.accounts, db.officer))),
+        ...chunkSettingEntries('accounts', JSON.stringify(ensuredAccounts)),
         ...chunkSettingEntries('accountTransactions', JSON.stringify(db.accountTransactions || [])),
         ...chunkSettingEntries('accountBudgets', JSON.stringify(db.accountBudgets || [])),
         ...chunkSettingEntries('letterTemplates', JSON.stringify(db.letterTemplates || [])),
@@ -6442,9 +6816,14 @@ export function buildAllocationSheetPayloads(
       ],
     },
   ];
-  return opts?.skipChallansTab
+  const selected = opts?.skipChallansTab
     ? allTabs.filter((t) => t.name !== ALLOC_SHEET_TABS.challans.name)
     : allTabs;
+  return selected.map((t) => ({
+    ...t,
+    rows: sanitizeSheetPayloadRows(t.rows),
+    ...(t.combinedRows ? { combinedRows: sanitizeSheetPayloadRows(t.combinedRows) } : {}),
+  }));
 }
 
 export async function writeAllocationDatabaseToOAuthSheet(

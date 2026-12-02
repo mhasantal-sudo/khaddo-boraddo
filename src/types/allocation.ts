@@ -833,6 +833,7 @@ export interface AccountsBill {
   withdrawDate?: string;
   withdrawMonth?: string;
   stampDeduction?: number;
+  entriesLocked?: boolean;
   createdAt?: string;
 }
 
@@ -890,6 +891,8 @@ export interface AccountsPayMasterEntry {
   nid: string;
   deduction?: number;
   items: AccountsPayMasterItem[];
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface AccountsKhaEntry {
@@ -906,6 +909,8 @@ export interface AccountsMexpRow {
   name: string;
   cur: number;
   note: string;
+  manualV2?: boolean;
+  manualDelta?: number;
 }
 
 export interface AccountsMexpApprovedBill {

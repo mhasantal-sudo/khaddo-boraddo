@@ -512,13 +512,21 @@ export function formatInrBn(n: number, zeroAsDash = false): string {
   if (!numVal) return zeroAsDash ? '------' : '';
   const neg = numVal < 0;
   const rounded = Math.abs(Math.round(numVal * 100) / 100);
-  const [i, f] = String(rounded).split('.');
+  const [i, f] = rounded.toFixed(2).split('.');
   let last = i.slice(-3);
   const rest = i.slice(0, -3);
   if (rest) {
     last = rest.replace(/\B(?=(\d{2})+(?!\d))/g, ',') + ',' + last;
   }
-  return (neg ? '-' : '') + toBnDigits(last + (f ? '.' + f : '')) + '/-';
+  const fracPart = f && f !== '00' ? '.' + f : '';
+  return (neg ? '-' : '') + toBnDigits(last + fracPart) + '/-';
+}
+
+export function formatEditableMoneyStr(val: unknown): string {
+  const num = k2(accNum(val));
+  if (!num) return '';
+  const fixed = num.toFixed(2);
+  return fixed.endsWith('.00') ? fixed.slice(0, -3) : fixed;
 }
 
 export function formatInrZeroBn(n: number): string {
@@ -1387,6 +1395,8 @@ export function computeMexpState(
 ): {
   currentEntry: AccountsMexpMonth;
   rows: AccountsMexpRow[];
+  liveCurByCode: Record<string, number>;
+  manualDeltaByCode: Record<string, number>;
   cumPrev: Record<string, number>;
   usedIds: Record<string, string>;
   missMonths: string[];
@@ -1397,37 +1407,7 @@ export function computeMexpState(
   const targetIdx = ACCOUNTS_MONTHS.indexOf(targetMonth as (typeof ACCOUNTS_MONTHS)[number]);
   const fyMonths = mexpList.filter((m) => bnToEnDigits(m.fy).trim() === normFy);
   const fyBills = bills.filter((b) => bnToEnDigits(b.fy).trim() === normFy);
-  const fyBillIds = new Set(fyBills.map((b) => b.id));
-
-  // Subtract any saved bill-linked `approved` entries belonging to bills in `fyBills`
-  // so moved/edited/reverted bills never leave stale amounts in old months,
-  // then add back strictly withdrawn bills (`Boolean(bill.withdrawn)`) in their exact withdrawal month.
-  const staleSubtractByMonth = new Map<string, Map<string, number>>();
   const usedIds: Record<string, string> = {};
-
-  for (const mEntry of fyMonths) {
-    const mName = normalizeAccountsMonthName(mEntry.month) || mEntry.month;
-    let subMap = staleSubtractByMonth.get(mName);
-    if (!subMap) {
-      subMap = new Map<string, number>();
-      staleSubtractByMonth.set(mName, subMap);
-    }
-    for (const a of mEntry.approved || []) {
-      const rawId = String(a?.id || '').trim();
-      if (!rawId) continue;
-      const baseId = rawId.split('::')[0].trim();
-      if (baseId && fyBillIds.has(baseId)) {
-        const c = bnToEnDigits(a.code || '').trim();
-        const amt = k2(accNum(a.amt));
-        if (c && amt > 0) {
-          subMap.set(c, k2((subMap.get(c) || 0) + amt));
-        }
-      } else if (baseId && mName !== targetMonth) {
-        usedIds[baseId] = mName;
-        usedIds[rawId] = mName;
-      }
-    }
-  }
 
   const liveAdditionsByMonth = new Map<string, Map<string, { name: string; amt: number }>>();
   const liveBillIdsByMonth = new Map<string, string[]>();
@@ -1477,36 +1457,47 @@ export function computeMexpState(
   for (const mEntry of fyMonths) {
     const mName = normalizeAccountsMonthName(mEntry.month) || mEntry.month;
     const idx = ACCOUNTS_MONTHS.indexOf(mName as (typeof ACCOUNTS_MONTHS)[number]);
-    const subMap = staleSubtractByMonth.get(mName);
     const liveMap = liveAdditionsByMonth.get(mName);
 
-    const effectiveMonthMap = new Map<string, number>();
+    const manualDeltaMap = new Map<string, number>();
     let hasNote = false;
+    let hasManualAdjust = false;
     for (const r of mEntry.rows || []) {
       const code = bnToEnDigits(r.code).trim();
       if (!code) continue;
       if (String(r.note || '').trim() !== '') hasNote = true;
-      const sub = subMap?.get(code) || 0;
-      const baseCur = Math.max(0, k2(accNum(r.cur) - sub));
-      if (baseCur > 0) effectiveMonthMap.set(code, k2((effectiveMonthMap.get(code) || 0) + baseCur));
+      if (r.manualV2 === true) {
+        const delta = k2(accNum(r.manualDelta));
+        if (Math.abs(delta) > 0.001) {
+          manualDeltaMap.set(code, delta);
+          hasManualAdjust = true;
+        }
+      }
     }
+
+    const effectiveMonthMap = new Map<string, number>();
     if (liveMap) {
       liveMap.forEach((v, code) => {
         if (v.amt > 0) {
-          effectiveMonthMap.set(code, k2((effectiveMonthMap.get(code) || 0) + v.amt));
+          effectiveMonthMap.set(code, v.amt);
         }
       });
     }
+    manualDeltaMap.forEach((delta, code) => {
+      const base = effectiveMonthMap.get(code) || 0;
+      const net = Math.max(0, k2(base + delta));
+      if (net > 0) {
+        effectiveMonthMap.set(code, net);
+      } else {
+        effectiveMonthMap.delete(code);
+      }
+    });
 
     const hasPositiveCur = Array.from(effectiveMonthMap.values()).some((v) => v > 0);
-    const hasNonBillApproved = (mEntry.approved || []).some((a) => {
-      const baseId = String(a?.id || '').split('::')[0].trim();
-      return baseId && !fyBillIds.has(baseId);
-    });
     const hasData =
       hasPositiveCur ||
       hasNote ||
-      hasNonBillApproved ||
+      hasManualAdjust ||
       Boolean(mEntry.meta?.memo || mEntry.meta?.date);
     if (hasData) savedSet.add(mName);
 
@@ -1545,62 +1536,68 @@ export function computeMexpState(
   for (const r of savedRows) {
     byCode.set(bnToEnDigits(r.code).trim(), r);
   }
-  const targetSubMap = staleSubtractByMonth.get(targetMonth);
   const currentLiveMap = liveAdditionsByMonth.get(targetMonth);
+  const liveCurByCode: Record<string, number> = {};
+  if (currentLiveMap) {
+    currentLiveMap.forEach((v, code) => {
+      liveCurByCode[code] = v.amt;
+    });
+  }
+  const manualDeltaByCode: Record<string, number> = {};
+  for (const r of savedRows) {
+    if (r.manualV2 === true) {
+      const c = bnToEnDigits(r.code).trim();
+      const delta = k2(accNum(r.manualDelta));
+      if (c && Math.abs(delta) > 0.001) {
+        manualDeltaByCode[c] = delta;
+      }
+    }
+  }
+
   const knownCodes = new Set(sectors.map((s) => bnToEnDigits(s.code).trim()));
   const seenCodes = new Set<string>();
 
-  const calcNetCur = (code: string, savedVal: number) => {
-    const sub = targetSubMap?.get(code) || 0;
-    const liveAdd = currentLiveMap?.get(code)?.amt || 0;
-    return k2(Math.max(0, k2(savedVal - sub)) + liveAdd);
+  const buildComputedRow = (code: string, name: string, hit?: AccountsMexpRow): AccountsMexpRow => {
+    const liveAmt = liveCurByCode[code] || 0;
+    const hasManual = Object.prototype.hasOwnProperty.call(manualDeltaByCode, code);
+    const manualDelta = hasManual ? manualDeltaByCode[code] : 0;
+    const cur = Math.max(0, k2(liveAmt + manualDelta));
+    return {
+      code,
+      name,
+      cur,
+      note: hit?.note || '',
+      ...(hasManual ? { manualV2: true, manualDelta } : {}),
+    };
   };
 
   const mergedRows: AccountsMexpRow[] = sectors.map((s) => {
     const code = bnToEnDigits(s.code).trim();
     seenCodes.add(code);
-    const hit = byCode.get(code);
-    return {
-      code,
-      name: s.name,
-      cur: calcNetCur(code, hit ? accNum(hit.cur) : 0),
-      note: hit?.note || '',
-    };
+    return buildComputedRow(code, s.name, byCode.get(code));
   });
   for (const r of savedRows) {
     const code = bnToEnDigits(r.code).trim();
     if (!knownCodes.has(code) && !seenCodes.has(code)) {
-      seenCodes.add(code);
-      mergedRows.push({
-        code,
-        name: r.name || 'অন্যান্য খাত',
-        cur: calcNetCur(code, accNum(r.cur)),
-        note: r.note || '',
-      });
+      const hasManual = Object.prototype.hasOwnProperty.call(manualDeltaByCode, code);
+      const liveAmt = liveCurByCode[code] || 0;
+      const hasNote = String(r.note || '').trim() !== '';
+      if (hasManual || liveAmt > 0 || hasNote) {
+        seenCodes.add(code);
+        mergedRows.push(buildComputedRow(code, r.name || 'অন্যান্য খাত', r));
+      }
     }
   }
   if (currentLiveMap) {
     currentLiveMap.forEach((v, code) => {
       if (!seenCodes.has(code)) {
         seenCodes.add(code);
-        mergedRows.push({
-          code,
-          name: v.name || 'অন্যান্য খাত',
-          cur: v.amt,
-          note: '',
-        });
+        mergedRows.push(buildComputedRow(code, v.name || 'অন্যান্য খাত'));
       }
     });
   }
 
-  const syncedNonBillApproved = (currentEntry?.approved || []).filter((a) => {
-    const baseId = String(a?.id || '').split('::')[0].trim();
-    return baseId && !fyBillIds.has(baseId);
-  });
-  const syncedApproved = [
-    ...syncedNonBillApproved,
-    ...(liveApprovedEntriesByMonth.get(targetMonth) || []),
-  ];
+  const syncedApproved = [...(liveApprovedEntriesByMonth.get(targetMonth) || [])];
 
   return {
     currentEntry: currentEntry
@@ -1618,6 +1615,8 @@ export function computeMexpState(
           approved: syncedApproved,
         },
     rows: mergedRows,
+    liveCurByCode,
+    manualDeltaByCode,
     cumPrev,
     usedIds,
     missMonths,

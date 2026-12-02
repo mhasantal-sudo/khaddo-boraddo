@@ -23,6 +23,7 @@ import {
   formatBnShortDate,
   isChallanOnOrBeforeDo,
   isMonthInFiscalUpTo,
+  isPlaceholderUnion,
   isSamePartyName,
   memosLikelyMatch,
   namesFuzzyMatch,
@@ -571,21 +572,25 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
 }
 
 function dateDaysDiff(a?: string, b?: string): number {
-  const tA = a ? Date.parse(bnToEnDigits(a).trim()) : NaN;
-  const tB = b ? Date.parse(bnToEnDigits(b).trim()) : NaN;
+  const isoA = toIsoDateStr(a);
+  const isoB = toIsoDateStr(b);
+  const tA = isoA ? Date.parse(isoA) : NaN;
+  const tB = isoB ? Date.parse(isoB) : NaN;
   if (Number.isNaN(tA) || Number.isNaN(tB)) return 9999;
   return Math.abs(tA - tB) / 86400000;
 }
 
 function signedSubToDoDays(subDate?: string, doDate?: string): number {
-  const tSub = subDate ? Date.parse(bnToEnDigits(subDate).trim()) : NaN;
-  const tDo = doDate ? Date.parse(bnToEnDigits(doDate).trim()) : NaN;
+  const isoSub = toIsoDateStr(subDate);
+  const isoDo = toIsoDateStr(doDate);
+  const tSub = isoSub ? Date.parse(isoSub) : NaN;
+  const tDo = isoDo ? Date.parse(isoDo) : NaN;
   if (Number.isNaN(tSub) || Number.isNaN(tDo)) return 9999;
   return (tDo - tSub) / 86400000;
 }
 
 function isoMonthKey(d?: string): string {
-  const s = bnToEnDigits(String(d || '')).trim();
+  const s = toIsoDateStr(d);
   return /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : '';
 }
 
@@ -648,7 +653,27 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
       salesCenter: u.projectName || '',
       allocationQty: u.allocationQty,
     })),
-  ].sort((a, b) => a.unoDate.localeCompare(b.unoDate));
+  ].sort((a, b) =>
+    (toIsoDateStr(a.unoDate) || '9999-99-99').localeCompare(
+      toIsoDateStr(b.unoDate) || '9999-99-99'
+    )
+  );
+
+  const knownTargetIds = new Set(targets.map((t) => normMemoNo(t.id)).filter(Boolean));
+  const hasUnionMismatch = (a?: string, b?: string): boolean => {
+    if (isPlaceholderUnion(a) || isPlaceholderUnion(b)) return false;
+    return !unionsLikelyMatch(a, b);
+  };
+  const hasConflictingTargetOrMemo = (t: SubTarget, d: DOIssue): boolean => {
+    const dAllocKey = d.dealerAllocationId ? normMemoNo(d.dealerAllocationId) : '';
+    if (dAllocKey && dAllocKey !== normMemoNo(t.id) && knownTargetIds.has(dAllocKey)) {
+      return true;
+    }
+    if (t.unoMemo && d.unoMemo && !memosLikelyMatch(t.unoMemo, d.unoMemo)) {
+      return true;
+    }
+    return false;
+  };
 
   const challansBySubId = new Map<string, ChallanRecord[]>();
   for (const c of db.challans) {
@@ -678,8 +703,14 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
     const qtyDiff = Math.abs((d.allocationQty || 0) - (t.allocationQty || 0));
     const days = dateDaysDiff(t.unoDate, d.issueDate);
     const exactUnionBonus =
-      t.unionName && d.unionName && unionsLikelyMatch(t.unionName, d.unionName) ? 0 : 50;
-    return qtyDiff * 1000 + Math.min(days, 365) + exactUnionBonus;
+      !isPlaceholderUnion(t.unionName) &&
+      !isPlaceholderUnion(d.unionName) &&
+      unionsLikelyMatch(t.unionName, d.unionName)
+        ? 0
+        : 50;
+    const unoMemoBonus =
+      t.unoMemo && d.unoMemo && memosLikelyMatch(t.unoMemo, d.unoMemo) ? 0 : 120;
+    return qtyDiff * 1000 + Math.min(days, 365) + exactUnionBonus + unoMemoBonus;
   };
 
   const runPass = (
@@ -701,12 +732,13 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
     }
   };
 
-  // Pass 1: Direct ID / Challan link / ProjectNo / exact UNO memo + recipient (strictly same category)
+  // Pass 1a: Direct ID / Challan link / ProjectNo / exact UNO memo + recipient + union (ignoring placeholders)
   runPass((t, d) => {
     if (d.category !== t.category) return false;
     if (d.dealerAllocationId && normMemoNo(d.dealerAllocationId) === normMemoNo(t.id)) {
       return true;
     }
+    if (hasConflictingTargetOrMemo(t, d)) return false;
     const linkedChallans = challansBySubId.get(normMemoNo(t.id)) || [];
     if (
       linkedChallans.some(
@@ -734,18 +766,78 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
       d.unoMemo &&
       memosLikelyMatch(t.unoMemo, d.unoMemo) &&
       namesFuzzyMatch(d.recipientName, t.recipientName) &&
-      (!t.unionName || !d.unionName || unionsLikelyMatch(t.unionName, d.unionName))
+      !hasUnionMismatch(t.unionName, d.unionName)
     ) {
       return true;
     }
     return false;
   });
 
-  // Pass 2: Source / Ministry / DC memo match + recipient
+  // Pass 1b: Exact UNO memo + recipient (even if union differs)
   runPass((t, d) => {
     if (d.category !== t.category) return false;
+    if (hasConflictingTargetOrMemo(t, d)) return false;
+    return Boolean(
+      t.unoMemo &&
+        d.unoMemo &&
+        memosLikelyMatch(t.unoMemo, d.unoMemo) &&
+        namesFuzzyMatch(d.recipientName, t.recipientName)
+    );
+  });
+
+  // Pass 1c: Exact UNO memo + union + quantity (±0.05 MT) when UNO recipient was edited/renamed
+  runPass((t, d) => {
+    if (d.category !== t.category) return false;
+    if (hasConflictingTargetOrMemo(t, d)) return false;
+    if (!t.unoMemo || !d.unoMemo || !memosLikelyMatch(t.unoMemo, d.unoMemo)) return false;
+    if (isPlaceholderUnion(t.unionName) || isPlaceholderUnion(d.unionName)) return false;
+    if (!unionsLikelyMatch(t.unionName, d.unionName)) return false;
+    return Math.abs((d.allocationQty || 0) - (t.allocationQty || 0)) <= 0.05;
+  });
+
+  // Pass 1d: Exact UNO memo + exact quantity (±0.005 MT) when uniquely matching within that (category, unoMemo)
+  runPass((t, d) => {
+    if (d.category !== t.category) return false;
+    if (hasConflictingTargetOrMemo(t, d)) return false;
+    if (!t.unoMemo || !d.unoMemo || !memosLikelyMatch(t.unoMemo, d.unoMemo)) return false;
+    if (Math.abs((d.allocationQty || 0) - (t.allocationQty || 0)) > 0.005) return false;
+    const siblingTargets = targets.filter(
+      (ot) =>
+        ot.key !== t.key &&
+        ot.category === t.category &&
+        (remainingBySubKey.get(ot.key) || 0) > 0.0005 &&
+        ot.unoMemo &&
+        memosLikelyMatch(ot.unoMemo, d.unoMemo) &&
+        Math.abs((d.allocationQty || 0) - (ot.allocationQty || 0)) <= 0.005
+    );
+    return siblingTargets.length === 0;
+  }, false);
+
+  // Pass 2a: Source / Ministry / DC memo match + recipient within date window (-15 to +45 days or same month)
+  runPass((t, d) => {
+    if (d.category !== t.category) return false;
+    if (hasConflictingTargetOrMemo(t, d)) return false;
     if (!namesFuzzyMatch(d.recipientName, t.recipientName)) return false;
-    if (t.unionName && d.unionName && !unionsLikelyMatch(t.unionName, d.unionName)) return false;
+    if (hasUnionMismatch(t.unionName, d.unionName)) return false;
+    const memoHit = Boolean(
+      (t.sourceMemo &&
+        (memosLikelyMatch(d.ministryMemo, t.sourceMemo) ||
+          memosLikelyMatch(d.dcMemo, t.sourceMemo) ||
+          memosLikelyMatch(d.unoMemo, t.sourceMemo))) ||
+        (t.unoMemo && memosLikelyMatch(d.ministryMemo, t.unoMemo)) ||
+        (t.dcMemo && memosLikelyMatch(d.dcMemo, t.dcMemo))
+    );
+    if (!memoHit) return false;
+    const sDays = signedSubToDoDays(t.unoDate, d.issueDate);
+    return isoMonthKey(d.issueDate) === isoMonthKey(t.unoDate) || (sDays >= -15 && sDays <= 45);
+  });
+
+  // Pass 2b: Source / Ministry / DC memo match + recipient (unbounded date fallback, still blocking conflicts)
+  runPass((t, d) => {
+    if (d.category !== t.category) return false;
+    if (hasConflictingTargetOrMemo(t, d)) return false;
+    if (!namesFuzzyMatch(d.recipientName, t.recipientName)) return false;
+    if (hasUnionMismatch(t.unionName, d.unionName)) return false;
     return Boolean(
       (t.sourceMemo &&
         (memosLikelyMatch(d.ministryMemo, t.sourceMemo) ||
@@ -759,8 +851,9 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
   // Pass 3: Exact quantity (±0.02 MT) + month/date window (-15 to +60 days) + recipient
   runPass((t, d) => {
     if (d.category !== t.category) return false;
+    if (hasConflictingTargetOrMemo(t, d)) return false;
     if (!namesFuzzyMatch(d.recipientName, t.recipientName)) return false;
-    if (t.unionName && d.unionName && !unionsLikelyMatch(t.unionName, d.unionName)) return false;
+    if (hasUnionMismatch(t.unionName, d.unionName)) return false;
     if (Math.abs((d.allocationQty || 0) - (t.allocationQty || 0)) > 0.02) return false;
     const sDays = signedSubToDoDays(t.unoDate, d.issueDate);
     return (
@@ -772,6 +865,7 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
   // Pass 4: Recipient + memo (ignoring union label mismatch) OR recipient + date window (-15..+60d)
   runPass((t, d) => {
     if (d.category !== t.category) return false;
+    if (hasConflictingTargetOrMemo(t, d)) return false;
     if (!namesFuzzyMatch(d.recipientName, t.recipientName)) return false;
     const memoHit =
       (t.unoMemo && memosLikelyMatch(d.unoMemo, t.unoMemo)) ||
@@ -787,7 +881,9 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
   // Pass 5: Exact union + exact qty (±0.01 MT) + tight date window (-15..+45d) when name spelled differently
   runPass((t, d) => {
     if (d.category !== t.category) return false;
-    if (!t.unionName || !d.unionName || !unionsLikelyMatch(t.unionName, d.unionName)) return false;
+    if (hasConflictingTargetOrMemo(t, d)) return false;
+    if (isPlaceholderUnion(t.unionName) || isPlaceholderUnion(d.unionName)) return false;
+    if (!unionsLikelyMatch(t.unionName, d.unionName)) return false;
     if (Math.abs((d.allocationQty || 0) - (t.allocationQty || 0)) > 0.01) return false;
     const sDays = signedSubToDoDays(t.unoDate, d.issueDate);
     return isoMonthKey(d.issueDate) === isoMonthKey(t.unoDate) || (sDays >= -15 && sDays <= 45);
@@ -795,11 +891,12 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
 
   // Pass 6: EP ('ইপি চাল' / 'ইপি গম') historical catch-all so previously issued EP DOs always resolve
   const isEp = (c: AllocationCategory) => c === 'ইপি চাল' || c === 'ইপি গম';
-  runPass((t, d) => isEp(t.category) && d.category === t.category);
+  runPass((t, d) => isEp(t.category) && d.category === t.category && !hasConflictingTargetOrMemo(t, d));
   runPass(
     (t, d) =>
       isEp(t.category) &&
       isEp(d.category) &&
+      !hasConflictingTargetOrMemo(t, d) &&
       (Math.abs((d.allocationQty || 0) - (t.allocationQty || 0)) <= 0.02 ||
         (t.sourceMemo &&
           (memosLikelyMatch(d.ministryMemo, t.sourceMemo) || memosLikelyMatch(d.unoMemo, t.sourceMemo))) ||

@@ -30,6 +30,7 @@ import {
   accNum,
   createDefaultAccountsData,
   ensureAccountsData,
+  k2,
 } from './accountsEngine';
 import {
   extractSpreadsheetId,
@@ -101,13 +102,14 @@ export const ACCOUNTS_APP_TABS = {
       'salaryEmployeeNames',
       'salaryMonth',
       'salaryEmployeeEntriesJson',
+      'entriesLocked',
       'id',
     ],
   },
   accountsPayMaster: {
     name: 'Accounts_PayMaster',
     aliases: ['accounts_paymaster', 'বেতন_মাস্টার'],
-    headers: ['fy', 'name', 'desig', 'office', 'officeId', 'nid', 'deduction', 'itemsJson', 'id'],
+    headers: ['fy', 'name', 'desig', 'office', 'officeId', 'nid', 'deduction', 'itemsJson', 'updatedAt', 'id'],
   },
   accountsSalary: {
     name: 'Accounts_Salary',
@@ -226,6 +228,31 @@ function formatDateKeepText(raw: unknown): string {
   return normalizeAccountsDateStr(String(raw));
 }
 
+function sanitizeAccountsCell(val: unknown): string | number {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : 0;
+  }
+  if (typeof val === 'boolean') {
+    return val ? 'TRUE' : 'FALSE';
+  }
+  let s = String(val).replace(/\0/g, '');
+  if (s.length > 49500) {
+    s = s.slice(0, 49500);
+  }
+  if (
+    /^[=+@]/.test(s) ||
+    (s.startsWith('-') && !/^-\d+(?:\.\d+)?$/.test(s))
+  ) {
+    s = `'${s}`;
+  }
+  return s;
+}
+
+function sanitizeAccountsGrid(rows: Array<Array<unknown>>): Array<Array<string | number>> {
+  return rows.map((row) => row.map((cell) => sanitizeAccountsCell(cell)));
+}
+
 export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
   settingsRows: Array<Array<string | number>>;
   sectorsRows: Array<Array<string | number>>;
@@ -283,9 +310,9 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
       r.code,
       normalizeAccountsDateStr(r.date),
       r.allotNo,
-      r.allot,
+      k2(accNum(r.allot)),
       r.billNo,
-      r.billAmt,
+      k2(accNum(r.billAmt)),
       r.sig,
       r.billId ?? '',
       r.id,
@@ -295,8 +322,8 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
   const billsRows: Array<Array<string | number>> = [
     [...ACCOUNTS_APP_TABS.accountsBills.headers],
     ...accounts.bills.map((b) => {
-      const gross = (b.items || []).reduce((sum, it) => sum + accNum(it.amt), 0);
-      const ded = (b.deds || []).reduce((sum, d) => sum + accNum(d.amt), 0);
+      const gross = k2((b.items || []).reduce((sum, it) => sum + accNum(it.amt), 0));
+      const ded = k2((b.deds || []).reduce((sum, d) => sum + accNum(d.amt), 0));
       return [
         b.fy,
         b.code,
@@ -309,28 +336,29 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
         b.bin,
         b.payee,
         b.reward,
-        b.prev,
-        b.extra,
+        k2(accNum(b.prev)),
+        k2(accNum(b.extra)),
         b.extraRef,
-        b.reduce,
+        k2(accNum(b.reduce)),
         b.reduceRef,
-        b.purta,
+        k2(accNum(b.purta)),
         gross,
         ded,
-        gross - ded,
+        k2(gross - ded),
         JSON.stringify(b.items || []),
         JSON.stringify(b.deds || []),
         b.createdAt || '',
         b.withdrawn === false ? 'FALSE' : 'TRUE',
         normalizeAccountsDateStr(b.withdrawDate),
         b.withdrawMonth || '',
-        b.stampDeduction !== undefined ? accNum(b.stampDeduction) : '',
+        b.stampDeduction !== undefined ? k2(accNum(b.stampDeduction)) : '',
         b.billKind || '',
         b.salarySubType || '',
         b.salaryBreakdown ? JSON.stringify(b.salaryBreakdown) : '',
         b.salaryEmployeeNames ? JSON.stringify(b.salaryEmployeeNames) : '',
         b.salaryMonth || '',
         b.salaryEmployeeEntries ? JSON.stringify(b.salaryEmployeeEntries) : '',
+        b.entriesLocked ? 'TRUE' : '',
         b.id,
       ];
     }),
@@ -345,8 +373,9 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
       p.office,
       p.officeId,
       p.nid,
-      p.deduction ?? 0,
+      k2(accNum(p.deduction ?? 0)),
       JSON.stringify(p.items || []),
+      p.updatedAt || '',
       p.id,
     ]),
   ];
@@ -357,9 +386,9 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
       r.fy,
       r.name,
       r.desig,
-      r.monthly,
-      r.annual,
-      JSON.stringify(r.c || []),
+      k2(accNum(r.monthly)),
+      k2(accNum(r.annual)),
+      JSON.stringify((r.c || []).map((v) => k2(accNum(v)))),
       r.remark,
       r.id,
     ]),
@@ -367,7 +396,14 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
 
   const khaRows: Array<Array<string | number>> = [
     [...ACCOUNTS_APP_TABS.accountsKha.headers],
-    ...accounts.kha.map((k) => [k.fy, k.code, k.arrears, k.demand, k.remark, k.id]),
+    ...accounts.kha.map((k) => [
+      k.fy,
+      k.code,
+      k2(accNum(k.arrears)),
+      k2(accNum(k.demand)),
+      k.remark,
+      k.id,
+    ]),
   ];
 
   const mexpRows: Array<Array<string | number>> = [
@@ -376,7 +412,7 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
       m.fy,
       m.month,
       m.meta?.memo || '',
-      m.meta?.date || '',
+      normalizeAccountsDateStr(m.meta?.date || ''),
       JSON.stringify(m.rows || []),
       JSON.stringify(m.approved || []),
       m.id,
@@ -389,16 +425,16 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
   ];
 
   return {
-    settingsRows,
-    sectorsRows,
-    taxRatesRows,
-    reg1Rows,
-    billsRows,
-    payMasterRows,
-    salaryRows,
-    khaRows,
-    mexpRows,
-    notesRows,
+    settingsRows: sanitizeAccountsGrid(settingsRows),
+    sectorsRows: sanitizeAccountsGrid(sectorsRows),
+    taxRatesRows: sanitizeAccountsGrid(taxRatesRows),
+    reg1Rows: sanitizeAccountsGrid(reg1Rows),
+    billsRows: sanitizeAccountsGrid(billsRows),
+    payMasterRows: sanitizeAccountsGrid(payMasterRows),
+    salaryRows: sanitizeAccountsGrid(salaryRows),
+    khaRows: sanitizeAccountsGrid(khaRows),
+    mexpRows: sanitizeAccountsGrid(mexpRows),
+    notesRows: sanitizeAccountsGrid(notesRows),
   };
 }
 
@@ -558,9 +594,9 @@ export function parseAccountsFromRawTables(
         code: normalizeCode(pickStr(o, ['code', 'কোড', 'অর্থনৈতিককোড'])),
         date: formatDateKeepText(pickStr(o, ['date', 'তারিখ', 'বরাদ্দপ্রাপ্তিরতারিখ'])),
         allotNo: pickStr(o, ['allotno', 'বরাদ্দপত্রনংওতারিখ', 'বরাদ্দনং', 'memono']),
-        allot: accNum(pickStr(o, ['allot', 'allotamt', 'প্রাপ্তবরাদ্দ', 'প্রাপ্তবরাদ্দটাকা'])),
+        allot: k2(accNum(pickStr(o, ['allot', 'allotamt', 'প্রাপ্তবরাদ্দ', 'প্রাপ্তবরাদ্দটাকা']))),
         billNo: pickStr(o, ['billno', 'বিলনংওতারিখ', 'বিলনং', 'voucherno']),
-        billAmt: accNum(pickStr(o, ['billamt', 'বিলেরটাকা', 'বিলেটাকারপরিমাণ', 'amount'])),
+        billAmt: k2(accNum(pickStr(o, ['billamt', 'বিলেরটাকা', 'বিলেটাকারপরিমাণ', 'amount']))),
         sig: pickStr(o, ['sig', 'স্বাক্ষর']),
         billId: pickStr(o, ['billid']) || undefined,
       }))
@@ -586,13 +622,13 @@ export function parseAccountsFromRawTables(
           []
         );
         const items = Array.isArray(rawItems)
-          ? rawItems.map((it) => ({ desc: String(it.desc || ''), amt: accNum(it.amt) }))
+          ? rawItems.map((it) => ({ desc: String(it.desc || ''), amt: k2(accNum(it.amt)) }))
           : [];
         const deds = Array.isArray(rawDeds)
           ? rawDeds.map((d) => ({
               code: normalizeCode(d.code),
               name: String(d.name || ''),
-              amt: accNum(d.amt),
+              amt: k2(accNum(d.amt)),
               manual: Boolean(d.manual),
             }))
           : [];
@@ -604,7 +640,7 @@ export function parseAccountsFromRawTables(
           ? rawBreakdown.map((sb) => ({
               code: normalizeCode(sb.code),
               name: String(sb.name || ''),
-              amt: accNum(sb.amt),
+              amt: k2(accNum(sb.amt)),
             }))
           : undefined;
         const rawEmpNames = tryJsonParse<string[]>(
@@ -627,12 +663,20 @@ export function parseAccountsFromRawTables(
                   ...(emp.empId ? { empId: String(emp.empId) } : {}),
                   name: String(emp.name || '').trim(),
                   ...(emp.desig ? { desig: String(emp.desig).trim() } : {}),
-                  gross: Math.max(0, accNum(emp.gross)),
-                  ded: Math.max(0, accNum(emp.ded)),
-                  stamp: Math.max(0, accNum(emp.stamp)),
-                  net: Math.max(0, accNum(emp.net)),
+                  gross: Math.max(0, k2(accNum(emp.gross))),
+                  ded: Math.max(0, k2(accNum(emp.ded))),
+                  stamp: Math.max(0, k2(accNum(emp.stamp))),
+                  net: Math.max(0, k2(accNum(emp.net))),
                   ...(emp.dedNote ? { dedNote: String(emp.dedNote).trim() } : {}),
-                  ...(Array.isArray(emp.items) && emp.items.length > 0 ? { items: emp.items } : {}),
+                  ...(Array.isArray(emp.items) && emp.items.length > 0
+                    ? {
+                        items: emp.items.map((it) => ({
+                          code: normalizeCode(it.code),
+                          name: String(it.name || ''),
+                          amt: k2(accNum(it.amt)),
+                        })),
+                      }
+                    : {}),
                 }))
                 .filter((emp) => emp.name)
             : undefined;
@@ -661,6 +705,10 @@ export function parseAccountsFromRawTables(
         const isWithdrawn = explicitPending
           ? false
           : explicitWithdrawn || jsonPayload.withdrawn !== false;
+        const rawLocked = pickStr(o, ['entrieslocked', 'locked']).toLowerCase();
+        const isLocked =
+          ['true', '1', 'yes', 'হ্যাঁ'].includes(rawLocked) ||
+          jsonPayload.entriesLocked === true;
         const parsedTokenDate =
           formatDateKeepText(pickStr(o, ['tokendate']) || jsonPayload.tokenDate) || '';
         const parsedVoucherDate =
@@ -672,9 +720,9 @@ export function parseAccountsFromRawTables(
         const rawStamp = pickStr(o, ['stampdeduction', 'stamp', 'স্ট্যাম্পকর্তন', 'স্ট্যাম্প']);
         const parsedStamp =
           rawStamp !== ''
-            ? Math.max(0, accNum(rawStamp))
+            ? Math.max(0, k2(accNum(rawStamp)))
             : jsonPayload.stampDeduction !== undefined
-              ? Math.max(0, accNum(jsonPayload.stampDeduction))
+              ? Math.max(0, k2(accNum(jsonPayload.stampDeduction)))
               : undefined;
         return {
           id: pickStr(o, ['id']) || String(jsonPayload.id || `bill-${i}-${uid('')}`),
@@ -689,12 +737,12 @@ export function parseAccountsFromRawTables(
           bin: pickStr(o, ['bin']) || String(jsonPayload.bin || ''),
           payee: pickStr(o, ['payee']) || String(jsonPayload.payee || ''),
           reward: pickStr(o, ['reward']) || String(jsonPayload.reward || ''),
-          prev: accNum(pickStr(o, ['prev']) || jsonPayload.prev),
-          extra: accNum(pickStr(o, ['extra']) || jsonPayload.extra),
+          prev: k2(accNum(pickStr(o, ['prev']) || jsonPayload.prev)),
+          extra: k2(accNum(pickStr(o, ['extra']) || jsonPayload.extra)),
           extraRef: pickStr(o, ['extraref']) || String(jsonPayload.extraRef || ''),
-          reduce: accNum(pickStr(o, ['reduce']) || jsonPayload.reduce),
+          reduce: k2(accNum(pickStr(o, ['reduce']) || jsonPayload.reduce)),
           reduceRef: pickStr(o, ['reduceref']) || String(jsonPayload.reduceRef || ''),
-          purta: accNum(pickStr(o, ['purta']) || jsonPayload.purta),
+          purta: k2(accNum(pickStr(o, ['purta']) || jsonPayload.purta)),
           items: items.length > 0 ? items : [{ desc: '', amt: 0 }],
           deds,
           ...(billKind ? { billKind } : {}),
@@ -709,6 +757,7 @@ export function parseAccountsFromRawTables(
             pickStr(o, ['withdrawmonth', 'উত্তোলনেরমাস']) ||
             String(jsonPayload.withdrawMonth || ''),
           ...(parsedStamp !== undefined ? { stampDeduction: parsedStamp } : {}),
+          ...(isLocked ? { entriesLocked: true } : {}),
           createdAt: pickStr(o, ['createdat']) || jsonPayload.createdAt || new Date().toISOString(),
         };
       })
@@ -731,12 +780,12 @@ export function parseAccountsFromRawTables(
             ? itemObj.items.map((x) => ({
                 code: normalizeCode(x?.code),
                 name: String(x?.name || ''),
-                amt: accNum(x?.amt),
+                amt: k2(accNum(x?.amt)),
               }))
             : [];
           const entryName = String(itemObj.name || '').trim();
           if (!entryName && entryItems.length === 0) return;
-          const batchDed = Math.max(0, accNum(itemObj.deduction));
+          const batchDed = Math.max(0, k2(accNum(itemObj.deduction)));
           expanded.push({
             id: String(itemObj.id || '').trim() || `pm-${rowFy}-${i}-${idx}`,
             fy: normalizeFy(itemObj.fy, rowFy),
@@ -747,6 +796,8 @@ export function parseAccountsFromRawTables(
             nid: String(itemObj.nid || '').trim(),
             ...(batchDed > 0 ? { deduction: batchDed } : {}),
             items: entryItems,
+            ...(itemObj.createdAt ? { createdAt: String(itemObj.createdAt) } : {}),
+            ...(itemObj.updatedAt ? { updatedAt: String(itemObj.updatedAt) } : {}),
           });
         });
         return;
@@ -765,13 +816,16 @@ export function parseAccountsFromRawTables(
         ? rawItems.map((x) => ({
             code: normalizeCode(x.code),
             name: String(x.name || ''),
-            amt: accNum(x.amt),
+            amt: k2(accNum(x.amt)),
           }))
         : [];
       const rowDed = Math.max(
         0,
-        accNum(pickStr(o, ['deduction', 'totaldeduction', 'মোটকর্তন', 'কর্তন']) || jsonPayload.deduction)
+        k2(accNum(pickStr(o, ['deduction', 'totaldeduction', 'মোটকর্তন', 'কর্তন']) || jsonPayload.deduction))
       );
+      const rowUpdatedAt =
+        pickStr(o, ['updatedat', 'lastupdated']) ||
+        String(jsonPayload.updatedAt || '');
       if (entryName || items.length > 0) {
         expanded.push({
           id: pickStr(o, ['id']) || `pm-${i}-${uid('')}`,
@@ -783,6 +837,8 @@ export function parseAccountsFromRawTables(
           nid: pickStr(o, ['nid']) || String(jsonPayload.nid || ''),
           ...(rowDed > 0 ? { deduction: rowDed } : {}),
           items,
+          ...(jsonPayload.createdAt ? { createdAt: String(jsonPayload.createdAt) } : {}),
+          ...(rowUpdatedAt ? { updatedAt: rowUpdatedAt } : {}),
         });
       }
     });
@@ -806,14 +862,14 @@ export function parseAccountsFromRawTables(
         if (!Array.isArray(cArr) || cArr.length === 0) {
           cArr = Array.from({ length: 16 }, (_, idx) => pickStr(o, [`c${idx}`]));
         }
-        const normalizedC = Array.from({ length: 16 }, (_, idx) => accNum(cArr[idx]));
+        const normalizedC = Array.from({ length: 16 }, (_, idx) => k2(accNum(cArr[idx])));
         return {
           id: pickStr(o, ['id']) || `sal-${i}-${uid('')}`,
           fy: normalizeFy(pickStr(o, ['fy', 'fiscalyear']) || jsonPayload.fy, fallbackFy),
           name: pickStr(o, ['name', 'নাম']) || String(jsonPayload.name || ''),
           desig: pickStr(o, ['desig', 'পদবী']) || String(jsonPayload.desig || ''),
-          monthly: accNum(pickStr(o, ['monthly']) || jsonPayload.monthly),
-          annual: accNum(pickStr(o, ['annual']) || jsonPayload.annual),
+          monthly: k2(accNum(pickStr(o, ['monthly']) || jsonPayload.monthly)),
+          annual: k2(accNum(pickStr(o, ['annual']) || jsonPayload.annual)),
           c: normalizedC,
           remark: pickStr(o, ['remark', 'মন্তব্য']) || String(jsonPayload.remark || ''),
         };
@@ -830,8 +886,8 @@ export function parseAccountsFromRawTables(
         id: pickStr(o, ['id']) || `kha-${i}-${uid('')}`,
         fy: normalizeFy(pickStr(o, ['fy', 'fiscalyear']), fallbackFy),
         code: normalizeCode(pickStr(o, ['code', 'কোড'])),
-        arrears: accNum(pickStr(o, ['arrears', 'বকেয়া'])),
-        demand: accNum(pickStr(o, ['demand', 'চাহিদা'])),
+        arrears: k2(accNum(pickStr(o, ['arrears', 'বকেয়া']))),
+        demand: k2(accNum(pickStr(o, ['demand', 'চাহিদা']))),
         remark: pickStr(o, ['remark', 'মন্তব্য']),
       }))
       .filter((k) => k.code && (k.arrears || k.demand || k.remark));
@@ -875,8 +931,11 @@ export function parseAccountsFromRawTables(
         existing.rows = rowsJson.map((r) => ({
           code: normalizeCode(r.code),
           name: String(r.name || ''),
-          cur: accNum(r.cur),
+          cur: k2(accNum(r.cur)),
           note: String(r.note || ''),
+          ...(r.manualV2 === true
+            ? { manualV2: true, manualDelta: k2(accNum(r.manualDelta)) }
+            : {}),
         }));
       } else {
         const code = normalizeCode(pickStr(o, ['code', 'কোড']));
@@ -884,7 +943,7 @@ export function parseAccountsFromRawTables(
           existing.rows.push({
             code,
             name: pickStr(o, ['name', 'খাত']) || code,
-            cur: accNum(pickStr(o, ['cur', 'amt', 'amount', 'টাকা'])),
+            cur: k2(accNum(pickStr(o, ['cur', 'amt', 'amount', 'টাকা']))),
             note: pickStr(o, ['note', 'remark', 'মন্তব্য']),
           });
         }
@@ -897,7 +956,7 @@ export function parseAccountsFromRawTables(
         existing.approved = appJson.map((a) => ({
           id: String(a.id),
           code: normalizeCode(a.code),
-          amt: accNum(a.amt),
+          amt: k2(accNum(a.amt)),
         }));
       }
       byId.set(id, existing);

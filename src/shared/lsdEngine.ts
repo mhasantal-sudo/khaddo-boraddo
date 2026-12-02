@@ -12,7 +12,7 @@ import {
   type LsdKhamarAllocation,
   type LsdReceiptSector,
 } from '../types/allocation';
-import { bnToEnDigits, formatBnDate, round3, toBnDigits, todayIsoDate } from './bnUtils';
+import { bnToEnDigits, formatBnDate, round3, toBnDigits, toIsoDateStr, todayIsoDate } from './bnUtils';
 
 export interface KhamarBalanceView {
   khamar: LsdKhamar;
@@ -208,11 +208,14 @@ export function computeNextKhamalSuggestion(
 export function computeKhamarBalances(
   khamars: LsdKhamar[],
   deliveries: LsdDeliveryItem[],
-  asOfDate?: string
+  asOfDate?: string,
+  opts?: { ignoreShortfallDateCutoff?: boolean }
 ): KhamarBalanceView[] {
+  const asOfIso = asOfDate ? toIsoDateStr(asOfDate) || asOfDate : '';
   const deliveredMap = new Map<string, { bags: number; qty: number }>();
   for (const d of deliveries) {
-    if (asOfDate && d.deliveryDate && d.deliveryDate > asOfDate) continue;
+    const delIso = d.deliveryDate ? toIsoDateStr(d.deliveryDate) || d.deliveryDate : '';
+    if (asOfIso && delIso && delIso > asOfIso) continue;
     for (const alloc of d.khamarAllocations || []) {
       const cur = deliveredMap.get(alloc.khamarId) || { bags: 0, qty: 0 };
       cur.bags += Math.max(0, Math.round(Number(alloc.bags) || 0));
@@ -222,15 +225,25 @@ export function computeKhamarBalances(
   }
 
   return khamars
-    .filter((k) => !asOfDate || !k.receiptDate || k.receiptDate <= asOfDate)
+    .filter((k) => {
+      if (!asOfIso || !k.receiptDate) return true;
+      const recIso = toIsoDateStr(k.receiptDate) || k.receiptDate;
+      return !recIso || recIso <= asOfIso;
+    })
     .map((k) => {
       const d = deliveredMap.get(k.id) || { bags: 0, qty: 0 };
       const initialBags = Math.max(0, Math.round(Number(k.initialBags) || 0));
       const initialQty = round3(Math.max(0, Number(k.initialQty) || 0));
       const recordBags = Math.max(0, initialBags - d.bags);
       const recordQty = round3(Math.max(0, initialQty - d.qty));
+      const shortfallIso = k.shortfallDate
+        ? toIsoDateStr(k.shortfallDate) || k.shortfallDate
+        : '';
       const applyShortfall =
-        !asOfDate || !k.shortfallDate || k.shortfallDate <= asOfDate;
+        Boolean(opts?.ignoreShortfallDateCutoff) ||
+        !asOfIso ||
+        !shortfallIso ||
+        shortfallIso <= asOfIso;
       const rawShortfall = applyShortfall ? Math.max(0, Number(k.shortfallQty) || 0) : 0;
       const shortfallQty = round3(Math.min(recordQty, rawShortfall));
       const verifiedBags = recordBags;
@@ -744,7 +757,12 @@ export function buildPakkhikReportData(
       : DEFAULT_LSD_RECEIPT_SECTORS;
   const sectorMap = new Map(sectors.map((s) => [s.id, s]));
 
-  const balances = computeKhamarBalances(khamars, deliveries, periodInfo.periodEndIso).filter(
+  const balances = computeKhamarBalances(
+    khamars,
+    deliveries,
+    periodInfo.periodEndIso,
+    { ignoreShortfallDateCutoff: true }
+  ).filter(
     (b) => b.verifiedQty > 0.0005 || (b.shortfallQty <= 0.0005 && b.verifiedBags > 0)
   );
 
@@ -859,7 +877,8 @@ export function buildPakkhikReportData(
   // Bag type breakdown from separate `খালি বস্তা` records (`৫০ কেজির বস্তা`, `৩০ কেজির বস্তা`)
   const emptyBagBalances = computeEmptyBagBalances(
     db.lsdEmptyBags || [],
-    periodInfo.periodEndIso
+    periodInfo.periodEndIso,
+    { ignoreShortfallDateCutoff: true }
   ).filter((item) => item.verifiedBags > 0);
 
   const bagSummaryRows: PakkhikBagSummaryRow[] = emptyBagBalances.map((item, idx) => ({
@@ -894,8 +913,10 @@ export interface EmptyBagBalanceSummary {
 
 export function computeEmptyBagBalances(
   entries: LsdEmptyBagEntry[],
-  asOfDate?: string
+  asOfDate?: string,
+  opts?: { ignoreShortfallDateCutoff?: boolean }
 ): EmptyBagBalanceSummary[] {
+  const asOfIso = asOfDate ? toIsoDateStr(asOfDate) || asOfDate : '';
   const map = new Map<
     string,
     {
@@ -908,7 +929,12 @@ export function computeEmptyBagBalances(
   >();
 
   for (const e of entries) {
-    if (asOfDate && e.entryDate && e.entryDate > asOfDate) continue;
+    const entryIso = e.entryDate ? toIsoDateStr(e.entryDate) || e.entryDate : '';
+    const isAfterCutoff = Boolean(asOfIso && entryIso && entryIso > asOfIso);
+    const shortfall = Math.max(0, Math.round(Number(e.shortfallBags) || 0));
+    if (isAfterCutoff && !(opts?.ignoreShortfallDateCutoff && shortfall > 0)) {
+      continue;
+    }
     const bagType: LsdBagType = e.bagType === '৩০ কেজি' ? '৩০ কেজি' : '৫০ কেজি';
     const godownNo = (e.godownNo || '০১').trim() || '০১';
     const key = `${godownNo}::${bagType}`;
@@ -919,13 +945,15 @@ export function computeEmptyBagBalances(
       issuedBags: 0,
       shortfallBags: 0,
     };
-    const bags = Math.max(0, Math.round(Number(e.bags) || 0));
-    if (e.direction === 'বিতরণ') {
-      cur.issuedBags += bags;
-    } else {
-      cur.receiptBags += bags;
+    if (!isAfterCutoff) {
+      const bags = Math.max(0, Math.round(Number(e.bags) || 0));
+      if (e.direction === 'বিতরণ') {
+        cur.issuedBags += bags;
+      } else {
+        cur.receiptBags += bags;
+      }
     }
-    cur.shortfallBags += Math.max(0, Math.round(Number(e.shortfallBags) || 0));
+    cur.shortfallBags += shortfall;
     map.set(key, cur);
   }
 

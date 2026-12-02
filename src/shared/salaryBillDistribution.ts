@@ -607,14 +607,14 @@ function hasFractionalPaisa(val: number): boolean {
  * 3. Scaled fractional employee gross (fractional paisa across rows when bill economic codes are clean integers).
  */
 export function detectSalaryEntriesCorruption(params: {
-  bill: Pick<AccountsBill, 'salarySubType' | 'salaryBreakdown' | 'items' | 'code' | 'title' | 'billKind'>;
+  bill: Pick<AccountsBill, 'salarySubType' | 'salaryBreakdown' | 'items' | 'code' | 'title' | 'billKind' | 'entriesLocked' | 'withdrawn'>;
   entries: AccountsSalaryEmployeeEntry[];
   matchedPmDeds: Array<{ matched: boolean; ded: number }>;
   resolvedBreakdown?: AccountsPayMasterItem[];
 }): SalaryEntriesCorruptionInfo {
   const { bill, entries, matchedPmDeds, resolvedBreakdown } = params;
   const isRegularSal = !bill.salarySubType || bill.salarySubType === 'regular';
-  if (!isRegularSal || entries.length <= 1) {
+  if (bill.entriesLocked === true || !isRegularSal || entries.length <= 1) {
     return { dedCorrupted: false, grossCorrupted: false };
   }
 
@@ -628,9 +628,16 @@ export function detectSalaryEntriesCorruption(params: {
   const differsFromPm = matchedPmDeds.some(
     (m, idx) => m.matched && Math.abs(m.ded - deds[idx]) > 0.05
   );
+  const allMatchedAlreadyExact =
+    matchedPmDeds.some((m) => m.matched) &&
+    matchedPmDeds.every((m, idx) => !m.matched || Math.abs(m.ded - deds[idx]) <= 0.01);
+  const allDedsCleanHalfOrInt = deds.every((d) => Math.abs(d * 2 - Math.round(d * 2)) < 0.005);
 
   // 1. Uniform equal deduction bug (all rows identical positive ded, while PayMaster has distinct values)
+  // Protect already-withdrawn bills with clean integer/.50 deds from future PayMaster edits
   const hasUniformEqualDed =
+    !allMatchedAlreadyExact &&
+    !(bill.withdrawn && allDedsCleanHalfOrInt) &&
     allNoDedNote &&
     deds.every((d) => d > 0 && Math.abs(d - deds[0]) <= 0.05) &&
     differsFromPm &&
@@ -640,6 +647,8 @@ export function detectSalaryEntriesCorruption(params: {
   const fractionalDedCount = deds.filter((d) => hasFractionalPaisa(d)).length;
   let hasIdenticalRatioPercentDed = false;
   if (
+    !allMatchedAlreadyExact &&
+    !(bill.withdrawn && allDedsCleanHalfOrInt) &&
     allNoDedNote &&
     sumSavedGross > 0 &&
     sumSavedDeds > 0 &&
@@ -673,7 +682,7 @@ export function detectSalaryEntriesCorruption(params: {
     const g = k2(accNum(e.gross));
     if (!e.items || e.items.length === 0) return true;
     const itemSum = k2(e.items.reduce((s, it) => s + accNum(it.amt), 0));
-    return Math.abs(itemSum - g) > 0.5 || e.items.some((it) => hasFractionalPaisa(it.amt));
+    return Math.abs(itemSum - g) > 0.009;
   });
   const grossCorrupted =
     breakdownAllIntegers && fractionalGrossCount >= 2 && entriesLackExactItems;
@@ -924,7 +933,7 @@ export function resolveAuthoritativeSalaryEntries(params: {
 
       const rawItemsSum = k2(rawItems.reduce((s, it) => s + accNum(it.amt), 0));
       const finalItems =
-        rawItems.length > 0 && rawItemsSum > 0 && Math.abs(rawItemsSum - gVal) > 0.5
+        rawItems.length > 0 && rawItemsSum > 0 && Math.abs(rawItemsSum - gVal) > 0.009
           ? (() => {
               const scaled = splitAmountByWeights(
                 gVal,
@@ -1052,7 +1061,7 @@ export function repairCorruptedSalaryBillsInBundle(
   let repairedCount = 0;
 
   const nextBills = bundle.bills.map((b) => {
-    if (!isSalaryBillRecord(b)) return b;
+    if (!isSalaryBillRecord(b) || b.entriesLocked === true) return b;
     const isRegularSal = !b.salarySubType || b.salarySubType === 'regular';
     const hasExistingEntries = Array.isArray(b.salaryEmployeeEntries) && b.salaryEmployeeEntries.length > 0;
 

@@ -121,6 +121,7 @@ import {
   bnToEnDigits,
   fiscalYearLabel,
   isChallanOnOrBeforeDo,
+  isPlaceholderUnion,
   isSamePartyName,
   memosLikelyMatch,
   namesFuzzyMatch,
@@ -136,6 +137,7 @@ import {
   toIsoDateStr,
   todayIsoDate,
   uid,
+  unionsLikelyMatch,
 } from '../shared/bnUtils';
 import {
   cancelPendingAndroidSignIn,
@@ -146,8 +148,18 @@ import {
   initGoogleAuth,
 } from '../shared/googleAuth';
 import { extractSpreadsheetId, GoogleAuthExpiredError } from '../shared/googleSheetsSync';
+import {
+  loadDurableDbRecord,
+  loadDurableSnapshots,
+  loadDurableSyncMeta,
+  saveDurableDbRecord,
+  saveDurableSnapshots,
+  saveDurableSyncMeta,
+} from '../shared/offlineDbStorage';
 
 const STORAGE_DB_KEY = 'khaddo_boraddo_db_v1';
+const STORAGE_DB_REV_KEY = 'khaddo_boraddo_db_rev_v1';
+const STORAGE_SYNCED_REV_KEY = 'khaddo_boraddo_synced_rev_v1';
 const STORAGE_SHEETS_KEY = 'khaddo_boraddo_sheets_v1';
 const STORAGE_PENDING_PUSH_KEY = 'khaddo_boraddo_pending_push_v1';
 const STORAGE_SNAPSHOTS_KEY = 'khaddo_boraddo_snapshots_v1';
@@ -163,6 +175,66 @@ const CHALLAN_SIGN_EQUAL_MIGRATION_KEY = 'khaddo_boraddo_challan_sign_equal_v1';
 const ALLOC_ORDER_V2_MIGRATION_KEY = 'khaddo_boraddo_alloc_orders_v2';
 const ORDER_PORTRAIT_MIGRATION_KEY = 'khaddo_boraddo_order_portrait_v1';
 
+function loadLocalRevision(): number {
+  try {
+    if (typeof localStorage === 'undefined') return 0;
+    const n = Number(localStorage.getItem(STORAGE_DB_REV_KEY) || '0');
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveLocalRevision(rev: number): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(STORAGE_DB_REV_KEY, String(Math.max(0, Math.floor(rev))));
+  } catch {
+    // ignore
+  }
+}
+
+function loadSyncedRevision(): number {
+  try {
+    if (typeof localStorage === 'undefined') return 0;
+    const n = Number(localStorage.getItem(STORAGE_SYNCED_REV_KEY) || '0');
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveSyncedRevision(rev: number): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(STORAGE_SYNCED_REV_KEY, String(Math.max(0, Math.floor(rev))));
+  } catch {
+    // ignore
+  }
+}
+
+function hasDatabaseContent(db: AllocationDatabase | null | undefined): boolean {
+  if (!db) return false;
+  return countAllocationDatabaseRecords(db) > 0 || hasPopulatedAccountsData(db.accounts);
+}
+
+function persistActiveDbToLocalStorage(db: AllocationDatabase): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  const serialized = JSON.stringify(db);
+  try {
+    localStorage.setItem(STORAGE_DB_KEY, serialized);
+    return true;
+  } catch {
+    try {
+      localStorage.removeItem(STORAGE_SNAPSHOTS_KEY);
+      localStorage.setItem(STORAGE_DB_KEY, serialized);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
 function loadInitialSnapshots(): AllocationDbSnapshot[] {
   try {
     if (typeof localStorage === 'undefined') return [];
@@ -176,8 +248,10 @@ function loadInitialSnapshots(): AllocationDbSnapshot[] {
 }
 
 function persistSnapshots(list: AllocationDbSnapshot[]): void {
+  const full = list.slice(0, 12);
+  void saveDurableSnapshots(full);
   if (typeof localStorage === 'undefined') return;
-  let trimmed = list.slice(0, 12);
+  let trimmed = full.slice(0, 2);
   while (trimmed.length > 0) {
     try {
       localStorage.setItem(STORAGE_SNAPSHOTS_KEY, JSON.stringify(trimmed));
@@ -185,6 +259,11 @@ function persistSnapshots(list: AllocationDbSnapshot[]): void {
     } catch {
       trimmed = trimmed.slice(0, trimmed.length - 1);
     }
+  }
+  try {
+    localStorage.removeItem(STORAGE_SNAPSHOTS_KEY);
+  } catch {
+    // ignore
   }
 }
 
@@ -287,6 +366,34 @@ function getWriteTargetKey(spreadsheetId: string, gasUrl: string): string {
   if (cleanId) return `sheet:${cleanId}`;
   if (cleanGas) return `gas:${cleanGas}`;
   return '';
+}
+
+function hasEffectiveWriteConfirmation(
+  cfg: AllocationSheetsConfig,
+  targetId: string,
+  gasUrl: string,
+  hasDataOrHistory: boolean
+): boolean {
+  const confirmed = cfg.writeConfirmedSheetIds || [];
+  const combinedKey = getWriteTargetKey(targetId, gasUrl);
+  const sheetKey = targetId ? `sheet:${targetId}` : '';
+  const gasKey = gasUrl ? `gas:${gasUrl}` : '';
+  if (
+    (combinedKey && confirmed.includes(combinedKey)) ||
+    (sheetKey && confirmed.includes(sheetKey)) ||
+    (gasKey && confirmed.includes(gasKey))
+  ) {
+    return true;
+  }
+  if (
+    cfg.lastSyncAt ||
+    (hasDataOrHistory &&
+      ((gasUrl && gasUrl === DEFAULT_ALLOCATION_APPS_SCRIPT_URL) ||
+        (targetId && targetId === DEFAULT_ALLOCATION_SPREADSHEET_ID)))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function loadPendingPushFlag(): boolean {
@@ -617,6 +724,62 @@ function loadInitialDatabase(): AllocationDatabase {
   return initial;
 }
 
+function normalizeHydratedDatabase(
+  parsed: Partial<AllocationDatabase>,
+  fallbackOfficer: OfficerProfileSettings
+): AllocationDatabase {
+  const emptyBase = createEmptyAllocationDatabase();
+  const officer: OfficerProfileSettings = {
+    ...DEFAULT_OFFICER_PROFILE,
+    ...fallbackOfficer,
+    ...(parsed.officer || {}),
+    lsdNames:
+      Array.isArray(parsed.officer?.lsdNames) && parsed.officer.lsdNames.length > 0
+        ? parsed.officer.lsdNames
+        : [...DEFAULT_LSD_NAMES],
+  };
+  const defaultTpls = createDefaultTemplatesMap(officer);
+  const mergedTemplates = { ...defaultTpls };
+  for (const item of REPORT_TEMPLATE_CATALOG) {
+    if (parsed.templates?.[item.id]) {
+      mergedTemplates[item.id] = {
+        ...defaultTpls[item.id],
+        ...parsed.templates[item.id],
+      };
+    }
+  }
+  return reconcileChallansAndDOs({
+    ...emptyBase,
+    ...parsed,
+    millers: Array.isArray(parsed.millers) ? parsed.millers : [],
+    allocOrderForms: parsed.allocOrderForms || {},
+    lsdReceiptSectors:
+      Array.isArray(parsed.lsdReceiptSectors) && parsed.lsdReceiptSectors.length > 0
+        ? parsed.lsdReceiptSectors
+        : [...DEFAULT_LSD_RECEIPT_SECTORS],
+    lsdKhamars: Array.isArray(parsed.lsdKhamars) ? parsed.lsdKhamars : [],
+    lsdDeliveries: Array.isArray(parsed.lsdDeliveries) ? parsed.lsdDeliveries : [],
+    lsdEmptyBags: Array.isArray(parsed.lsdEmptyBags) ? parsed.lsdEmptyBags : [],
+    lsdSettings: {
+      ...DEFAULT_LSD_SETTINGS,
+      ...(parsed.lsdSettings || {}),
+    },
+    accounts: ensureAccountsData(parsed.accounts, officer),
+    accountTransactions: Array.isArray(parsed.accountTransactions)
+      ? parsed.accountTransactions
+      : [],
+    accountBudgets: Array.isArray(parsed.accountBudgets) ? parsed.accountBudgets : [],
+    officer,
+    templates: mergedTemplates,
+    letterTemplates:
+      Array.isArray(parsed.letterTemplates) && parsed.letterTemplates.length > 0
+        ? parsed.letterTemplates
+        : createDefaultLetterTemplates(officer),
+    savedLetters: Array.isArray(parsed.savedLetters) ? parsed.savedLetters : [],
+    officialArchives: Array.isArray(parsed.officialArchives) ? parsed.officialArchives : [],
+  });
+}
+
 function loadInitialSheetsConfig(): AllocationSheetsConfig {
   const defaults: AllocationSheetsConfig = {
     enabled: true,
@@ -714,7 +877,7 @@ export type SheetSyncUiState =
   | 'error';
 
 export function useAllocationStore() {
-  const [db, setDb] = useState<AllocationDatabase>(loadInitialDatabase);
+  const [db, setDbState] = useState<AllocationDatabase>(loadInitialDatabase);
   const [sheetsConfig, setSheetsConfig] = useState<AllocationSheetsConfig>(loadInitialSheetsConfig);
   const [googleUser, setGoogleUser] = useState<User | null>(null);
   const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(() =>
@@ -724,7 +887,9 @@ export function useAllocationStore() {
   const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
   const [isSyncingSheets, setIsSyncingSheets] = useState(false);
   const [driveFiles, setDriveFiles] = useState<DriveSpreadsheetFile[]>([]);
-  const [hasPendingSheetSync, setHasPendingSheetSync] = useState<boolean>(loadPendingPushFlag);
+  const [hasPendingSheetSync, setHasPendingSheetSync] = useState<boolean>(
+    () => loadPendingPushFlag() || loadLocalRevision() > loadSyncedRevision()
+  );
   const [snapshots, setSnapshots] = useState<AllocationDbSnapshot[]>(loadInitialSnapshots);
   const [writeConfirmState, setWriteConfirmState] = useState<{
     request: SheetWriteConfirmRequest;
@@ -738,18 +903,94 @@ export function useAllocationStore() {
   const sheetsConfigRef = useRef(sheetsConfig);
   const tokenRef = useRef(googleAccessToken);
   const initialAutoSyncDoneRef = useRef(false);
+  const localRevisionRef = useRef<number>(loadLocalRevision());
+  const syncedRevisionRef = useRef<number>(loadSyncedRevision());
+  if (loadPendingPushFlag() && localRevisionRef.current <= syncedRevisionRef.current) {
+    localRevisionRef.current = syncedRevisionRef.current + 1;
+    saveLocalRevision(localRevisionRef.current);
+  }
   const lastSyncedDbJsonRef = useRef<string>(
-    loadPendingPushFlag() ? '' : JSON.stringify(db)
+    loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current
+      ? ''
+      : JSON.stringify(db)
   );
   const autoPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryAttemptRef = useRef<number>(0);
   const isPushingRef = useRef(false);
   const pendingAutoPushRef = useRef(false);
   const touchedMainChallansRef = useRef(false);
-  const hadNonEmptyDbRef = useRef(countAllocationDatabaseRecords(db) > 0);
+  const hadNonEmptyDbRef = useRef(hasDatabaseContent(db));
   const deletedChallanKeysRef = useRef<Set<string>>(loadDeletedChallanKeys());
+  const idbHydrationPromiseRef = useRef<Promise<void> | null>(null);
+
+  const setDb = useCallback(
+    (
+      updater: React.SetStateAction<AllocationDatabase>,
+      opts?: { markClean?: boolean; skipBump?: boolean }
+    ) => {
+      const prev = dbRef.current;
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (next === prev) return;
+      dbRef.current = next;
+      if (hasDatabaseContent(next)) {
+        hadNonEmptyDbRef.current = true;
+      }
+      if (!opts?.skipBump) {
+        localRevisionRef.current += 1;
+        saveLocalRevision(localRevisionRef.current);
+      }
+      const isClean = Boolean(opts?.markClean);
+      if (isClean) {
+        syncedRevisionRef.current = localRevisionRef.current;
+        saveSyncedRevision(syncedRevisionRef.current);
+        lastSyncedDbJsonRef.current = JSON.stringify(next);
+        savePendingPushFlag(false);
+        setHasPendingSheetSync(false);
+        retryAttemptRef.current = 0;
+      } else if (!opts?.skipBump) {
+        savePendingPushFlag(true);
+        setHasPendingSheetSync(true);
+        retryAttemptRef.current = 0;
+      }
+      persistActiveDbToLocalStorage(next);
+      void saveDurableDbRecord(next, localRevisionRef.current);
+      void saveDurableSyncMeta({
+        pendingPush: !isClean && (loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current),
+        syncedRevision: syncedRevisionRef.current,
+      });
+      setDbState(next);
+    },
+    []
+  );
+
+  const getLsdOfflineOrSyncWarning = useCallback((): string | undefined => {
+    const cfg = sheetsConfigRef.current;
+    const tId = extractSpreadsheetId(cfg.spreadsheetId);
+    const gUrl = String(cfg.appsScriptUrl || '').trim();
+    const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
+    const hasData = hasDatabaseContent(dbRef.current) || hadNonEmptyDbRef.current;
+    const confirmed = hasEffectiveWriteConfirmation(cfg, tId, gUrl, hasData);
+    if (cfg.autoSync === false) {
+      return 'অটো-সিঙ্ক বন্ধ থাকায় এন্ট্রিটি শুধু অ্যাপে আছে; Google Sheet-এ পাঠাতে "শিটে সেভ করুন" চাপুন।';
+    }
+    if (!tId && !gUrl) {
+      return 'মূল Google Sheet সংযুক্ত না থাকায় এন্ট্রিটি শুধু অ্যাপে আছে।';
+    }
+    if (!hasAuthOrGas) {
+      return 'অ্যাপে স্থায়ীভাবে সেভ হয়েছে। Google Sheet-এ পাঠাতে Google Sign-In করুন অথবা Apps Script URL যুক্ত করুন।';
+    }
+    if (!confirmed) {
+      return 'অ্যাপে স্থায়ীভাবে সেভ হয়েছে। Google Sheet-এ অটো-সিঙ্ক চালু করতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।';
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return 'অফলাইনে থাকায় ডেটা অ্যাপে নিরাপদভাবে সেভ হয়েছে; ইন্টারনেট সংযোগ পেলেই স্বয়ংক্রিয়ভাবে শিটে সিঙ্ক হবে।';
+    }
+    return undefined;
+  }, []);
 
   const recordAutoSnapshot = useCallback((targetDb: AllocationDatabase, reason: string) => {
-    if (countAllocationDatabaseRecords(targetDb) === 0) return;
+    if (!hasDatabaseContent(targetDb)) return;
     const snap: AllocationDbSnapshot = {
       id: uid('snap'),
       createdAt: new Date().toISOString(),
@@ -777,7 +1018,7 @@ export function useAllocationStore() {
 
   useEffect(() => {
     dbRef.current = db;
-    if (countAllocationDatabaseRecords(db) > 0) {
+    if (hasDatabaseContent(db)) {
       hadNonEmptyDbRef.current = true;
     }
   }, [db]);
@@ -791,12 +1032,87 @@ export function useAllocationStore() {
   }, [googleAccessToken]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_DB_KEY, JSON.stringify(db));
-    } catch {
-      // ignore storage quota errors
-    }
+    persistActiveDbToLocalStorage(db);
+    void saveDurableDbRecord(db, localRevisionRef.current);
   }, [db]);
+
+  useEffect(() => {
+    if (!idbHydrationPromiseRef.current) {
+      idbHydrationPromiseRef.current = (async () => {
+        try {
+          const [idbRec, idbMeta, idbSnaps] = await Promise.all([
+            loadDurableDbRecord(),
+            loadDurableSyncMeta(),
+            loadDurableSnapshots(),
+          ]);
+
+          if (idbSnaps.length > 0) {
+            setSnapshots((prev) => {
+              if (idbSnaps.length >= prev.length) return idbSnaps;
+              const seen = new Set(prev.map((s) => s.id));
+              return [...prev, ...idbSnaps.filter((s) => !seen.has(s.id))].slice(0, 12);
+            });
+          }
+
+          if (idbRec && idbRec.db) {
+            const curHasData = hasDatabaseContent(dbRef.current);
+            const idbHasData = hasDatabaseContent(idbRec.db);
+            const idbIsNewer =
+              idbRec.revision > localRevisionRef.current ||
+              (!curHasData && idbHasData);
+
+            if (idbIsNewer) {
+              const restored = normalizeHydratedDatabase(idbRec.db, dbRef.current.officer);
+              localRevisionRef.current = Math.max(localRevisionRef.current, idbRec.revision, 1);
+              saveLocalRevision(localRevisionRef.current);
+
+              const resolvedSyncedRev = Math.max(
+                syncedRevisionRef.current,
+                idbMeta?.syncedRevision ?? 0
+              );
+              syncedRevisionRef.current = resolvedSyncedRev;
+              saveSyncedRevision(resolvedSyncedRev);
+
+              const pending =
+                Boolean(idbMeta?.pendingPush) ||
+                loadPendingPushFlag() ||
+                localRevisionRef.current > resolvedSyncedRev;
+              savePendingPushFlag(pending);
+              setHasPendingSheetSync(pending);
+              lastSyncedDbJsonRef.current = pending ? '' : JSON.stringify(restored);
+              hadNonEmptyDbRef.current = hadNonEmptyDbRef.current || hasDatabaseContent(restored);
+              dbRef.current = restored;
+              persistActiveDbToLocalStorage(restored);
+              setDbState(restored);
+            } else {
+              // Ensure IndexedDB catches up with fresh localStorage state
+              if (idbMeta) {
+                if (idbMeta.syncedRevision > syncedRevisionRef.current) {
+                  syncedRevisionRef.current = idbMeta.syncedRevision;
+                  saveSyncedRevision(idbMeta.syncedRevision);
+                }
+                if (idbMeta.pendingPush && !loadPendingPushFlag()) {
+                  savePendingPushFlag(true);
+                  setHasPendingSheetSync(true);
+                  lastSyncedDbJsonRef.current = '';
+                }
+              }
+              void saveDurableDbRecord(dbRef.current, localRevisionRef.current);
+            }
+          } else {
+            void saveDurableDbRecord(dbRef.current, localRevisionRef.current);
+            void saveDurableSyncMeta({
+              pendingPush:
+                loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current,
+              syncedRevision: syncedRevisionRef.current,
+            });
+          }
+        } catch {
+          // ignore IDB hydration failures
+        }
+      })();
+    }
+  }, []);
 
   useEffect(() => {
     try {
@@ -828,11 +1144,10 @@ export function useAllocationStore() {
       .then((seed) => {
         if (!seed || typeof seed !== 'object') return;
         if (seed.db && typeof seed.db === 'object') {
-          setDb((prev) => {
-            const merged = { ...prev, ...seed.db };
-            lastSyncedDbJsonRef.current = JSON.stringify(merged);
-            return merged;
-          });
+          setDb(
+            (prev) => ({ ...prev, ...seed.db }),
+            { markClean: true, skipBump: true }
+          );
         }
         if (seed.sheetsConfig && typeof seed.sheetsConfig === 'object') {
           setSheetsConfig((prev) => ({ ...prev, ...seed.sheetsConfig }));
@@ -842,7 +1157,7 @@ export function useAllocationStore() {
       .catch(() => {
         // optional
       });
-  }, []);
+  }, [setDb]);
 
   const usageIndex = useMemo(() => {
     const minById = new Map<string, { total: number; used: number; remaining: number }>();
@@ -1706,16 +2021,21 @@ export function useAllocationStore() {
           error: `অবশিষ্ট বরাদ্দ (${toBnDigits(effectiveRemaining.toFixed(3))} মে.টন) এর চেয়ে বেশি পরিমাণ দেওয়া যাবে না।`,
         };
       }
-      setDb((prev) => ({
-        ...prev,
-        unoSuballocations: prev.unoSuballocations.map((u) =>
+      const nextUnoMemo = (patch.unoMemo ?? existing.unoMemo).trim() || existing.unoMemo;
+      const nextUnoDate = (patch.unoDate ?? existing.unoDate).trim() || existing.unoDate;
+      const nextUnion = (patch.unionName ?? existing.unionName).trim() || existing.unionName;
+      const nextRecipient =
+        (patch.recipientName ?? existing.recipientName).trim() || existing.recipientName;
+      const syncLinkedDo = !meta.requiresChallan;
+      setDb((prev) => {
+        const nextUnoSubs = prev.unoSuballocations.map((u) =>
           u.id === id
             ? {
                 ...u,
-                unoMemo: (patch.unoMemo ?? u.unoMemo).trim() || u.unoMemo,
-                unoDate: (patch.unoDate ?? u.unoDate).trim() || u.unoDate,
-                unionName: (patch.unionName ?? u.unionName).trim() || u.unionName,
-                recipientName: (patch.recipientName ?? u.recipientName).trim() || u.recipientName,
+                unoMemo: nextUnoMemo,
+                unoDate: nextUnoDate,
+                unionName: nextUnion,
+                recipientName: nextRecipient,
                 allocationQty: nextQty,
                 comment:
                   patch.comment !== undefined ? patch.comment.trim() || undefined : u.comment,
@@ -1724,9 +2044,57 @@ export function useAllocationStore() {
                   : {}),
               }
             : u
-        ),
-      }));
-      return { ok: true, message: 'উপবরাদ্দ হালনাগাদ হয়েছে।' };
+        );
+        if (!syncLinkedDo) {
+          return {
+            ...prev,
+            unoSuballocations: nextUnoSubs,
+          };
+        }
+        const matchedDoIds = new Set<string>();
+        const matchedDoNos = new Set<string>();
+        const nextDoIssues = prev.doIssues.map((d) => {
+          if (d.category !== existing.category) return d;
+          const directIdHit =
+            Boolean(d.dealerAllocationId) && normMemoNo(d.dealerAllocationId) === normMemoNo(id);
+          const unlinkedMemoHit =
+            !d.dealerAllocationId &&
+            Boolean(existing.unoMemo && d.unoMemo && memosLikelyMatch(d.unoMemo, existing.unoMemo)) &&
+            Math.abs((d.allocationQty || 0) - existing.allocationQty) <= 0.05 &&
+            ((!isPlaceholderUnion(existing.unionName) &&
+              !isPlaceholderUnion(d.unionName) &&
+              unionsLikelyMatch(d.unionName, existing.unionName)) ||
+              namesFuzzyMatch(d.recipientName, existing.recipientName));
+          if (!directIdHit && !unlinkedMemoHit) return d;
+          matchedDoIds.add(d.id);
+          const nk = normDoNo(d.doNo);
+          if (nk) matchedDoNos.add(nk);
+          return {
+            ...d,
+            dealerAllocationId: d.dealerAllocationId || id,
+            unoMemo: nextUnoMemo || d.unoMemo,
+            unionName: !isPlaceholderUnion(nextUnion) ? nextUnion : d.unionName,
+            recipientName: nextRecipient,
+          };
+        });
+        const nextDeliveries =
+          matchedDoIds.size > 0 || matchedDoNos.size > 0
+            ? (prev.lsdDeliveries || []).map((del) => {
+                if (del.deliveryType && del.deliveryType !== 'do') return del;
+                const hit =
+                  (del.doId && matchedDoIds.has(del.doId)) ||
+                  (del.category === existing.category && del.doNo && matchedDoNos.has(normDoNo(del.doNo)));
+                return hit ? { ...del, recipientName: nextRecipient } : del;
+              })
+            : prev.lsdDeliveries;
+        return reconcileChallansAndDOs({
+          ...prev,
+          unoSuballocations: nextUnoSubs,
+          doIssues: nextDoIssues,
+          lsdDeliveries: nextDeliveries,
+        });
+      });
+      return { ok: true, message: 'উপবরাদ্দ ও সংশ্লিষ্ট ডিও তথ্য হালনাগাদ হয়েছে।' };
     },
     [db.unoSuballocations, getDCUsage, getMinistryUsage]
   );
@@ -3220,20 +3588,7 @@ export function useAllocationStore() {
         ...prev,
         lsdKhamars: [...(prev.lsdKhamars || []), ...newItems],
       }));
-      const cfg = sheetsConfigRef.current;
-      const tId = extractSpreadsheetId(cfg.spreadsheetId);
-      const gUrl = String(cfg.appsScriptUrl || '').trim();
-      const tKey = getWriteTargetKey(tId, gUrl);
-      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
-      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
-      const sheetWarn =
-        cfg.autoSync === false
-          ? 'অটো-সিঙ্ক বন্ধ থাকায় এন্ট্রিটি শুধু অ্যাপে আছে; Google Sheet-এ পাঠাতে "শিটে সেভ করুন" চাপুন।'
-          : !tId && !gUrl
-            ? 'মূল Google Sheet সংযুক্ত না থাকায় এন্ট্রিটি শুধু অ্যাপে আছে।'
-            : !hasAuthOrGas || !confirmed
-              ? 'Google Sheet-এ স্বয়ংক্রিয় সেভ চালু করতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
-              : undefined;
+      const sheetWarn = getLsdOfflineOrSyncWarning();
       return {
         ok: true,
         message: `${toBnDigits(newItems.length)}টি খামাল এলএসডি মজুদে যুক্ত হয়েছে!`,
@@ -3401,20 +3756,7 @@ export function useAllocationStore() {
         lsdDeliveries: [...(prev.lsdDeliveries || []), ...created],
       }));
 
-      const cfg = sheetsConfigRef.current;
-      const tId = extractSpreadsheetId(cfg.spreadsheetId);
-      const gUrl = String(cfg.appsScriptUrl || '').trim();
-      const tKey = getWriteTargetKey(tId, gUrl);
-      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
-      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
-      const sheetWarn =
-        cfg.autoSync === false
-          ? 'অটো-সিঙ্ক বন্ধ থাকায় বিতরণটি শুধু অ্যাপে আছে; Google Sheet-এ পাঠাতে "শিটে সেভ করুন" চাপুন।'
-          : !tId && !gUrl
-            ? 'মূল Google Sheet সংযুক্ত না থাকায় বিতরণটি শুধু অ্যাপে আছে।'
-            : !hasAuthOrGas || !confirmed
-              ? 'Google Sheet-এ সেভ হতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
-              : undefined;
+      const sheetWarn = getLsdOfflineOrSyncWarning();
 
       if (sim.totalUnfilledQty > 0.0005) {
         return {
@@ -3530,20 +3872,7 @@ export function useAllocationStore() {
         lsdDeliveries: [...(prev.lsdDeliveries || []), ...created],
       }));
 
-      const cfg = sheetsConfigRef.current;
-      const tId = extractSpreadsheetId(cfg.spreadsheetId);
-      const gUrl = String(cfg.appsScriptUrl || '').trim();
-      const tKey = getWriteTargetKey(tId, gUrl);
-      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
-      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
-      const sheetWarn =
-        cfg.autoSync === false
-          ? 'অটো-সিঙ্ক বন্ধ থাকায় বিতরণটি শুধু অ্যাপে আছে; Google Sheet-এ পাঠাতে "শিটে সেভ করুন" চাপুন।'
-          : !tId && !gUrl
-            ? 'মূল Google Sheet সংযুক্ত না থাকায় বিতরণটি শুধু অ্যাপে আছে।'
-            : !hasAuthOrGas || !confirmed
-              ? 'Google Sheet-এ সেভ হতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
-              : undefined;
+      const sheetWarn = getLsdOfflineOrSyncWarning();
 
       return {
         ok: true,
@@ -3637,18 +3966,7 @@ export function useAllocationStore() {
         lsdDeliveries: [...(prev.lsdDeliveries || []), newItem],
       }));
 
-      const cfg = sheetsConfigRef.current;
-      const tId = extractSpreadsheetId(cfg.spreadsheetId);
-      const gUrl = String(cfg.appsScriptUrl || '').trim();
-      const tKey = getWriteTargetKey(tId, gUrl);
-      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
-      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
-      const sheetWarn =
-        !tId && !gUrl
-          ? 'মূল Google Sheet সংযুক্ত না থাকায় এন্ট্রিটি শুধু অ্যাপে আছে।'
-          : !hasAuthOrGas || !confirmed || cfg.autoSync === false
-            ? 'Google Sheet-এ পাঠাতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
-            : undefined;
+      const sheetWarn = getLsdOfflineOrSyncWarning();
 
       return {
         ok: true,
@@ -3736,18 +4054,7 @@ export function useAllocationStore() {
         lsdDeliveries: [...(prev.lsdDeliveries || []), newItem],
       }));
 
-      const cfg = sheetsConfigRef.current;
-      const tId = extractSpreadsheetId(cfg.spreadsheetId);
-      const gUrl = String(cfg.appsScriptUrl || '').trim();
-      const tKey = getWriteTargetKey(tId, gUrl);
-      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
-      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
-      const sheetWarn =
-        !tId && !gUrl
-          ? 'মূল Google Sheet সংযুক্ত না থাকায় এন্ট্রিটি শুধু অ্যাপে আছে।'
-          : !hasAuthOrGas || !confirmed || cfg.autoSync === false
-            ? 'Google Sheet-এ পাঠাতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
-            : undefined;
+      const sheetWarn = getLsdOfflineOrSyncWarning();
 
       return {
         ok: true,
@@ -3880,20 +4187,7 @@ export function useAllocationStore() {
         }),
       }));
 
-      const cfg = sheetsConfigRef.current;
-      const tId = extractSpreadsheetId(cfg.spreadsheetId);
-      const gUrl = String(cfg.appsScriptUrl || '').trim();
-      const tKey = getWriteTargetKey(tId, gUrl);
-      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
-      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
-      const sheetWarn =
-        cfg.autoSync === false
-          ? 'অটো-সিঙ্ক বন্ধ থাকায় পরিবর্তনটি শুধু অ্যাপে আছে; Google Sheet-এ পাঠাতে "শিটে সেভ করুন" চাপুন।'
-          : !tId && !gUrl
-            ? 'মূল Google Sheet সংযুক্ত না থাকায় পরিবর্তনটি শুধু অ্যাপে আছে।'
-            : !hasAuthOrGas || !confirmed
-              ? 'Google Sheet-এ সেভ হতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
-              : undefined;
+      const sheetWarn = getLsdOfflineOrSyncWarning();
 
       return {
         ok: true,
@@ -3968,18 +4262,7 @@ export function useAllocationStore() {
         ...prev,
         lsdEmptyBags: [...(prev.lsdEmptyBags || []), ...newItems],
       }));
-      const cfg = sheetsConfigRef.current;
-      const tId = extractSpreadsheetId(cfg.spreadsheetId);
-      const gUrl = String(cfg.appsScriptUrl || '').trim();
-      const tKey = getWriteTargetKey(tId, gUrl);
-      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
-      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
-      const sheetWarn =
-        !tId && !gUrl
-          ? 'মূল Google Sheet সংযুক্ত না থাকায় এন্ট্রিটি শুধু অ্যাপে আছে।'
-          : !hasAuthOrGas || !confirmed || cfg.autoSync === false
-            ? 'Google Sheet-এ পাঠাতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
-            : undefined;
+      const sheetWarn = getLsdOfflineOrSyncWarning();
       return {
         ok: true,
         message: `${toBnDigits(newItems.length)}টি খালি বস্তার এন্ট্রি সংরক্ষিত হয়েছে!`,
@@ -4825,12 +5108,15 @@ export function useAllocationStore() {
       id,
       fy: cleanFy,
       rows: (monthEntry.rows || [])
-        .filter((r) => Number(r.cur) > 0 || r.note.trim())
+        .filter((r) => r.manualV2 === true || Number(r.cur) > 0 || r.note.trim())
         .map((r) => ({
           code: bnToEnDigits(r.code).trim(),
           name: r.name || '',
           cur: Number(r.cur) || 0,
           note: r.note || '',
+          ...(r.manualV2 === true
+            ? { manualV2: true, manualDelta: k2(Number(r.manualDelta) || 0) }
+            : {}),
         })),
       approved: (monthEntry.approved || []).map((a) => ({
         id: String(a.id),
@@ -5056,6 +5342,7 @@ export function useAllocationStore() {
           if (nonSettingsMatched.length > 0) {
             nextDb = mergeAllocationDatabasesPreserveLocal(curDb, allocRes.db, {
               deletedChallanKeys: deletedChallanKeysRef.current,
+              preferLocal: countAllocationDatabaseRecords(curDb) > 0,
             }).merged;
             matchedTabsCount += nonSettingsMatched.length;
             importedAny = true;
@@ -5126,6 +5413,7 @@ export function useAllocationStore() {
 
         nextDb = mergeAllocationDatabasesPreserveLocal(curDb, nextDb, {
           deletedChallanKeys: deletedChallanKeysRef.current,
+          preferLocal: countAllocationDatabaseRecords(curDb) > 0,
         }).merged;
         if (nextDb.accounts) {
           nextDb = {
@@ -5141,15 +5429,9 @@ export function useAllocationStore() {
           challans: sortChallansCleanly(deduplicateChallanRecords(nextDb.challans)),
         });
 
-        if (countAllocationDatabaseRecords(nextDb) > 0) {
-          hadNonEmptyDbRef.current = true;
-        }
         touchedMainChallansRef.current = true;
-        lastSyncedDbJsonRef.current = '';
-        savePendingPushFlag(true);
-        setHasPendingSheetSync(true);
-        dbRef.current = nextDb;
         setDb(nextDb);
+        lastSyncedDbJsonRef.current = '';
 
         const accCount =
           (nextDb.accounts?.reg1?.length || 0) +
@@ -5343,14 +5625,20 @@ export function useAllocationStore() {
         );
         const hadUnsyncedLocal =
           loadPendingPushFlag() ||
+          localRevisionRef.current > syncedRevisionRef.current ||
           !cfg.lastSyncAt ||
+          cfg.lastSyncStatus === 'error' ||
           hasNewerLocalLsd ||
           JSON.stringify(curDb) !== lastSyncedDbJsonRef.current;
 
         let preservedLocalCount = 0;
-        if (hadUnsyncedLocal && countAllocationDatabaseRecords(curDb) > 0) {
+        if (
+          hadUnsyncedLocal &&
+          hasDatabaseContent(curDb)
+        ) {
           const mergeRes = mergeAllocationDatabasesPreserveLocal(curDb, nextDb, {
             deletedChallanKeys: deletedChallanKeysRef.current,
+            preferLocal: true,
           });
           nextDb = mergeRes.merged;
           preservedLocalCount = mergeRes.preservedCount;
@@ -5365,7 +5653,7 @@ export function useAllocationStore() {
         if (nextDb.accounts) {
           const pullRepairRes = recoverAndRepairSalaryBills(
             ensureAccountsData(nextDb.accounts, nextDb.officer),
-            loadInitialSnapshots()
+            snapshots
           );
           if (pullRepairRes.recoveredOrRepairedCount > 0) {
             nextDb = { ...nextDb, accounts: pullRepairRes.accounts };
@@ -5378,22 +5666,14 @@ export function useAllocationStore() {
           challans: applyManualChallanLocks(nextDb.challans),
         };
         nextDb = reconcileChallansAndDOs(nextDb);
-        if (countAllocationDatabaseRecords(nextDb) > 0) {
-          hadNonEmptyDbRef.current = true;
-        }
         if (preservedLocalCount > 0) {
-          lastSyncedDbJsonRef.current = '';
           touchedMainChallansRef.current = true;
-          savePendingPushFlag(true);
-          setHasPendingSheetSync(true);
+          setDb(nextDb);
+          lastSyncedDbJsonRef.current = '';
         } else {
-          lastSyncedDbJsonRef.current = JSON.stringify(nextDb);
           touchedMainChallansRef.current = false;
-          savePendingPushFlag(false);
-          setHasPendingSheetSync(false);
+          setDb(nextDb, { markClean: true });
         }
-        dbRef.current = nextDb;
-        setDb(nextDb);
 
         const summaryDetails = `মন্ত্রণালয় ${toBnDigits(nextDb.ministryAllocations.length)}, উপবরাদ্দ ${toBnDigits(
           nextDb.dealerSuballocations.length + nextDb.unoSuballocations.length
@@ -5480,6 +5760,10 @@ export function useAllocationStore() {
       if (!token && !gasUrl) {
         savePendingPushFlag(true);
         setHasPendingSheetSync(true);
+        void saveDurableSyncMeta({
+          pendingPush: true,
+          syncedRevision: syncedRevisionRef.current,
+        });
         return {
           ok: false,
           error:
@@ -5488,11 +5772,33 @@ export function useAllocationStore() {
       }
 
       const curDb = dbRef.current;
-      if (countAllocationDatabaseRecords(curDb) === 0 && !hadNonEmptyDbRef.current) {
+      if (!hasDatabaseContent(curDb) && !hadNonEmptyDbRef.current) {
         return {
           ok: false,
           error:
             'অ্যাপে এখনো কোনো বরাদ্দ বা ডিও ডেটা নেই। খালি অ্যাপ থেকে Push করলে Google Sheet-এর বিদ্যমান ডেটা মুছে যেতে পারে—তাই আগে «লিংক সেভ ও শিট থেকে ডেটা আনুন» বাটনে ক্লিক করে শিট থেকে ডেটা আনুন।',
+        };
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        savePendingPushFlag(true);
+        setHasPendingSheetSync(true);
+        void saveDurableSyncMeta({
+          pendingPush: true,
+          syncedRevision: syncedRevisionRef.current,
+        });
+        return {
+          ok: false,
+          error:
+            'অফলাইনে থাকায় পরিবর্তনগুলো অ্যাপে নিরাপদভাবে সেভ রয়েছে; ইন্টারনেট সংযোগ পেলেই স্বয়ংক্রিয়ভাবে শিটে সিঙ্ক হবে।',
+        };
+      }
+
+      if (isPushingRef.current) {
+        pendingAutoPushRef.current = true;
+        return {
+          ok: true,
+          message: 'শিটে সেভ চলমান রয়েছে — নতুন পরিবর্তনগুলো পরপরই সিঙ্ক হবে।',
         };
       }
 
@@ -5503,6 +5809,7 @@ export function useAllocationStore() {
       };
       recordAutoSnapshot(curDb, 'Google Sheet-এ সেভ (Push)-এর আগে');
       const snapshotJson = JSON.stringify(curDb);
+      const pushStartRevision = localRevisionRef.current;
       isPushingRef.current = true;
       setIsSyncingSheets(true);
       let pushSucceeded = false;
@@ -5550,12 +5857,31 @@ export function useAllocationStore() {
         }
 
         pushSucceeded = true;
-        touchedMainChallansRef.current = false;
-        deletedChallanKeysRef.current.clear();
-        persistDeletedChallanKeys(deletedChallanKeysRef.current);
+        syncedRevisionRef.current = Math.max(syncedRevisionRef.current, pushStartRevision);
+        saveSyncedRevision(syncedRevisionRef.current);
         lastSyncedDbJsonRef.current = snapshotJson;
-        savePendingPushFlag(false);
-        setHasPendingSheetSync(false);
+
+        const hasMidFlightEdits =
+          localRevisionRef.current > pushStartRevision ||
+          JSON.stringify(dbRef.current) !== snapshotJson;
+
+        if (hasMidFlightEdits) {
+          savePendingPushFlag(true);
+          setHasPendingSheetSync(true);
+          pendingAutoPushRef.current = true;
+        } else {
+          touchedMainChallansRef.current = false;
+          deletedChallanKeysRef.current.clear();
+          persistDeletedChallanKeys(deletedChallanKeysRef.current);
+          savePendingPushFlag(false);
+          setHasPendingSheetSync(false);
+          retryAttemptRef.current = 0;
+        }
+        void saveDurableSyncMeta({
+          pendingPush: hasMidFlightEdits,
+          syncedRevision: syncedRevisionRef.current,
+        });
+
         const targetKey = getWriteTargetKey(targetId, gasUrl);
         setSheetsConfig((prev) => {
           const confirmed = prev.writeConfirmedSheetIds || [];
@@ -5582,13 +5908,18 @@ export function useAllocationStore() {
           setGoogleAccessToken(null);
           tokenRef.current = null;
         }
+        retryAttemptRef.current = Math.min(10, retryAttemptRef.current + 1);
         savePendingPushFlag(true);
         setHasPendingSheetSync(true);
+        void saveDurableSyncMeta({
+          pendingPush: true,
+          syncedRevision: syncedRevisionRef.current,
+        });
         const msg = err instanceof Error ? err.message : 'শিটে সংরক্ষণ ব্যর্থ হয়েছে।';
         setSheetsConfig((prev) => ({
           ...prev,
           lastSyncStatus: 'error',
-          lastSyncMessage: `শিটে সেভ ব্যর্থ: ${msg}`,
+          lastSyncMessage: `অফলাইন/শিটে সেভ অপেক্ষমাণ (${msg})`,
         }));
         return { ok: false, error: msg };
       } finally {
@@ -5596,17 +5927,20 @@ export function useAllocationStore() {
         setIsSyncingSheets(false);
         if (pushSucceeded && pendingAutoPushRef.current) {
           pendingAutoPushRef.current = false;
-          if (JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current) {
+          if (
+            localRevisionRef.current > syncedRevisionRef.current ||
+            JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current
+          ) {
             setTimeout(() => {
               void pushToGoogleSheet();
-            }, 50);
+            }, 80);
           }
         } else if (!pushSucceeded) {
           pendingAutoPushRef.current = false;
         }
       }
     },
-    []
+    [recordAutoSnapshot]
   );
 
   const buildWriteConfirmRequest = useCallback(
@@ -5663,7 +5997,7 @@ export function useAllocationStore() {
         });
       }
 
-      if (countAllocationDatabaseRecords(dbRef.current) === 0 && !hadNonEmptyDbRef.current) {
+      if (!hasDatabaseContent(dbRef.current) && !hadNonEmptyDbRef.current) {
         return Promise.resolve({
           ok: false,
           error:
@@ -5872,12 +6206,17 @@ export function useAllocationStore() {
 
       const finalTargetId = extractSpreadsheetId(sheetsConfigRef.current.spreadsheetId);
       const finalGasUrl = String(sheetsConfigRef.current.appsScriptUrl || '').trim();
-      const targetKey = getWriteTargetKey(finalTargetId, finalGasUrl);
-      const isConfirmed = Boolean(
-        targetKey && (sheetsConfigRef.current.writeConfirmedSheetIds || []).includes(targetKey)
+      const hasData = hasDatabaseContent(dbRef.current) || hadNonEmptyDbRef.current;
+      const isConfirmed = hasEffectiveWriteConfirmation(
+        sheetsConfigRef.current,
+        finalTargetId,
+        finalGasUrl,
+        hasData
       );
       const pendingLocal =
-        loadPendingPushFlag() || JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
+        loadPendingPushFlag() ||
+        localRevisionRef.current > syncedRevisionRef.current ||
+        JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
 
       if (pendingLocal && (finalTargetId || finalGasUrl) && isConfirmed) {
         const pushRes = await pushToGoogleSheet(finalGasUrl, finalTargetId, accessToken);
@@ -5914,9 +6253,33 @@ export function useAllocationStore() {
     initialAutoSyncDoneRef.current = true;
 
     const runInitialStartupSync = async () => {
+      if (idbHydrationPromiseRef.current) {
+        await idbHydrationPromiseRef.current;
+      }
+
       const cfg = sheetsConfigRef.current;
-      if (loadPendingPushFlag()) {
+      const hasDirtyOffline =
+        loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current;
+      if (hasDirtyOffline) {
         setHasPendingSheetSync(true);
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+
+      // If unsynced offline edits exist, push them FIRST so remote pulls never overwrite offline changes.
+      if (hasDirtyOffline) {
+        const targetId = extractSpreadsheetId(cfg.spreadsheetId);
+        const gasUrl = String(cfg.appsScriptUrl || '').trim();
+        const token = tokenRef.current ?? getGoogleAccessToken();
+        const canWrite = Boolean(gasUrl || (token && targetId));
+        const hasData = hasDatabaseContent(dbRef.current) || hadNonEmptyDbRef.current;
+        const isConfirmed = hasEffectiveWriteConfirmation(cfg, targetId, gasUrl, hasData);
+        if (cfg.autoSync !== false && canWrite && isConfirmed && hasData) {
+          await pushToGoogleSheet();
+        }
+        return;
       }
 
       if (
@@ -5955,20 +6318,23 @@ export function useAllocationStore() {
     };
 
     void runInitialStartupSync();
-  }, [importAllFromSourceSheet, syncFromGoogleSheet]);
+  }, [importAllFromSourceSheet, pushToGoogleSheet, syncFromGoogleSheet]);
 
   const scheduleAutoPush = useCallback(() => {
     const cfg = sheetsConfigRef.current;
     const targetId = extractSpreadsheetId(cfg.spreadsheetId);
     const gasUrl = String(cfg.appsScriptUrl || '').trim();
     const hasWriteTarget = Boolean(targetId || gasUrl);
+    const hasData = hasDatabaseContent(dbRef.current) || hadNonEmptyDbRef.current;
 
-    if (countAllocationDatabaseRecords(dbRef.current) === 0 && !hadNonEmptyDbRef.current) {
+    if (!hasData) {
       return;
     }
 
     const currentJson = JSON.stringify(dbRef.current);
-    const isDirty = currentJson !== lastSyncedDbJsonRef.current;
+    const isDirty =
+      localRevisionRef.current > syncedRevisionRef.current ||
+      currentJson !== lastSyncedDbJsonRef.current;
 
     if (isDirty) {
       savePendingPushFlag(true);
@@ -5982,10 +6348,13 @@ export function useAllocationStore() {
 
     const token = tokenRef.current || getGoogleAccessToken();
     const canWrite = Boolean(gasUrl || (token && targetId));
-    const targetKey = getWriteTargetKey(targetId, gasUrl);
-    const isConfirmed = Boolean(targetKey && (cfg.writeConfirmedSheetIds || []).includes(targetKey));
+    const isConfirmed = hasEffectiveWriteConfirmation(cfg, targetId, gasUrl, hasData);
 
     if (!canWrite || !isConfirmed || !isDirty) return;
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
 
     if (autoPushTimerRef.current) {
       clearTimeout(autoPushTimerRef.current);
@@ -5993,7 +6362,11 @@ export function useAllocationStore() {
     autoPushTimerRef.current = setTimeout(() => {
       autoPushTimerRef.current = null;
       const latestJson = JSON.stringify(dbRef.current);
-      if (latestJson === lastSyncedDbJsonRef.current) return;
+      const stillDirty =
+        localRevisionRef.current > syncedRevisionRef.current ||
+        latestJson !== lastSyncedDbJsonRef.current;
+      if (!stillDirty) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (isPushingRef.current) {
         pendingAutoPushRef.current = true;
         return;
@@ -6016,7 +6389,75 @@ export function useAllocationStore() {
     sheetsConfig.spreadsheetId,
     sheetsConfig.autoSync,
     sheetsConfig.writeConfirmedSheetIds,
+    sheetsConfig.lastSyncAt,
     scheduleAutoPush,
+  ]);
+
+  useEffect(() => {
+    if (retryPushTimerRef.current) {
+      clearTimeout(retryPushTimerRef.current);
+      retryPushTimerRef.current = null;
+    }
+    if (!hasPendingSheetSync) return;
+
+    const cfg = sheetsConfigRef.current;
+    if (cfg.autoSync === false) return;
+    const targetId = extractSpreadsheetId(cfg.spreadsheetId);
+    const gasUrl = String(cfg.appsScriptUrl || '').trim();
+    const token = tokenRef.current || getGoogleAccessToken();
+    const canWrite = Boolean(gasUrl || (token && targetId));
+    const hasData = hasDatabaseContent(dbRef.current) || hadNonEmptyDbRef.current;
+    const isConfirmed = hasEffectiveWriteConfirmation(cfg, targetId, gasUrl, hasData);
+    if (!canWrite || !isConfirmed || !hasData) return;
+
+    const scheduleRetry = () => {
+      const delays = [12000, 25000, 45000, 60000];
+      const delay = delays[Math.min(retryAttemptRef.current, delays.length - 1)];
+      retryPushTimerRef.current = setTimeout(async () => {
+        retryPushTimerRef.current = null;
+        const stillDirty =
+          loadPendingPushFlag() ||
+          localRevisionRef.current > syncedRevisionRef.current ||
+          JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
+        if (!stillDirty) return;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          scheduleRetry();
+          return;
+        }
+        if (isPushingRef.current) {
+          pendingAutoPushRef.current = true;
+          scheduleRetry();
+          return;
+        }
+        const res = await pushToGoogleSheet();
+        if (!res.ok) {
+          const curCfg = sheetsConfigRef.current;
+          const curGas = String(curCfg.appsScriptUrl || '').trim();
+          const curId = extractSpreadsheetId(curCfg.spreadsheetId);
+          const curToken = tokenRef.current || getGoogleAccessToken();
+          if (curGas || (curToken && curId)) {
+            scheduleRetry();
+          }
+        }
+      }, delay);
+    };
+
+    scheduleRetry();
+    return () => {
+      if (retryPushTimerRef.current) {
+        clearTimeout(retryPushTimerRef.current);
+        retryPushTimerRef.current = null;
+      }
+    };
+  }, [
+    hasPendingSheetSync,
+    googleAccessToken,
+    sheetsConfig.appsScriptUrl,
+    sheetsConfig.spreadsheetId,
+    sheetsConfig.autoSync,
+    sheetsConfig.writeConfirmedSheetIds,
+    sheetsConfig.lastSyncStatus,
+    pushToGoogleSheet,
   ]);
 
   useEffect(() => {
@@ -6028,11 +6469,14 @@ export function useAllocationStore() {
       const gasUrl = String(cfg.appsScriptUrl || '').trim();
       const token = tokenRef.current || getGoogleAccessToken();
       const canWrite = Boolean(gasUrl || (token && targetId));
-      const targetKey = getWriteTargetKey(targetId, gasUrl);
-      const isConfirmed = Boolean(targetKey && (cfg.writeConfirmedSheetIds || []).includes(targetKey));
-      const isDirty = JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
-      if (countAllocationDatabaseRecords(dbRef.current) === 0 && !hadNonEmptyDbRef.current) return;
-      if (!canWrite || !isConfirmed || !isDirty) return;
+      const hasData = hasDatabaseContent(dbRef.current) || hadNonEmptyDbRef.current;
+      const isConfirmed = hasEffectiveWriteConfirmation(cfg, targetId, gasUrl, hasData);
+      const isDirty =
+        loadPendingPushFlag() ||
+        localRevisionRef.current > syncedRevisionRef.current ||
+        JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
+      if (!hasData || !canWrite || !isConfirmed || !isDirty) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (autoPushTimerRef.current) {
         clearTimeout(autoPushTimerRef.current);
         autoPushTimerRef.current = null;
@@ -6043,12 +6487,23 @@ export function useAllocationStore() {
       }
       void pushToGoogleSheet();
     };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') flushPendingPush();
+    const onReconnectOrFocus = () => {
+      retryAttemptRef.current = 0;
+      flushPendingPush();
     };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        retryAttemptRef.current = 0;
+      }
+      flushPendingPush();
+    };
+    window.addEventListener('online', onReconnectOrFocus);
+    window.addEventListener('focus', onReconnectOrFocus);
     window.addEventListener('pagehide', flushPendingPush);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
+      window.removeEventListener('online', onReconnectOrFocus);
+      window.removeEventListener('focus', onReconnectOrFocus);
       window.removeEventListener('pagehide', flushPendingPush);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
@@ -6061,25 +6516,21 @@ export function useAllocationStore() {
     if (isSyncingSheets) return 'syncing';
     const token = googleAccessToken || getGoogleAccessToken();
     const canWrite = Boolean(gasUrl || (token && targetId));
+    const hasData = hasDatabaseContent(db) || hadNonEmptyDbRef.current;
     if (hasPendingSheetSync) {
       if (!canWrite) return 'needs_auth';
-      const targetKey = getWriteTargetKey(targetId, gasUrl);
-      const isConfirmed = Boolean(
-        targetKey && (sheetsConfig.writeConfirmedSheetIds || []).includes(targetKey)
-      );
+      const isConfirmed = hasEffectiveWriteConfirmation(sheetsConfig, targetId, gasUrl, hasData);
       if (!isConfirmed) return 'needs_write_confirm';
     }
     if (sheetsConfig.lastSyncStatus === 'error') return 'error';
     if (hasPendingSheetSync) return 'pending_push';
     return 'synced';
   }, [
+    db,
     googleAccessToken,
     hasPendingSheetSync,
     isSyncingSheets,
-    sheetsConfig.appsScriptUrl,
-    sheetsConfig.lastSyncStatus,
-    sheetsConfig.spreadsheetId,
-    sheetsConfig.writeConfirmedSheetIds,
+    sheetsConfig,
   ]);
 
   const exportBackupJson = useCallback(() => {
@@ -6274,19 +6725,16 @@ export function useAllocationStore() {
     recordAutoSnapshot(dbRef.current, 'লোকাল ক্যাশ মোছার আগে');
     hadNonEmptyDbRef.current = false;
     const emptyBase = createEmptyAllocationDatabase();
-    setDb((prev) => {
-      const cleared = {
+    setDb(
+      (prev) => ({
         ...emptyBase,
         officer: prev.officer,
         templates: prev.templates,
         letterTemplates: prev.letterTemplates,
-      };
-      lastSyncedDbJsonRef.current = JSON.stringify(cleared);
-      return cleared;
-    });
-    savePendingPushFlag(false);
-    setHasPendingSheetSync(false);
-  }, [recordAutoSnapshot]);
+      }),
+      { markClean: true, skipBump: true }
+    );
+  }, [recordAutoSnapshot, setDb]);
 
   const unusedDoList = useMemo(() => getUnusedDoNumbers(db), [db]);
 

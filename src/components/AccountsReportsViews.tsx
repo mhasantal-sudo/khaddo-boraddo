@@ -3507,13 +3507,46 @@ export const MexpView: React.FC<{
     onNotify?.(true, 'খাতে টাকা যোগ হয়েছে।');
   };
 
+  const handleResetToBills = () => {
+    setDraftRows((prev) =>
+      prev.map((r) => {
+        const code = bnToEnDigits(r.code).trim();
+        const liveAmt = accNum(computed.liveCurByCode[code] || 0);
+        return {
+          code,
+          name: r.name,
+          cur: liveAmt,
+          note: r.note || '',
+        };
+      })
+    );
+    onNotify?.(
+      true,
+      'সকল খাতের ব্যয় «বিল উত্তোলন» অনুযায়ী রিসেট হয়েছে — স্থায়ী করতে «সব সেভ করুন» চাপুন।'
+    );
+  };
+
   const handleSave = () => {
+    const normalizedRows: AccountsMexpRow[] = draftRows.map((r) => {
+      const code = bnToEnDigits(r.code).trim();
+      const liveAmt = accNum(computed.liveCurByCode[code] || 0);
+      const curAmt = Math.max(0, k2(accNum(r.cur)));
+      const delta = k2(curAmt - liveAmt);
+      const isManual = Math.abs(delta) > 0.001;
+      return {
+        code,
+        name: r.name,
+        cur: curAmt,
+        note: r.note || '',
+        ...(isManual ? { manualV2: true, manualDelta: delta } : {}),
+      };
+    });
     const res = onSaveMexpMonth({
       id: `${normFy}::${month}`,
       fy: normFy,
       month,
       meta: draftMeta,
-      rows: draftRows,
+      rows: normalizedRows,
       approved: draftApproved,
     });
     if (res.ok) setEditMode(false);
@@ -3717,6 +3750,13 @@ export const MexpView: React.FC<{
                 className="min-h-[36px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
               >
                 ম্যানুয়াল যোগ
+              </button>
+              <button
+                type="button"
+                onClick={handleResetToBills}
+                className="min-h-[36px] rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 px-3 py-1.5 text-xs font-bold text-amber-900 cursor-pointer"
+              >
+                বিল অনুযায়ী রিসেট
               </button>
               <button
                 type="button"

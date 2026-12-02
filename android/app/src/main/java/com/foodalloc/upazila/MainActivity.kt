@@ -420,8 +420,8 @@ class MainActivity : AppCompatActivity() {
                     for (hop in 0..5) {
                         val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                             instanceFollowRedirects = false
-                            connectTimeout = 20000
-                            readTimeout = 25000
+                            connectTimeout = 30000
+                            readTimeout = 90000
                             requestMethod = currentMethod
                             setRequestProperty("Accept", "application/json, text/plain, */*")
                             if (currentMethod == "POST") {
