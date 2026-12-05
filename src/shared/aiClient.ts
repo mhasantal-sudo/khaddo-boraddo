@@ -1,5 +1,5 @@
 import { getApiBaseOrigin, isAndroidWebViewOrigin } from './googleAuth';
-import { callAndroidNativeHttp } from './gasBridge';
+import { callAndroidNativeHttp, hasAndroidNativeHttpBridge } from './gasBridge';
 import type { OfficerProfileSettings, SavedLetterTemplate } from '../types/allocation';
 import type { RbacBranch, UniversalSmartScanResult } from '../types/collab';
 
@@ -167,16 +167,19 @@ export interface AllocationStageOcrResult {
   }>;
 }
 
+let warmedAndroidAiOrigin: string | null = null;
+
 function parseAiJsonResponse<T>(
   rawText: string,
-  status: number
+  status: number,
+  transportError?: string
 ): T {
   const trimmed = (rawText || '').trim();
   if (trimmed.startsWith('<')) {
     const isApk = isAndroidWebViewOrigin();
     throw new Error(
       isApk
-        ? 'APK থেকে AI সার্ভারের সাথে সংযোগ অনুমোদিত হয়নি (সাইন-ইন পেজ এসেছে)। মূল অ্যাপের Share App ("Anyone with link") চালু আছে কি না দেখুন অথবা সেটিংস > সোর্স কোড ও APK-তে পাবলিক সার্ভার লিংক যুক্ত করুন।'
+        ? 'APK থেকে AI সার্ভারের সাথে সংযোগ অনুমোদিত হয়নি (সাইন-ইন বা কুকি-চেক পেজ এসেছে)। মূল অ্যাপের Share App ("Anyone with link") চালু রাখুন এবং পুরনো APK হলে সেটিংস > সোর্স কোড ও APK থেকে নতুন আপডেটেড APK ইনস্টল করুন।'
         : 'AI সার্ভারের সাথে সংযোগ পাওয়া যায়নি (HTML/Sign-in পেজ এসেছে)। পেজটি রিলোড করে আবার চেষ্টা করুন।'
     );
   }
@@ -190,16 +193,60 @@ function parseAiJsonResponse<T>(
   }
   if (status < 200 || status >= 300 || !data?.ok || data.result === undefined) {
     throw new Error(
-      data?.error || `AI সার্ভার ত্রুটি (${status || 'Network'})। কিছুক্ষণ পর আবার চেষ্টা করুন।`
+      data?.error ||
+        transportError ||
+        `AI সার্ভার ত্রুটি (${status || 'Network'})। কিছুক্ষণ পর আবার চেষ্টা করুন।`
     );
   }
   return data.result;
 }
 
-async function postAiJson<T>(endpoint: string, payload: unknown, timeoutMs = 65000): Promise<T> {
+async function ensureAndroidNativeOriginWarmed(base: string): Promise<void> {
+  if (!base || warmedAndroidAiOrigin === base) return;
+  try {
+    const probe = await callAndroidNativeHttp('GET', `${base}/api/collab/status`);
+    const trimmed = (probe.text || '').trim();
+    if (probe.ok && trimmed.startsWith('{')) {
+      warmedAndroidAiOrigin = base;
+      return;
+    }
+    if (probe.status === 401 || trimmed.startsWith('<')) {
+      warmedAndroidAiOrigin = null;
+      return parseAiJsonResponse<never>(
+        probe.text,
+        probe.status,
+        probe.error
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('APK থেকে')) {
+      throw err;
+    }
+  }
+}
+
+async function postAiJson<T>(endpoint: string, payload: unknown, timeoutMs = 95000): Promise<T> {
   const base = getApiBaseOrigin();
   const targetUrl = `${base}${endpoint}`;
   const jsonBody = JSON.stringify(payload);
+  const nativeHeaders = { 'Content-Type': 'application/json' };
+
+  if (isAndroidWebViewOrigin() && hasAndroidNativeHttpBridge()) {
+    if (base) {
+      await ensureAndroidNativeOriginWarmed(base);
+    }
+    const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody, nativeHeaders);
+    if (!nativeRes.ok && !nativeRes.text) {
+      throw new Error(
+        nativeRes.error ||
+          'AI সার্ভারে সংযোগ করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করুন বা নতুন APK আপডেট ব্যবহার করুন।'
+      );
+    }
+    const parsedResult = parseAiJsonResponse<T>(nativeRes.text, nativeRes.status, nativeRes.error);
+    if (base) warmedAndroidAiOrigin = base;
+    return parsedResult;
+  }
+
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
@@ -207,24 +254,18 @@ async function postAiJson<T>(endpoint: string, payload: unknown, timeoutMs = 650
   try {
     const res = await fetch(targetUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: nativeHeaders,
       body: jsonBody,
       signal: controller.signal,
     });
     const rawText = await res.text();
     const trimmed = rawText.trim();
-    // On Android APK WebView, retry via native HttpURLConnection if server/proxy gives empty or auth HTML redirect
-    if (
-      isAndroidWebViewOrigin() &&
-      (!res.ok || trimmed.startsWith('<'))
-    ) {
-      try {
-        const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody);
-        if (nativeRes.ok && nativeRes.text && !nativeRes.text.trim().startsWith('<')) {
-          return parseAiJsonResponse<T>(nativeRes.text, nativeRes.status);
+    if (isAndroidWebViewOrigin() && (!res.ok || trimmed.startsWith('<'))) {
+      if (hasAndroidNativeHttpBridge()) {
+        const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody, nativeHeaders);
+        if (nativeRes.text || nativeRes.error) {
+          return parseAiJsonResponse<T>(nativeRes.text, nativeRes.status, nativeRes.error);
         }
-      } catch {
-        // Fall through to normal error reporting below
       }
     }
     return parseAiJsonResponse<T>(rawText, res.status);
@@ -239,19 +280,19 @@ async function postAiJson<T>(endpoint: string, payload: unknown, timeoutMs = 650
     window.clearTimeout(timer);
   }
 
-  if (isAndroidWebViewOrigin() && !(fetchErr instanceof Error && fetchErr.message.startsWith('AI সার্ভার'))) {
-    try {
-      const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody);
-      if (!nativeRes.ok && !nativeRes.text) {
-        throw new Error(
-          nativeRes.error ||
-            'AI সার্ভারে সংযোগ করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করুন বা নতুন APK আপডেট ব্যবহার করুন।'
-        );
-      }
-      return parseAiJsonResponse<T>(nativeRes.text, nativeRes.status);
-    } catch (nativeErr) {
-      if (nativeErr instanceof Error) throw nativeErr;
+  if (
+    isAndroidWebViewOrigin() &&
+    hasAndroidNativeHttpBridge() &&
+    !(fetchErr instanceof Error && fetchErr.message.startsWith('APK থেকে'))
+  ) {
+    const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody, nativeHeaders);
+    if (!nativeRes.ok && !nativeRes.text) {
+      throw new Error(
+        nativeRes.error ||
+          'AI সার্ভারে সংযোগ করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করুন বা নতুন APK আপডেট ব্যবহার করুন।'
+      );
     }
+    return parseAiJsonResponse<T>(nativeRes.text, nativeRes.status, nativeRes.error);
   }
 
   if (fetchErr instanceof Error) throw fetchErr;

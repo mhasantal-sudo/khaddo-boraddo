@@ -68,7 +68,7 @@ import {
 } from '../shared/googleAuth';
 import { ALLOC_SHEET_TABS, buildMainAppsScriptCode } from '../shared/allocSheetsSync';
 import { triggerBlobDownload } from '../shared/downloadUtils';
-import { callAndroidNativeHttp } from '../shared/gasBridge';
+import { callAndroidNativeHttp, hasAndroidNativeHttpBridge } from '../shared/gasBridge';
 import { extractSpreadsheetId } from '../shared/googleSheetsSync';
 import {
   BENGALI_MONTHS,
@@ -4716,22 +4716,25 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                     try {
                       let status = 0;
                       let text = '';
-                      try {
-                        const r = await fetch(probeUrl, { cache: 'no-store' });
-                        status = r.status;
-                        text = await r.text();
-                      } catch {
-                        // try native bridge if on Android WebView
-                      }
-                      if ((status === 0 || text.trim().startsWith('<')) && isAndroidWebViewOrigin()) {
+                      let nativeErr = '';
+                      if (isAndroidWebViewOrigin() && hasAndroidNativeHttpBridge()) {
                         const nr = await callAndroidNativeHttp('GET', probeUrl);
                         status = nr.status;
                         text = nr.text;
+                        nativeErr = nr.error || '';
+                      } else {
+                        try {
+                          const r = await fetch(probeUrl, { cache: 'no-store' });
+                          status = r.status;
+                          text = await r.text();
+                        } catch {
+                          // ignore
+                        }
                       }
                       if (text.trim().startsWith('<')) {
                         setApkServerTestMsg({
                           ok: false,
-                          text: 'সার্ভার থেকে Sign-in/HTML পেজ এসেছে — AI Studio Share App ("Anyone with link") চালু আছে কি না যাচাই করুন।',
+                          text: 'সার্ভার থেকে Sign-in/Cookie-check পেজ এসেছে — AI Studio Share App ("Anyone with link") চালু রাখুন এবং পুরনো APK হলে নতুন আপডেটেড APK ইনস্টল করুন।',
                         });
                       } else if (status >= 200 && status < 300) {
                         const parsed = JSON.parse(text) as { ok?: boolean };
@@ -4741,9 +4744,19 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                             : { ok: false, text: 'সার্ভার সাড়া দিয়েছে কিন্তু API সক্রিয় নয়।' }
                         );
                       } else {
+                        let parsedError = '';
+                        try {
+                          const maybeJson = JSON.parse(text) as { error?: string };
+                          if (maybeJson?.error) parsedError = maybeJson.error;
+                        } catch {
+                          // ignore
+                        }
                         setApkServerTestMsg({
                           ok: false,
-                          text: `সার্ভার সংযোগ ব্যর্থ (${status || 'Network'})।`,
+                          text:
+                            parsedError ||
+                            nativeErr ||
+                            `সার্ভার সংযোগ ব্যর্থ (${status || 'Network'})।`,
                         });
                       }
                     } catch {

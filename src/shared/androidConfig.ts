@@ -541,6 +541,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.ArrayList
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : AppCompatActivity() {
 
@@ -563,6 +564,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val KEY_PENDING_CAMERA_URI = "pending_camera_uri"
+        private val nativeCookieJar = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
     }
 
     private fun hasUriData(uri: Uri?): Boolean {
@@ -1179,14 +1181,157 @@ class MainActivity : AppCompatActivity() {
             httpRequestWithHeaders(requestId, method, urlStr, body, "{}")
         }
 
+        private fun isAiStudioProxyHost(host: String): Boolean {
+            val h = host.lowercase()
+            return h.endsWith(".run.app") || h.contains("ais-pre-") || h.contains("ais-dev-")
+        }
+
+        private fun storeSetCookieHeaders(
+            requestUrl: String,
+            headerFields: Map<String, List<String>>?,
+            cookieManager: CookieManager?
+        ) {
+            if (headerFields == null) return
+            val defaultHost = try {
+                URL(requestUrl).host.lowercase()
+            } catch (_: Exception) {
+                ""
+            }
+            var wroteAnyWebCookie = false
+            for ((hdrName, hdrValues) in headerFields) {
+                if (hdrName == null || !hdrName.equals("Set-Cookie", ignoreCase = true) || hdrValues == null) {
+                    continue
+                }
+                for (rawCookie in hdrValues) {
+                    if (rawCookie.isNullOrBlank()) continue
+                    val parts = rawCookie.split(";")
+                    val nameVal = parts.firstOrNull()?.trim() ?: continue
+                    val eqIdx = nameVal.indexOf('=')
+                    if (eqIdx <= 0) continue
+                    val cName = nameVal.substring(0, eqIdx).trim()
+                    val cVal = nameVal.substring(eqIdx + 1).trim()
+                    if (cName.isBlank()) continue
+
+                    var targetDomain = defaultHost
+                    var isExpired = false
+                    val cleanedParts = ArrayList<String>()
+                    cleanedParts.add(nameVal)
+                    for (i in 1 until parts.size) {
+                        val attr = parts[i].trim()
+                        if (attr.isBlank()) continue
+                        if (attr.equals("Partitioned", ignoreCase = true)) {
+                            continue
+                        }
+                        if (attr.startsWith("Domain=", ignoreCase = true)) {
+                            val d = attr.substringAfter("=").trim().trimStart('.').lowercase()
+                            if (d.isNotBlank()) targetDomain = d
+                        } else if (attr.equals("Max-Age=0", ignoreCase = true)) {
+                            isExpired = true
+                        }
+                        cleanedParts.add(attr)
+                    }
+
+                    if (targetDomain.isNotBlank()) {
+                        val domainMap = nativeCookieJar.getOrPut(targetDomain) { ConcurrentHashMap() }
+                        if (isExpired) {
+                            domainMap.remove(cName)
+                        } else {
+                            domainMap[cName] = cVal
+                        }
+                    }
+
+                    if (cookieManager != null) {
+                        try {
+                            cookieManager.setCookie(requestUrl, cleanedParts.joinToString("; "))
+                            wroteAnyWebCookie = true
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+            if (cookieManager != null && wroteAnyWebCookie) {
+                try {
+                    cookieManager.flush()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        private fun buildCookieHeaderForUrl(targetUrl: String, cookieManager: CookieManager?): String {
+            val host = try {
+                URL(targetUrl).host.lowercase()
+            } catch (_: Exception) {
+                ""
+            }
+            val merged = LinkedHashMap<String, String>()
+
+            if (cookieManager != null) {
+                val webCookie = try {
+                    cookieManager.getCookie(targetUrl)
+                } catch (_: Exception) {
+                    null
+                }
+                if (!webCookie.isNullOrBlank()) {
+                    for (pair in webCookie.split(";")) {
+                        val p = pair.trim()
+                        val idx = p.indexOf('=')
+                        if (idx > 0) {
+                            merged[p.substring(0, idx).trim()] = p.substring(idx + 1).trim()
+                        }
+                    }
+                }
+            }
+
+            if (host.isNotBlank()) {
+                for ((domain, map) in nativeCookieJar) {
+                    if (host == domain || host.endsWith("." + domain)) {
+                        for ((k, v) in map) {
+                            merged[k] = v
+                        }
+                    }
+                }
+                if (isAiStudioProxyHost(host) && !merged.containsKey("__SECURE-aistudio_auth_flow_may_set_cookies")) {
+                    merged["__SECURE-aistudio_auth_flow_may_set_cookies"] = "true"
+                }
+            }
+
+            if (merged.isEmpty()) return ""
+            val out = StringBuilder()
+            for ((k, v) in merged) {
+                if (out.isNotEmpty()) out.append("; ")
+                out.append(k).append('=').append(v)
+            }
+            return out.toString()
+        }
+
+        private fun extractCookieCheckReturnUrl(cookieCheckUrl: String): String? {
+            return try {
+                val ret = Uri.parse(cookieCheckUrl).getQueryParameter("return_url")
+                if (!ret.isNullOrBlank() && (ret.startsWith("https://") || ret.startsWith("http://"))) ret else null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun isInteractiveGoogleSignInUrl(url: String): Boolean {
+            return url.contains("accounts.google.com", ignoreCase = true) ||
+                url.contains("/ServiceLogin", ignoreCase = true) ||
+                url.contains("accounts.youtube.com", ignoreCase = true)
+        }
+
         @JavascriptInterface
         fun httpRequestWithHeaders(requestId: String, method: String, urlStr: String, body: String, headersJson: String) {
             Thread {
                 val resJson = JSONObject()
                 try {
-                    var currentUrl = urlStr
-                    var currentMethod = method.uppercase()
-                    var currentBody = body
+                    val originalUrl = urlStr
+                    val originalMethod = method.uppercase()
+                    val originalBody = body
+                    var currentUrl = originalUrl
+                    var currentMethod = originalMethod
+                    var currentBody = originalBody
+                    var sawAuthHandshake = false
+                    var replayedOriginalMethod = false
                     var code = 0
                     var responseText = ""
                     val customHeaders = try {
@@ -1201,11 +1346,11 @@ class MainActivity : AppCompatActivity() {
                         null
                     }
 
-                    for (hop in 0..5) {
+                    for (hop in 0..10) {
                         val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                             instanceFollowRedirects = false
                             connectTimeout = 30000
-                            readTimeout = 90000
+                            readTimeout = 120000
                             requestMethod = currentMethod
                             setRequestProperty("Accept", "application/json, text/plain, */*")
 
@@ -1221,14 +1366,10 @@ class MainActivity : AppCompatActivity() {
                                     setRequestProperty(hk, hv)
                                 }
                             }
-                            if (!hasCookieHeader && cookieManager != null) {
-                                val savedCookie = try {
-                                    cookieManager.getCookie(currentUrl)
-                                } catch (_: Exception) {
-                                    null
-                                }
-                                if (!savedCookie.isNullOrBlank()) {
-                                    setRequestProperty("Cookie", savedCookie)
+                            if (!hasCookieHeader) {
+                                val mergedCookie = buildCookieHeaderForUrl(currentUrl, cookieManager)
+                                if (mergedCookie.isNotBlank()) {
+                                    setRequestProperty("Cookie", mergedCookie)
                                 }
                             }
 
@@ -1253,31 +1394,15 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         code = conn.responseCode
-                        if (cookieManager != null) {
-                            try {
-                                for ((hdrName, hdrValues) in conn.headerFields) {
-                                    if (hdrName != null && hdrName.equals("Set-Cookie", ignoreCase = true) && hdrValues != null) {
-                                        for (sc in hdrValues) {
-                                            if (!sc.isNullOrBlank()) {
-                                                cookieManager.setCookie(currentUrl, sc)
-                                            }
-                                        }
-                                    }
-                                }
-                                cookieManager.flush()
-                            } catch (_: Exception) {
-                            }
-                        }
+                        storeSetCookieHeaders(currentUrl, conn.headerFields, cookieManager)
 
                         if (code in 301..308 && code != 304) {
                             val loc = conn.getHeaderField("Location")
                             conn.disconnect()
                             if (loc.isNullOrBlank()) break
-                            val nextUrl = URL(URL(currentUrl), loc).toString()
-                            if (
-                                nextUrl.contains("aistudio.google.com/applet-auth-bridge", ignoreCase = true) ||
-                                nextUrl.contains("accounts.google.com", ignoreCase = true)
-                            ) {
+                            var nextUrl = URL(URL(currentUrl), loc).toString()
+
+                            if (isInteractiveGoogleSignInUrl(nextUrl)) {
                                 code = 401
                                 val errObj = JSONObject().apply {
                                     put("ok", false)
@@ -1289,6 +1414,45 @@ class MainActivity : AppCompatActivity() {
                                 responseText = errObj.toString()
                                 break
                             }
+
+                            if (nextUrl.contains("/__cookie_check.html", ignoreCase = true)) {
+                                sawAuthHandshake = true
+                                val host = try {
+                                    URL(currentUrl).host.lowercase()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                                if (host.isNotBlank()) {
+                                    nativeCookieJar.getOrPut(host) { ConcurrentHashMap() }["__SECURE-aistudio_auth_flow_may_set_cookies"] = "true"
+                                }
+                                val retUrl = extractCookieCheckReturnUrl(nextUrl)
+                                if (!retUrl.isNullOrBlank()) {
+                                    nextUrl = retUrl
+                                }
+                            } else if (
+                                nextUrl.contains("aistudio.google.com/applet-auth-bridge", ignoreCase = true) ||
+                                nextUrl.contains("__aistudio_auth_token=", ignoreCase = true)
+                            ) {
+                                sawAuthHandshake = true
+                            }
+
+                            val authCompletedBackToOrigin =
+                                sawAuthHandshake &&
+                                !replayedOriginalMethod &&
+                                originalMethod != "GET" &&
+                                originalMethod != "HEAD" &&
+                                !nextUrl.contains("aistudio.google.com", ignoreCase = true) &&
+                                !nextUrl.contains("__aistudio_auth_token=", ignoreCase = true) &&
+                                !nextUrl.contains("__cookie_check.html", ignoreCase = true)
+
+                            if (authCompletedBackToOrigin) {
+                                currentUrl = originalUrl
+                                currentMethod = originalMethod
+                                currentBody = originalBody
+                                replayedOriginalMethod = true
+                                continue
+                            }
+
                             currentUrl = nextUrl
                             if (code == 301 || code == 302 || code == 303) {
                                 currentMethod = "GET"
@@ -1299,6 +1463,42 @@ class MainActivity : AppCompatActivity() {
                         val stream = if (code >= 400) conn.errorStream else conn.inputStream
                         responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
                         conn.disconnect()
+
+                        if (
+                            currentUrl.contains("/__cookie_check.html", ignoreCase = true) &&
+                            responseText.contains("Cookie check", ignoreCase = true)
+                        ) {
+                            val retUrl = extractCookieCheckReturnUrl(currentUrl)
+                            if (!retUrl.isNullOrBlank()) {
+                                sawAuthHandshake = true
+                                val host = try {
+                                    URL(retUrl).host.lowercase()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                                if (host.isNotBlank()) {
+                                    nativeCookieJar.getOrPut(host) { ConcurrentHashMap() }["__SECURE-aistudio_auth_flow_may_set_cookies"] = "true"
+                                }
+                                currentUrl = retUrl
+                                currentMethod = if (originalMethod != "GET" && originalMethod != "HEAD") "GET" else originalMethod
+                                currentBody = if (currentMethod == originalMethod) originalBody else ""
+                                continue
+                            }
+                        }
+
+                        if (
+                            sawAuthHandshake &&
+                            !replayedOriginalMethod &&
+                            originalMethod != "GET" &&
+                            originalMethod != "HEAD" &&
+                            responseText.trimStart().startsWith("<")
+                        ) {
+                            currentUrl = originalUrl
+                            currentMethod = originalMethod
+                            currentBody = originalBody
+                            replayedOriginalMethod = true
+                            continue
+                        }
                         break
                     }
                     resJson.put("ok", code in 200..299)

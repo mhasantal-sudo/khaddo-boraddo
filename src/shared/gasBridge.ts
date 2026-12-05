@@ -119,6 +119,17 @@ interface AndroidBridgeWindow {
   ) => void;
 }
 
+export function hasAndroidNativeHttpBridge(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as AndroidBridgeWindow;
+  const bridge = w.AndroidBlobBridge;
+  return Boolean(
+    bridge &&
+      (typeof bridge.httpRequestWithHeaders === 'function' ||
+        typeof bridge.httpRequest === 'function')
+  );
+}
+
 export function callAndroidNativeHttp(
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   url: string,
@@ -165,7 +176,7 @@ export function callAndroidNativeHttp(
         pendingMap.delete(reqId);
         resolve({ ok: false, status: 0, text: '', error: 'সংযোগের সময়সীমা শেষ হয়েছে।' });
       }
-    }, 90000);
+    }, 125000);
 
     pendingMap.set(reqId, (res) => {
       window.clearTimeout(timeout);

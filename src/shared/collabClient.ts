@@ -1,5 +1,5 @@
 import { getApiBaseOrigin, isAndroidWebViewOrigin } from './googleAuth';
-import { callAndroidNativeHttp } from './gasBridge';
+import { callAndroidNativeHttp, hasAndroidNativeHttpBridge } from './gasBridge';
 import type { AllocationCategory } from '../types/allocation';
 import type {
   CollabAuthUser,
@@ -55,12 +55,12 @@ export function logoutCollabSession(): void {
   notifySessionChange();
 }
 
-function parseJsonStrict<T>(rawText: string, status: number): T {
+function parseJsonStrict<T>(rawText: string, status: number, transportError?: string): T {
   const trimmed = (rawText || '').trim();
   if (trimmed.startsWith('<')) {
     throw new Error(
       isAndroidWebViewOrigin()
-        ? 'APK থেকে সার্ভারের সাথে সংযোগ অনুমোদিত হয়নি (Sign-in/HTML পেজ এসেছে)। মূল অ্যাপের Share App চালু আছে কি না দেখুন অথবা সেটিংস > সোর্স কোড ও APK-তে সার্ভার লিংক যাচাই করুন।'
+        ? 'APK থেকে সার্ভারের সাথে সংযোগ অনুমোদিত হয়নি (সাইন-ইন/কুকি-চেক পেজ এসেছে)। মূল অ্যাপের Share App ("Anyone with link") চালু রাখুন এবং পুরনো APK হলে নতুন আপডেটেড APK ইনস্টল করুন।'
         : 'সার্ভার থেকে সঠিক JSON উত্তর আসেনি। ইন্টারনেট সংযোগ ও সার্ভার লিংক যাচাই করুন।'
     );
   }
@@ -73,11 +73,13 @@ function parseJsonStrict<T>(rawText: string, status: number): T {
     }
   }
   if (status === 401) {
-    logoutCollabSession();
+    if (inMemoryCollabToken) {
+      logoutCollabSession();
+    }
     throw new Error(parsed?.error || 'সেশন মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার লগইন করুন।');
   }
   if (status < 200 || status >= 300 || !parsed || parsed.ok === false) {
-    throw new Error(parsed?.error || `সার্ভার ত্রুটি (${status || 'Network'})।`);
+    throw new Error(parsed?.error || transportError || `সার্ভার ত্রুটি (${status || 'Network'})।`);
   }
   return parsed;
 }
@@ -101,6 +103,11 @@ async function collabFetch<T>(
   }
 
   const jsonBody = body !== undefined ? JSON.stringify(body) : '';
+  if (isAndroidWebViewOrigin() && hasAndroidNativeHttpBridge()) {
+    const nativeRes = await callAndroidNativeHttp(method, url, jsonBody, headers);
+    return parseJsonStrict<T>(nativeRes.text, nativeRes.status, nativeRes.error);
+  }
+
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 35000);
 
@@ -113,14 +120,10 @@ async function collabFetch<T>(
       signal: controller.signal,
     });
     const text = await res.text();
-    if (isAndroidWebViewOrigin() && (!res.ok || text.trim().startsWith('<'))) {
-      try {
-        const nativeRes = await callAndroidNativeHttp(method, url, jsonBody, headers);
-        if (nativeRes.text && !nativeRes.text.trim().startsWith('<')) {
-          return parseJsonStrict<T>(nativeRes.text, nativeRes.status);
-        }
-      } catch {
-        // fall through
+    if (isAndroidWebViewOrigin() && (!res.ok || text.trim().startsWith('<')) && hasAndroidNativeHttpBridge()) {
+      const nativeRes = await callAndroidNativeHttp(method, url, jsonBody, headers);
+      if (nativeRes.text || nativeRes.error) {
+        return parseJsonStrict<T>(nativeRes.text, nativeRes.status, nativeRes.error);
       }
     }
     return parseJsonStrict<T>(text, res.status);
@@ -133,13 +136,9 @@ async function collabFetch<T>(
     window.clearTimeout(timer);
   }
 
-  if (isAndroidWebViewOrigin()) {
-    try {
-      const nativeRes = await callAndroidNativeHttp(method, url, jsonBody, headers);
-      return parseJsonStrict<T>(nativeRes.text, nativeRes.status);
-    } catch (nativeErr) {
-      if (nativeErr instanceof Error) throw nativeErr;
-    }
+  if (isAndroidWebViewOrigin() && hasAndroidNativeHttpBridge()) {
+    const nativeRes = await callAndroidNativeHttp(method, url, jsonBody, headers);
+    return parseJsonStrict<T>(nativeRes.text, nativeRes.status, nativeRes.error);
   }
 
   if (fetchErr instanceof Error) throw fetchErr;
