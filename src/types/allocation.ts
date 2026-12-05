@@ -412,6 +412,7 @@ export interface DOIssue {
   dcMemo: string;
   unoMemo: string;
   projectNo?: string;
+  projectName?: string;
   dealerAllocationId?: string;
   challanNo?: string;
   challanDate?: string;

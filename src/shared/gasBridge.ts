@@ -105,6 +105,13 @@ interface AndroidBridgeWindow {
     saveBase64File?: (base64Data: string, fileName: string, mimeType: string) => void;
     printCurrentPage?: () => void;
     httpRequest?: (requestId: string, method: string, url: string, body: string) => void;
+    httpRequestWithHeaders?: (
+      requestId: string,
+      method: string,
+      url: string,
+      body: string,
+      headersJson: string
+    ) => void;
   };
   __androidHttpCallback?: (
     requestId: string,
@@ -113,14 +120,17 @@ interface AndroidBridgeWindow {
 }
 
 export function callAndroidNativeHttp(
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   url: string,
-  body = ''
+  body = '',
+  headers?: Record<string, string>
 ): Promise<{ ok: boolean; status: number; text: string; error?: string }> {
   return new Promise((resolve, reject) => {
     const w = window as unknown as AndroidBridgeWindow;
     const bridge = w.AndroidBlobBridge;
-    if (!bridge || typeof bridge.httpRequest !== 'function') {
+    const hasHeadersFn = Boolean(bridge && typeof bridge.httpRequestWithHeaders === 'function');
+    const hasBasicFn = Boolean(bridge && typeof bridge.httpRequest === 'function');
+    if (!bridge || (!hasHeadersFn && !hasBasicFn)) {
       reject(new Error('No Android HTTP bridge'));
       return;
     }
@@ -162,7 +172,11 @@ export function callAndroidNativeHttp(
       resolve(res);
     });
 
-    bridge.httpRequest(reqId, method, url, body);
+    if (hasHeadersFn && bridge.httpRequestWithHeaders) {
+      bridge.httpRequestWithHeaders(reqId, method, url, body, JSON.stringify(headers || {}));
+    } else if (bridge.httpRequest) {
+      bridge.httpRequest(reqId, method, url, body);
+    }
   });
 }
 

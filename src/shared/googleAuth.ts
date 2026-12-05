@@ -19,9 +19,9 @@ export const GOOGLE_WORKSPACE_SCOPES = [
 
 export const GOOGLE_AUTH_PROJECT_ID = firebaseConfig.projectId || '';
 export const LIVE_PWA_APP_URL =
-  'https://ais-pre-vhg5zenbz5lhi4v754b6n5-866275161577.asia-northeast1.run.app';
+  'https://ais-pre-b7q6p6ji3rthtro2omrjyj-222504639342.asia-northeast1.run.app';
 export const DEV_PWA_APP_URL =
-  'https://ais-dev-vhg5zenbz5lhi4v754b6n5-866275161577.asia-northeast1.run.app';
+  'https://ais-dev-b7q6p6ji3rthtro2omrjyj-222504639342.asia-northeast1.run.app';
 
 export function getApiBaseOrigin(): string {
   if (typeof window === 'undefined') return '';
@@ -29,6 +29,14 @@ export function getApiBaseOrigin(): string {
     window.location.hostname === 'appassets.androidplatform.net' ||
     window.location.protocol === 'file:'
   ) {
+    try {
+      const override = (window.localStorage.getItem('khaddo_ai_server_url') || '').trim().replace(/\/+$/, '');
+      if (/^https:\/\/[a-z0-9.-]+/i.test(override)) {
+        return override;
+      }
+    } catch {
+      // ignore storage access issues
+    }
     return LIVE_PWA_APP_URL;
   }
   return '';

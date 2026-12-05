@@ -60,6 +60,7 @@ import {
   GOOGLE_AUTH_PROJECT_ID,
   LIVE_PWA_APP_URL,
   getApiBaseOrigin,
+  getGoogleAccessToken,
   hasOpenExternalBrowserBridge,
   isAndroidWebViewOrigin,
   isInEmbeddedIframe,
@@ -67,6 +68,7 @@ import {
 } from '../shared/googleAuth';
 import { ALLOC_SHEET_TABS, buildMainAppsScriptCode } from '../shared/allocSheetsSync';
 import { triggerBlobDownload } from '../shared/downloadUtils';
+import { callAndroidNativeHttp } from '../shared/gasBridge';
 import { extractSpreadsheetId } from '../shared/googleSheetsSync';
 import {
   BENGALI_MONTHS,
@@ -82,14 +84,16 @@ import {
 } from '../shared/bnUtils';
 import type { ActionResult, SheetSyncUiState } from '../store/useAllocationStore';
 import type { GitHubPushResult } from '../shared/githubPush';
+import type { CollabAuthUser } from '../types/collab';
 import {
   buildSourceZipClientFallback,
   pushSourceToGitHubClientFallback,
 } from '../shared/sourceBundleClient';
+import { AdminAccessPanel } from './AdminAccessPanel';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { SourceCodeCopyModal } from './SourceCodeCopyModal';
 
-export type SettingsTabKey = 'sheets' | 'templates' | 'officer' | 'master' | 'android';
+export type SettingsTabKey = 'sheets' | 'templates' | 'officer' | 'master' | 'admin' | 'android';
 
 interface AllocationSettingsViewProps {
   db: AllocationDatabase;
@@ -146,6 +150,8 @@ interface AllocationSettingsViewProps {
   onRecoverChallansFromSnapshot?: (snapshotId: string) => ActionResult;
   onRestoreFullSnapshot?: (snapshotId: string) => ActionResult;
   onClearLocalData: () => void;
+  collabUser?: CollabAuthUser | null;
+  onAdminSessionChanged?: () => void;
 }
 
 const SHEET_TABS_REFERENCE = Object.values(ALLOC_SHEET_TABS).map((t) => t.name);
@@ -408,6 +414,8 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
   onRecoverChallansFromSnapshot,
   onRestoreFullSnapshot,
   onClearLocalData,
+  collabUser = null,
+  onAdminSessionChanged,
 }) => {
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmClearLocal, setConfirmClearLocal] = useState(false);
@@ -543,6 +551,18 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
     directUrl?: string;
     fileName?: string;
   } | null>(null);
+  const [apkServerUrlInput, setApkServerUrlInput] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return window.localStorage.getItem('khaddo_ai_server_url') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [apkServerTestBusy, setApkServerTestBusy] = useState(false);
+  const [apkServerTestMsg, setApkServerTestMsg] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
 
   // 1-Click GitHub Auto Push state (token kept strictly in memory only)
   const [ghRepoInput, setGhRepoInput] = useState('khaddo-boraddo');
@@ -1020,6 +1040,7 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
               { key: 'templates', label: `রিপোর্ট ও রেজিস্টার টেমপ্লেট (${formatBnInt(REPORT_TEMPLATE_CATALOG.length)}টি)`, icon: Sliders },
               { key: 'officer', label: 'কর্মকর্তা ও স্বাক্ষর', icon: PenTool },
               { key: 'master', label: 'মাস্টার তালিকা ও দর', icon: Users },
+              { key: 'admin', label: 'অ্যাডমিন অপশন / ইউজার', icon: ShieldCheck },
               { key: 'android', label: 'সোর্স কোড ও APK', icon: FolderGit2 },
             ] as const
           ).map((t) => {
@@ -4631,6 +4652,129 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
             </div>
           )}
 
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-3.5 space-y-2.5">
+            <div>
+              <div className="font-extrabold text-emerald-950 text-xs sm:text-sm">
+                APK থেকে AI স্ক্যান ও এন্ট্রি-ইউজার সার্ভার সংযোগ
+              </div>
+              <p className="text-[11px] text-slate-700 mt-0.5 leading-relaxed">
+                Android APK-তে ক্যামেরা, ছবি ও PDF স্ক্যান চালু রাখতে মূল অ্যাপের <strong>Share App («Anyone with link»)</strong> চালু রাখুন অথবা নিচে আপনার পাবলিক/ডেপ্লয়েড সার্ভার URL সেভ করে সংযোগ পরীক্ষা করুন।
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="url"
+                value={apkServerUrlInput}
+                onChange={(e) => setApkServerUrlInput(e.target.value)}
+                placeholder={LIVE_PWA_APP_URL}
+                className="flex-1 min-w-[220px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const cleaned = apkServerUrlInput.trim().replace(/\/+$/, '');
+                  try {
+                    if (!cleaned) {
+                      window.localStorage.removeItem('khaddo_ai_server_url');
+                      setApkServerTestMsg({
+                        ok: true,
+                        text: 'ডিফল্ট Shared App সার্ভার পুনর্বহাল হয়েছে।',
+                      });
+                    } else if (!/^https:\/\/[a-z0-9.-]+/i.test(cleaned)) {
+                      setApkServerTestMsg({
+                        ok: false,
+                        text: 'অবৈধ URL — অবশ্যই https:// দিয়ে শুরু হতে হবে।',
+                      });
+                      return;
+                    } else {
+                      window.localStorage.setItem('khaddo_ai_server_url', cleaned);
+                      setApkServerTestMsg({
+                        ok: true,
+                        text: 'APK সার্ভার লিংক সংরক্ষণ করা হয়েছে।',
+                      });
+                    }
+                  } catch {
+                    setApkServerTestMsg({ ok: false, text: 'সেভ করা যায়নি।' });
+                  }
+                }}
+                className="min-h-[38px] rounded-xl bg-emerald-700 hover:bg-emerald-800 px-3.5 py-1.5 text-xs font-bold text-white cursor-pointer"
+              >
+                সেভ করুন
+              </button>
+              <button
+                type="button"
+                disabled={apkServerTestBusy}
+                onClick={() => {
+                  void (async () => {
+                    setApkServerTestBusy(true);
+                    setApkServerTestMsg(null);
+                    const base =
+                      apkServerUrlInput.trim().replace(/\/+$/, '') ||
+                      getApiBaseOrigin() ||
+                      LIVE_PWA_APP_URL;
+                    const probeUrl = `${base}/api/collab/status`;
+                    try {
+                      let status = 0;
+                      let text = '';
+                      try {
+                        const r = await fetch(probeUrl, { cache: 'no-store' });
+                        status = r.status;
+                        text = await r.text();
+                      } catch {
+                        // try native bridge if on Android WebView
+                      }
+                      if ((status === 0 || text.trim().startsWith('<')) && isAndroidWebViewOrigin()) {
+                        const nr = await callAndroidNativeHttp('GET', probeUrl);
+                        status = nr.status;
+                        text = nr.text;
+                      }
+                      if (text.trim().startsWith('<')) {
+                        setApkServerTestMsg({
+                          ok: false,
+                          text: 'সার্ভার থেকে Sign-in/HTML পেজ এসেছে — AI Studio Share App ("Anyone with link") চালু আছে কি না যাচাই করুন।',
+                        });
+                      } else if (status >= 200 && status < 300) {
+                        const parsed = JSON.parse(text) as { ok?: boolean };
+                        setApkServerTestMsg(
+                          parsed.ok
+                            ? { ok: true, text: 'সার্ভার সংযোগ সফল! এই APK থেকে AI স্ক্যান ও লগইন সচল আছে।' }
+                            : { ok: false, text: 'সার্ভার সাড়া দিয়েছে কিন্তু API সক্রিয় নয়।' }
+                        );
+                      } else {
+                        setApkServerTestMsg({
+                          ok: false,
+                          text: `সার্ভার সংযোগ ব্যর্থ (${status || 'Network'})।`,
+                        });
+                      }
+                    } catch {
+                      setApkServerTestMsg({
+                        ok: false,
+                        text: 'সার্ভারে পৌঁছানো যায়নি। ইন্টারনেট বা লিংক যাচাই করুন।',
+                      });
+                    } finally {
+                      setApkServerTestBusy(false);
+                    }
+                  })();
+                }}
+                className="min-h-[38px] inline-flex items-center gap-1 rounded-xl border border-emerald-400 bg-white hover:bg-emerald-100 px-3 py-1.5 text-xs font-bold text-emerald-950 cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${apkServerTestBusy ? 'animate-spin' : ''}`} />
+                <span>সংযোগ পরীক্ষা</span>
+              </button>
+            </div>
+            {apkServerTestMsg && (
+              <div
+                className={`rounded-lg border px-3 py-1.5 text-[11px] font-bold ${
+                  apkServerTestMsg.ok
+                    ? 'border-emerald-300 bg-white text-emerald-900'
+                    : 'border-rose-300 bg-rose-50 text-rose-900'
+                }`}
+              >
+                {apkServerTestMsg.text}
+              </div>
+            )}
+          </div>
+
           <div className="rounded-2xl border-2 border-indigo-200 bg-indigo-50/40 p-4 space-y-3.5">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -4882,6 +5026,16 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
         </div>
         );
       })()}
+
+      {activeTab === 'admin' && (
+        <AdminAccessPanel
+          db={db}
+          collabUser={collabUser}
+          googleAccessToken={getGoogleAccessToken()}
+          googleEmail={googleUser?.email || null}
+          onAdminSessionChanged={onAdminSessionChanged}
+        />
+      )}
 
       <SourceCodeCopyModal
         isOpen={showSourceModal}

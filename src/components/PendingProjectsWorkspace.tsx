@@ -2,6 +2,7 @@ import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from '
 import {
   ArrowLeft,
   ArrowRightLeft,
+  Camera,
   Check,
   CheckCircle2,
   ClipboardCheck,
@@ -53,6 +54,16 @@ import {
   type ScannedLetterRecord,
 } from '../shared/scannedLetterStore';
 import type { ActionResult } from '../store/useAllocationStore';
+import { InAppCameraModal } from './InAppCameraModal';
+import {
+  buildApprovedDuplicateKey,
+  findMemoUsageInCategory,
+  type DuplicateMemoCheckResult,
+} from '../shared/memoDuplicateGuard';
+import {
+  DuplicateMemoAlertModal,
+  DuplicateMemoInlineBanner,
+} from './DuplicateMemoAlertModal';
 import { ScannedLetterViewerModal } from './ScannedLetterViewerModal';
 
 interface PendingProjectsWorkspaceProps {
@@ -154,6 +165,24 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
   // Shared UNO memo & date defaults for rapid one-by-one saves
   const [unoMemo, setUnoMemo] = useState('');
   const [unoDate, setUnoDate] = useState(todayIsoDate());
+  const [dupPrompt, setDupPrompt] = useState<{
+    sourceKind: 'manual' | 'ai';
+    match: DuplicateMemoCheckResult;
+    onConfirm: () => void;
+    onCancel?: () => void;
+  } | null>(null);
+  const [approvedDupKeys, setApprovedDupKeys] = useState<Record<string, boolean>>({});
+  const markApprovedDup = useCallback((cat: AllocationCategory, memo: string) => {
+    setApprovedDupKeys((prev) => ({
+      ...prev,
+      [buildApprovedDuplicateKey('uno', cat, memo)]: true,
+    }));
+  }, []);
+  const isApprovedDup = useCallback(
+    (cat: AllocationCategory, memo: string) =>
+      Boolean(approvedDupKeys[buildApprovedDuplicateKey('uno', cat, memo)]),
+    [approvedDupKeys]
+  );
 
   // Selected project for one-by-one entry
   const [expandedProjectId, setExpandedProjectId] = useState<string | null>(null);
@@ -207,7 +236,9 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
   const [viewingLetter, setViewingLetter] = useState<ScannedLetterRecord | null>(null);
   const [pendingScanPages, setPendingScanPages] = useState<ScannedLetterPage[] | null>(null);
   const [scanBusy, setScanBusy] = useState(false);
+  const [inAppCamOpen, setInAppCamOpen] = useState(false);
   const scanInputRef = useRef<HTMLInputElement | null>(null);
+  const scanCamInputRef = useRef<HTMLInputElement | null>(null);
 
   const hasPassword = Boolean((db.officer.lockPin || '').trim());
   const effectiveUnlocked = !hasPassword || isUnlocked;
@@ -423,7 +454,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
     );
   };
 
-  const handleScanPendingLetter = async (fileList: FileList | null) => {
+  const handleScanPendingLetter = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList).slice(0, 6);
     setScanBusy(true);
@@ -468,70 +499,112 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
       const validIso = /^\d{4}-\d{2}-\d{2}$/.test((ocrRes.memoDateIso || '').trim())
         ? ocrRes.memoDateIso.trim()
         : '';
-      if (ocrRes.memoNo) setUnoMemo(ocrRes.memoNo.trim());
-      if (validIso) setUnoDate(validIso);
-
       const cleanText = (s: string) =>
         bnToEnDigits(s || '')
           .toLowerCase()
           .replace(/[.,/#!$%^&*;:{}=\-_`~()'"।|]/g, ' ')
           .replace(/\s+/g, ' ')
           .trim();
-
-      const scoreMatch = (q: string, c: string) => {
-        const a = cleanText(q);
-        const b = cleanText(c);
-        if (!a || !b) return 0;
-        if (a === b) return 100;
-        if (b.includes(a) || a.includes(b)) return 65;
-        const toks = a.split(' ').filter((t) => t.length >= 2);
-        const cSet = new Set(b.split(' ').filter((t) => t.length >= 2));
-        let sc = 0;
-        for (const t of toks) {
-          if (cSet.has(t) || b.includes(t)) sc += 18;
+      const scoreMatch = (query: string, candidate: string): number => {
+        const q = cleanText(query);
+        const c = cleanText(candidate);
+        if (!q || !c) return 0;
+        if (q === c) return 100;
+        if (c.includes(q) || q.includes(c)) return 65;
+        const qTokens = q.split(' ').filter((t) => t.length >= 2);
+        const cTokens = new Set(c.split(' ').filter((t) => t.length >= 2));
+        let score = 0;
+        for (const t of qTokens) {
+          if (cTokens.has(t) || c.includes(t)) score += 18;
         }
-        return sc;
+        return score;
       };
+      const applyPendingScan = () => {
+        if (ocrRes.memoNo) setUnoMemo(ocrRes.memoNo.trim());
+        if (validIso) setUnoDate(validIso);
 
-      const extracted = ocrRes.allocations || [];
-      if (extracted.length > 0) {
-        setDraftByProject((prev) => {
-          const next = { ...prev };
-          for (const row of extracted) {
-            let bestItem: EnrichedPendingProject | null = null;
-            let bestScore = 0;
-            for (const ep of allPendingProjects) {
-              const p = ep.project;
-              const noBonus =
-                row.projectNo && normMemoNo(row.projectNo) === normMemoNo(p.projectNo) ? 80 : 0;
-              const sc =
-                noBonus +
-                scoreMatch(row.projectName, p.projectName) +
-                scoreMatch(row.recipientName, p.presidentName) * 0.6 +
-                (scoreMatch(row.unionName, p.unionName) >= 40 ? 20 : 0);
-              if (sc > bestScore) {
-                bestScore = sc;
-                bestItem = ep;
+        const extracted = ocrRes.allocations || [];
+        if (extracted.length > 0) {
+          setDraftByProject((prev) => {
+            const next = { ...prev };
+            for (const row of extracted) {
+              let bestItem: EnrichedPendingProject | null = null;
+              let bestScore = 0;
+              for (const ep of allPendingProjects) {
+                const p = ep.project;
+                const noBonus =
+                  row.projectNo && normMemoNo(row.projectNo) === normMemoNo(p.projectNo) ? 80 : 0;
+                const sc =
+                  noBonus +
+                  scoreMatch(row.projectName, p.projectName) +
+                  scoreMatch(row.recipientName, p.presidentName) * 0.6 +
+                  (scoreMatch(row.unionName, p.unionName) >= 40 ? 20 : 0);
+                if (sc > bestScore) {
+                  bestScore = sc;
+                  bestItem = ep;
+                }
+              }
+              if (bestItem && bestScore >= 30) {
+                const qtyVal =
+                  row.allocationQtyMt > 0 ? round3(row.allocationQtyMt) : bestItem.pendingQty;
+                next[bestItem.project.id] = {
+                  unoMemo: (ocrRes.memoNo || unoMemo).trim(),
+                  unoDate: validIso || unoDate,
+                  presidentName:
+                    (row.recipientName || '').trim() || bestItem.project.presidentName || '',
+                  qty: qtyVal.toFixed(3),
+                  comment: prev[bestItem.project.id]?.comment || '',
+                };
               }
             }
-            if (bestItem && bestScore >= 30) {
-              const qtyVal =
-                row.allocationQtyMt > 0 ? round3(row.allocationQtyMt) : bestItem.pendingQty;
-              next[bestItem.project.id] = {
-                unoMemo: (ocrRes.memoNo || unoMemo).trim(),
-                unoDate: validIso || unoDate,
-                presidentName:
-                  (row.recipientName || '').trim() || bestItem.project.presidentName || '',
-                qty: qtyVal.toFixed(3),
-                comment: prev[bestItem.project.id]?.comment || '',
-              };
-            }
+            return next;
+          });
+        }
+
+        setFeedback({ ok: true, text: 'পত্রের তথ্য বসানো হয়েছে। যাচাই করে সংরক্ষণ করুন।' });
+      };
+
+      const scannedUnoMemo = (ocrRes.memoNo || '').trim();
+      const catsToCheck: AllocationCategory[] =
+        catFilter !== 'ALL' ? [catFilter] : PROJECT_CATEGORIES;
+      let scanDupMatch: DuplicateMemoCheckResult | null = null;
+      if (scannedUnoMemo) {
+        for (const catCandidate of catsToCheck) {
+          const hit = findMemoUsageInCategory(db, {
+            category: catCandidate,
+            memoNo: scannedUnoMemo,
+            stage: 'uno',
+          });
+          if (hit) {
+            scanDupMatch = hit;
+            break;
           }
-          return next;
-        });
+        }
       }
 
-      setFeedback({ ok: true, text: 'পত্রের তথ্য বসানো হয়েছে। যাচাই করে সংরক্ষণ করুন।' });
+      if (scanDupMatch) {
+        const matchedCategory = scanDupMatch.category;
+        setDupPrompt({
+          sourceKind: 'ai',
+          match: scanDupMatch,
+          onConfirm: () => {
+            markApprovedDup(matchedCategory, scannedUnoMemo);
+            setDupPrompt(null);
+            applyPendingScan();
+          },
+          onCancel: () => {
+            setDupPrompt(null);
+            setPendingScanPages(null);
+            setFeedback({
+              ok: false,
+              text: `স্মারক নং "${toBnDigits(scannedUnoMemo)}" ইতিপূর্বে «${matchedCategory}» খাতে ব্যবহার করা হয়েছে — এন্ট্রি বাতিল করা হয়েছে।`,
+            });
+          },
+        });
+        return;
+      }
+
+      applyPendingScan();
     } catch (err) {
       setFeedback({
         ok: false,
@@ -562,47 +635,72 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
       return;
     }
 
-    const scannedLetterId = pendingScanPages?.length
-      ? `ltr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
-      : undefined;
+    const executeSave = () => {
+      const scannedLetterId = pendingScanPages?.length
+        ? `ltr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+        : undefined;
 
-    const res = onSaveUNOBatch({
-      category: item.project.category,
-      sourceMemo: item.project.dcMemo,
-      unoMemo: useMemoNo,
-      unoDate: useDate,
-      scannedLetterId,
-      rows: [
-        {
-          unionName: item.project.unionName,
-          recipientName: recipient,
-          projectNo: item.project.projectNo,
-          projectName: item.project.projectName,
-          allocationQty: qty,
-          comment: (draft.comment || '').trim() || undefined,
-        },
-      ],
-    });
-    setFeedback({
-      ok: res.ok,
-      text: res.ok ? res.message || 'প্রকল্প বরাদ্দ সেভ হয়েছে।' : res.error || 'সেভ করা যায়নি।',
-    });
-    if (res.ok) {
-      if (scannedLetterId && pendingScanPages?.length) {
-        void saveScannedLetter({
-          id: scannedLetterId,
-          stage: 'uno',
-          category: item.project.category,
-          memoNo: useMemoNo,
-          memoDate: useDate,
-          pages: pendingScanPages,
-        });
-        setPendingScanPages(null);
+      const res = onSaveUNOBatch({
+        category: item.project.category,
+        sourceMemo: item.project.dcMemo,
+        unoMemo: useMemoNo,
+        unoDate: useDate,
+        scannedLetterId,
+        rows: [
+          {
+            unionName: item.project.unionName,
+            recipientName: recipient,
+            projectNo: item.project.projectNo,
+            projectName: item.project.projectName,
+            allocationQty: qty,
+            comment: (draft.comment || '').trim() || undefined,
+          },
+        ],
+      });
+      setFeedback({
+        ok: res.ok,
+        text: res.ok ? res.message || 'প্রকল্প বরাদ্দ সেভ হয়েছে।' : res.error || 'সেভ করা যায়নি।',
+      });
+      if (res.ok) {
+        if (scannedLetterId && pendingScanPages?.length) {
+          void saveScannedLetter({
+            id: scannedLetterId,
+            stage: 'uno',
+            category: item.project.category,
+            memoNo: useMemoNo,
+            memoDate: useDate,
+            pages: pendingScanPages,
+          });
+          setPendingScanPages(null);
+        }
+        setUnoMemo(useMemoNo);
+        setUnoDate(useDate);
+        setExpandedProjectId(null);
       }
-      setUnoMemo(useMemoNo);
-      setUnoDate(useDate);
-      setExpandedProjectId(null);
+    };
+
+    const dupHit = findMemoUsageInCategory(db, {
+      category: item.project.category,
+      memoNo: useMemoNo,
+      stage: 'uno',
+      ignoreSourceMemoMatch: item.project.dcMemo,
+    });
+    if (dupHit && !isApprovedDup(item.project.category, useMemoNo)) {
+      setDupPrompt({
+        sourceKind: 'manual',
+        match: dupHit,
+        onConfirm: () => {
+          setDupPrompt(null);
+          executeSave();
+        },
+        onCancel: () => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        },
+      });
+      return;
     }
+    executeSave();
   };
 
   const openTransferPanel = (item: EnrichedPendingProject) => {
@@ -1041,7 +1139,25 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                         }))
                       }
                       placeholder="যেমন: ০৫.১০.০৬৯৪..."
-                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold focus:outline-none focus:border-[#E2136E]"
+                      className={`w-full min-h-[42px] rounded-xl border bg-white px-3 py-1.5 text-xs font-semibold focus:outline-none ${
+                        findMemoUsageInCategory(db, {
+                          category: p.category,
+                          memoNo: (draft.unoMemo || unoMemo).trim(),
+                          stage: 'uno',
+                          ignoreSourceMemoMatch: p.dcMemo,
+                        })
+                          ? 'border-rose-500 text-rose-800 focus:border-rose-600'
+                          : 'border-slate-300 focus:border-[#E2136E]'
+                      }`}
+                    />
+                    <DuplicateMemoInlineBanner
+                      match={findMemoUsageInCategory(db, {
+                        category: p.category,
+                        memoNo: (draft.unoMemo || unoMemo).trim(),
+                        stage: 'uno',
+                        ignoreSourceMemoMatch: p.dcMemo,
+                      })}
+                      approved={isApprovedDup(p.category, (draft.unoMemo || unoMemo).trim())}
                     />
                   </div>
                   <div>
@@ -1403,6 +1519,17 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                 }}
                 className="hidden"
               />
+              <input
+                ref={scanCamInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={(e) => {
+                  void handleScanPendingLetter(e.target.files);
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
               {pendingScanPages && pendingScanPages.length > 0 && (
                 <span className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-1.5 py-1 text-[10px] font-bold text-indigo-800">
                   <button
@@ -1447,6 +1574,15 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
               <button
                 type="button"
                 disabled={scanBusy}
+                onClick={() => setInAppCamOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-400 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 px-2.5 py-1 text-[11px] font-bold text-emerald-800 cursor-pointer shrink-0"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                <span>ক্যামেরা</span>
+              </button>
+              <button
+                type="button"
+                disabled={scanBusy}
                 onClick={() => scanInputRef.current?.click()}
                 className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 px-2.5 py-1 text-[11px] font-bold text-indigo-800 cursor-pointer shrink-0"
               >
@@ -1455,7 +1591,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                 ) : (
                   <ScanText className="h-3.5 w-3.5" />
                 )}
-                <span>{scanBusy ? 'স্ক্যান হচ্ছে...' : 'স্ক্যান'}</span>
+                <span>{scanBusy ? 'স্ক্যান হচ্ছে...' : 'ছবি / PDF'}</span>
               </button>
             </div>
           </div>
@@ -1471,6 +1607,16 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                 placeholder="যেমন: ০৫.১০.০৬৯৪..."
                 className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
               />
+              {catFilter !== 'ALL' && (
+                <DuplicateMemoInlineBanner
+                  match={findMemoUsageInCategory(db, {
+                    category: catFilter,
+                    memoNo: unoMemo,
+                    stage: 'uno',
+                  })}
+                  approved={isApprovedDup(catFilter, unoMemo)}
+                />
+              )}
             </div>
             <div>
               <label className="block font-bold text-slate-700 mb-1">
@@ -1889,6 +2035,32 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
       <ScannedLetterViewerModal
         letter={viewingLetter}
         onClose={() => setViewingLetter(null)}
+      />
+
+      <DuplicateMemoAlertModal
+        open={Boolean(dupPrompt)}
+        sourceKind={dupPrompt?.sourceKind || 'manual'}
+        match={dupPrompt?.match || null}
+        onConfirm={() => dupPrompt?.onConfirm()}
+        onCancel={() => {
+          if (dupPrompt?.onCancel) {
+            dupPrompt.onCancel();
+          } else {
+            setDupPrompt(null);
+          }
+        }}
+      />
+      <InAppCameraModal
+        open={inAppCamOpen}
+        title="প্রকল্প উপবরাদ্দ পত্র ক্যামেরা স্ক্যান"
+        subtitle="ইউএনও উপবরাদ্দপত্রের ছবি তুলুন — স্মারক ও প্রকল্প বরাদ্দ স্বয়ংক্রিয়ভাবে বসবে"
+        maxPages={6}
+        onClose={() => setInAppCamOpen(false)}
+        onConfirmFiles={(files) => {
+          void handleScanPendingLetter(files);
+        }}
+        onFallbackNativeCamera={() => scanCamInputRef.current?.click()}
+        onFallbackGallery={() => scanInputRef.current?.click()}
       />
     </div>
   );

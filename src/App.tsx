@@ -19,14 +19,17 @@ import {
   Landmark,
   Layers,
   Lock,
+  LogIn,
   Mic,
   Receipt,
   RefreshCw,
   ScanText,
   Search,
   Settings,
+  ShieldCheck,
   ShoppingBag,
   Sparkles,
+  UserCheck,
   Users,
   Wallet,
   Wand2,
@@ -42,6 +45,11 @@ import {
   type RegisterId,
   type ReportTemplateId,
 } from './types/allocation';
+import type {
+  CollabAuthUser,
+  PendingEntrySubmission,
+  RbacBranch,
+} from './types/collab';
 import { getPendingDORecipients } from './shared/allocReportEngine';
 import {
   countAllocationDatabaseRecords,
@@ -53,12 +61,27 @@ import {
   formatBnQty,
   getEffectiveDefaultFy,
   listFiscalYearOptions,
+  qtyToleranceByGrain,
   round3,
+  roundByGrain,
+  roundKernel,
   toBnDigits,
 } from './shared/bnUtils';
 import { ensureAccountsData, listAvailableFys } from './shared/accountsEngine';
+import {
+  fetchCollabMe,
+  fetchSubmissions,
+  getCollabAuthUser,
+  logoutCollabSession,
+  publishMasterRef,
+  subscribeCollabSession,
+} from './shared/collabClient';
+import { getGoogleAccessToken } from './shared/googleAuth';
 import { computeEnrichedProjects } from './shared/projectHelpers';
-import { useAllocationStore } from './store/useAllocationStore';
+import {
+  buildSharedMasterReferenceBundle,
+  useAllocationStore,
+} from './store/useAllocationStore';
 import { AccountsWorkspaceView, type AccountsTabKey } from './components/AccountsWorkspaceView';
 import {
   AiLetterAndOcrView,
@@ -69,9 +92,12 @@ import { AllocationSettingsView, type SettingsTabKey } from './components/Alloca
 import { CategoryEntryView, type EntryStageKey } from './components/CategoryEntryView';
 import { DOWorkspaceView, type DOTabKey } from './components/DOWorkspaceView';
 import { DashboardView } from './components/DashboardView';
+import { EntryUserLoginModal } from './components/EntryUserLoginModal';
+import { EntryUserWorkspace } from './components/EntryUserWorkspace';
 import { LsdWorkspaceView, type LsdTabKey } from './components/LsdWorkspaceView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { PendingApprovalQueueView } from './components/PendingApprovalQueueView';
 import { PendingProjectsWorkspace } from './components/PendingProjectsWorkspace';
 import { RegistersView } from './components/RegistersView';
 import { ReportsView, type ReportSectionId } from './components/ReportsView';
@@ -202,8 +228,8 @@ function getCategoriesForStage(stage: TopStageKey) {
   }
 }
 
-function formatCompactBnMt(qty: number): string {
-  const r = round3(qty);
+function formatCompactBnMt(qty: number, catOrGrain?: string): string {
+  const r = roundByGrain(qty, catOrGrain);
   return toBnDigits(String(r));
 }
 
@@ -243,14 +269,73 @@ export default function App() {
   return <MainApplication />;
 }
 
+const UI_NAV_STORAGE_KEY = 'khaddo_ui_nav_v1';
+
+interface SavedUiNavState {
+  appModule?: AppModuleMode;
+  section?: MainSection;
+  activeStage?: TopStageKey;
+  lsdTab?: LsdTabKey;
+  accountsTab?: AccountsTabKey;
+  selectedEntryCat?: AllocationCategory | null;
+  lockedEntryStage?: EntryStageKey | null;
+  showPendingWorkspace?: boolean;
+}
+
+function loadSavedUiNavState(): SavedUiNavState {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(UI_NAV_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<SavedUiNavState>;
+    const validModules: AppModuleMode[] = ['upazila', 'lsd', 'accounts'];
+    const validSections: MainSection[] = ['entry', 'do', 'registers', 'reports', 'ai', 'settings'];
+    const validStages: TopStageKey[] = ['ministry', 'dc', 'uno', 'ucf', 'do'];
+    const validLsdTabs: LsdTabKey[] = ['stock', 'pakkhik', 'settings'];
+    const validAccTabs: AccountsTabKey[] = [
+      'allocations',
+      'bills',
+      'withdrawals',
+      'registers',
+      'schedules',
+      'reports',
+      'settings',
+    ];
+    const validEntryStages: EntryStageKey[] = ['ministry', 'dc', 'uno', 'ucf'];
+    return {
+      appModule: validModules.includes(parsed.appModule as AppModuleMode) ? parsed.appModule : undefined,
+      section: validSections.includes(parsed.section as MainSection) ? parsed.section : undefined,
+      activeStage: validStages.includes(parsed.activeStage as TopStageKey) ? parsed.activeStage : undefined,
+      lsdTab: validLsdTabs.includes(parsed.lsdTab as LsdTabKey) ? parsed.lsdTab : undefined,
+      accountsTab: validAccTabs.includes(parsed.accountsTab as AccountsTabKey)
+        ? parsed.accountsTab
+        : undefined,
+      selectedEntryCat:
+        parsed.selectedEntryCat && CATEGORY_BY_NAME[parsed.selectedEntryCat]
+          ? parsed.selectedEntryCat
+          : null,
+      lockedEntryStage:
+        parsed.lockedEntryStage && validEntryStages.includes(parsed.lockedEntryStage)
+          ? parsed.lockedEntryStage
+          : null,
+      showPendingWorkspace: Boolean(parsed.showPendingWorkspace),
+    };
+  } catch {
+    return {};
+  }
+}
+
 function MainApplication() {
   const store = useAllocationStore();
+  const initialUiNav = useMemo(() => loadSavedUiNavState(), []);
 
-  const [appModule, setAppModule] = useState<AppModuleMode>('upazila');
-  const [section, setSection] = useState<MainSection>('entry');
-  const [activeStage, setActiveStage] = useState<TopStageKey>('ministry');
-  const [lsdTab, setLsdTab] = useState<LsdTabKey>('stock');
-  const [accountsTab, setAccountsTab] = useState<AccountsTabKey>('allocations');
+  const [appModule, setAppModule] = useState<AppModuleMode>(initialUiNav.appModule || 'upazila');
+  const [section, setSection] = useState<MainSection>(initialUiNav.section || 'entry');
+  const [activeStage, setActiveStage] = useState<TopStageKey>(initialUiNav.activeStage || 'ministry');
+  const [lsdTab, setLsdTab] = useState<LsdTabKey>(initialUiNav.lsdTab || 'stock');
+  const [accountsTab, setAccountsTab] = useState<AccountsTabKey>(
+    initialUiNav.accountsTab || 'allocations'
+  );
 
   const defaultFy = useMemo(
     () => getEffectiveDefaultFy(store.db.officer),
@@ -274,11 +359,45 @@ function MainApplication() {
   }, [store.db, defaultFy]);
 
   // Entry view & Pending Projects workspace
-  const [selectedEntryCat, setSelectedEntryCat] = useState<AllocationCategory | null>(null);
-  const [lockedEntryStage, setLockedEntryStage] = useState<EntryStageKey | null>(null);
+  const [selectedEntryCat, setSelectedEntryCat] = useState<AllocationCategory | null>(
+    initialUiNav.selectedEntryCat ?? null
+  );
+  const [lockedEntryStage, setLockedEntryStage] = useState<EntryStageKey | null>(
+    initialUiNav.lockedEntryStage ?? null
+  );
   const [entryJumpMemo, setEntryJumpMemo] = useState<{ memoNo: string; stage?: EntryStageKey } | null>(null);
-  const [showPendingWorkspace, setShowPendingWorkspace] = useState(false);
+  const [showPendingWorkspace, setShowPendingWorkspace] = useState(
+    Boolean(initialUiNav.showPendingWorkspace)
+  );
   const [isProjectUnlocked, setIsProjectUnlocked] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const payload: SavedUiNavState = {
+        appModule,
+        section,
+        activeStage,
+        lsdTab,
+        accountsTab,
+        selectedEntryCat,
+        lockedEntryStage,
+        showPendingWorkspace,
+      };
+      window.sessionStorage.setItem(UI_NAV_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota/privacy restrictions
+    }
+  }, [
+    appModule,
+    section,
+    activeStage,
+    lsdTab,
+    accountsTab,
+    selectedEntryCat,
+    lockedEntryStage,
+    showPendingWorkspace,
+  ]);
 
   // DO workspace state
   const [doTab, setDoTab] = useState<DOTabKey>('do-issue');
@@ -309,6 +428,77 @@ function MainApplication() {
   const [moduleMenuOpen, setModuleMenuOpen] = useState(false);
   const moduleDropdownRef = useRef<HTMLDivElement>(null);
   const headerSwipeRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
+
+  // Multi-user RBAC & Approval Queue state
+  const [collabUser, setCollabUser] = useState<CollabAuthUser | null>(() => getCollabAuthUser());
+  const [collabSubmissions, setCollabSubmissions] = useState<PendingEntrySubmission[]>([]);
+  const [collabLoading, setCollabLoading] = useState(false);
+  const [entryLoginOpen, setEntryLoginOpen] = useState(false);
+  const [pendingQueueOpen, setPendingQueueOpen] = useState(false);
+  const [pendingQueueBranch, setPendingQueueBranch] = useState<'all' | RbacBranch>('all');
+
+  const refreshCollabSubmissions = async () => {
+    if (!getCollabAuthUser()) {
+      setCollabSubmissions([]);
+      return;
+    }
+    setCollabLoading(true);
+    try {
+      const list = await fetchSubmissions();
+      setCollabSubmissions(list);
+    } catch {
+      // ignore if unauthenticated or offline
+    } finally {
+      setCollabLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const unsub = subscribeCollabSession((user) => {
+      setCollabUser(user);
+    });
+    void fetchCollabMe()
+      .then((u) => {
+        if (u) setCollabUser(u);
+      })
+      .catch(() => {
+        // ignore unauthenticated initial state
+      });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (collabUser?.role === 'admin') {
+      void refreshCollabSubmissions();
+    } else {
+      setCollabSubmissions([]);
+    }
+  }, [collabUser]);
+
+  useEffect(() => {
+    if (collabUser?.role !== 'admin') return;
+    const timer = window.setTimeout(() => {
+      void publishMasterRef(buildSharedMasterReferenceBundle(store.db)).catch(() => {
+        // ignore transient offline master-ref publish errors
+      });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [collabUser, store.db]);
+
+  const collabPendingCounts = useMemo(() => {
+    let total = 0;
+    let upazila = 0;
+    let lsd = 0;
+    let accounts = 0;
+    for (const s of collabSubmissions) {
+      if (s.status !== 'pending') continue;
+      total += 1;
+      if (s.branch === 'upazila') upazila += 1;
+      else if (s.branch === 'lsd') lsd += 1;
+      else if (s.branch === 'accounts') accounts += 1;
+    }
+    return { total, upazila, lsd, accounts };
+  }, [collabSubmissions]);
 
   useEffect(() => {
     if (!moduleMenuOpen) return;
@@ -473,18 +663,30 @@ function MainApplication() {
       do: {},
     };
 
+    const kernelCats = new Set<AllocationCategory>(['কার্নেল']);
+    for (const m of store.db.ministryAllocations) {
+      if (m.grain === 'কার্নেল') kernelCats.add(m.category);
+    }
+    const catGrainHint = (cat: AllocationCategory): string | undefined =>
+      kernelCats.has(cat) ? 'কার্নেল' : undefined;
+    const anyKernelExist = kernelCats.size > 0 && (
+      store.db.ministryAllocations.some((m) => m.category === 'কার্নেল' || m.grain === 'কার্নেল') ||
+      store.db.doIssues.some((d) => d.category === 'কার্নেল')
+    );
+
     // 1. From Ministry allocations -> pending in DC, UNO (VWB), or UCF (Food/OMS-Gen/OMS-Spc/EP)
     for (const m of store.db.ministryAllocations) {
       const meta = CATEGORY_BY_NAME[m.category];
       if (!meta) continue;
       const usage = store.getMinistryUsage(m.category, m.memoNo);
       const rem = Math.max(0, usage.remaining);
+      const gHint = m.category === 'কার্নেল' || m.grain === 'কার্নেল' ? 'কার্নেল' : catGrainHint(m.category);
       if (meta.requiresDC) {
-        byStage.dc[m.category] = round3((byStage.dc[m.category] || 0) + rem);
+        byStage.dc[m.category] = roundByGrain((byStage.dc[m.category] || 0) + rem, gHint);
       } else if (meta.flowType === 'vwb') {
-        byStage.uno[m.category] = round3((byStage.uno[m.category] || 0) + rem);
+        byStage.uno[m.category] = roundByGrain((byStage.uno[m.category] || 0) + rem, gHint);
       } else {
-        byStage.ucf[m.category] = round3((byStage.ucf[m.category] || 0) + rem);
+        byStage.ucf[m.category] = roundByGrain((byStage.ucf[m.category] || 0) + rem, gHint);
       }
     }
 
@@ -494,17 +696,21 @@ function MainApplication() {
       if (!meta) continue;
       const usage = store.getDCUsage(d.category, d.dcMemo);
       const rem = Math.max(0, usage.remaining);
+      const gHint = catGrainHint(d.category);
       if (meta.flowType === 'dealer_oms' || meta.flowType === 'dealer_food' || meta.flowType === 'ep') {
-        byStage.ucf[d.category] = round3((byStage.ucf[d.category] || 0) + rem);
+        byStage.ucf[d.category] = roundByGrain((byStage.ucf[d.category] || 0) + rem, gHint);
       } else if (meta.flowType === 'relief' || meta.flowType === 'kabikha') {
-        byStage.uno[d.category] = round3((byStage.uno[d.category] || 0) + rem);
+        byStage.uno[d.category] = roundByGrain((byStage.uno[d.category] || 0) + rem, gHint);
       }
     }
 
     // 3. From UNO/UCF suballocations minus DO issues -> pending in DO
     const pendingDOList = getPendingDORecipients(store.db);
     for (const item of pendingDOList) {
-      byStage.do[item.category] = round3((byStage.do[item.category] || 0) + item.remaining);
+      byStage.do[item.category] = roundByGrain(
+        (byStage.do[item.category] || 0) + item.remaining,
+        catGrainHint(item.category)
+      );
     }
 
     // 3b. Reconcile stage pending against category-level upstream vs downstream totals
@@ -522,60 +728,65 @@ function MainApplication() {
       const c = cat.category;
       const t = catTotals[c];
       if (!t) continue;
+      const gHint = catGrainHint(c);
       if (cat.requiresDC) {
-        byStage.dc[c] = Math.min(byStage.dc[c] || 0, Math.max(0, round3(t.min - t.dc)));
+        byStage.dc[c] = Math.min(byStage.dc[c] || 0, Math.max(0, roundByGrain(t.min - t.dc, gHint)));
       }
       if (cat.flowType === 'vwb') {
-        byStage.uno[c] = Math.min(byStage.uno[c] || 0, Math.max(0, round3(t.min - t.uno)));
+        byStage.uno[c] = Math.min(byStage.uno[c] || 0, Math.max(0, roundByGrain(t.min - t.uno, gHint)));
       } else if (cat.flowType === 'relief' || cat.flowType === 'kabikha') {
-        byStage.uno[c] = Math.min(byStage.uno[c] || 0, Math.max(0, round3(t.dc - t.uno)));
+        byStage.uno[c] = Math.min(byStage.uno[c] || 0, Math.max(0, roundByGrain(t.dc - t.uno, gHint)));
       } else {
         const upstream = cat.requiresDC ? t.dc : t.min;
-        byStage.ucf[c] = Math.min(byStage.ucf[c] || 0, Math.max(0, round3(upstream - t.dealer)));
+        byStage.ucf[c] = Math.min(byStage.ucf[c] || 0, Math.max(0, roundByGrain(upstream - t.dealer, gHint)));
       }
     }
 
     // 4. Mark completed categories per stage (has entries and 0 pending left)
     for (const cat of CATEGORIES) {
       const c = cat.category;
+      const tol = qtyToleranceByGrain(catGrainHint(c));
       if (
         cat.requiresDC &&
         store.db.dcAllocations.some((d) => d.category === c) &&
-        (byStage.dc[c] || 0) <= 0.0005
+        (byStage.dc[c] || 0) <= tol
       ) {
         completedByStage.dc[c] = true;
       }
       if (
         (cat.flowType === 'vwb' || cat.flowType === 'relief' || cat.flowType === 'kabikha') &&
         store.db.unoSuballocations.some((u) => u.category === c) &&
-        (byStage.uno[c] || 0) <= 0.0005
+        (byStage.uno[c] || 0) <= tol
       ) {
         completedByStage.uno[c] = true;
       }
       if (
         (cat.flowType === 'dealer_food' || cat.flowType === 'dealer_oms' || cat.flowType === 'ep') &&
         store.db.dealerSuballocations.some((s) => s.category === c) &&
-        (byStage.ucf[c] || 0) <= 0.0005
+        (byStage.ucf[c] || 0) <= tol
       ) {
         completedByStage.ucf[c] = true;
       }
       if (
         store.db.doIssues.some((d) => d.category === c) &&
-        (byStage.do[c] || 0) <= 0.0005
+        (byStage.do[c] || 0) <= tol
       ) {
         completedByStage.do[c] = true;
       }
     }
 
+    const roundStageTotal = (obj: Partial<Record<AllocationCategory, number>>) =>
+      (anyKernelExist ? roundKernel : round3)(Object.values(obj).reduce((s, v) => s + (v || 0), 0));
+
     const stageTotals: Record<TopStageKey, number> = {
       ministry: 0,
-      dc: round3(Object.values(byStage.dc).reduce((s, v) => s + (v || 0), 0)),
-      uno: round3(Object.values(byStage.uno).reduce((s, v) => s + (v || 0), 0)),
-      ucf: round3(Object.values(byStage.ucf).reduce((s, v) => s + (v || 0), 0)),
-      do: round3(Object.values(byStage.do).reduce((s, v) => s + (v || 0), 0)),
+      dc: roundStageTotal(byStage.dc),
+      uno: roundStageTotal(byStage.uno),
+      ucf: roundStageTotal(byStage.ucf),
+      do: roundStageTotal(byStage.do),
     };
 
-    return { byStage, completedByStage, stageTotals };
+    return { byStage, completedByStage, stageTotals, kernelCats, anyKernelExist };
   }, [store.db, store.getMinistryUsage, store.getDCUsage]);
 
   const pendingProjectList = useMemo(
@@ -618,19 +829,40 @@ function MainApplication() {
   };
 
   const handleQuickRefresh = async () => {
-    if (store.hasPendingSheetSync) {
-      const res =
+    const hadPendingBefore = store.hasPendingSheetSync;
+    // Always pull & merge Google Sheet first so direct entries/edits in the Sheet are NEVER wiped out
+    const pullRes = await store.syncFromGoogleSheet();
+    if (!pullRes.ok) {
+      if (hadPendingBefore) {
+        const pushRes =
+          store.sheetSyncState === 'needs_auth'
+            ? await store.handleGoogleSignIn()
+            : store.sheetSyncState === 'needs_write_confirm'
+              ? await store.requestPushToGoogleSheet()
+              : await store.pushToGoogleSheet();
+        setSyncNotice(pushRes.ok ? pushRes.message || 'শিটে সেভ হয়েছে।' : pushRes.error || 'সেভ হয়নি।');
+      } else {
+        setSyncNotice(pullRes.error || 'সিঙ্ক হয়নি।');
+      }
+      window.setTimeout(() => setSyncNotice(null), 3500);
+      return;
+    }
+    if (hadPendingBefore || store.hasPendingSheetSync) {
+      const pushRes =
         store.sheetSyncState === 'needs_auth'
           ? await store.handleGoogleSignIn()
           : store.sheetSyncState === 'needs_write_confirm'
             ? await store.requestPushToGoogleSheet()
-            : await store.pushToGoogleSheet();
-      setSyncNotice(res.ok ? res.message || 'শিটে সেভ হয়েছে।' : res.error || 'সেভ হয়নি।');
+            : await store.pushToGoogleSheet(undefined, undefined, undefined, { skipPrePull: true });
+      setSyncNotice(
+        pushRes.ok
+          ? 'শিটের সরাসরি এন্ট্রিসহ উভয়মুখী সিঙ্ক সম্পন্ন হয়েছে।'
+          : pushRes.error || pullRes.message || 'সিঙ্ক সম্পন্ন হয়েছে।'
+      );
       window.setTimeout(() => setSyncNotice(null), 3500);
       return;
     }
-    const res = await store.syncFromGoogleSheet();
-    setSyncNotice(res.ok ? res.message || 'সিঙ্ক সম্পন্ন হয়েছে।' : res.error || 'সিঙ্ক হয়নি।');
+    setSyncNotice(pullRes.message || 'সিঙ্ক সম্পন্ন হয়েছে।');
     window.setTimeout(() => setSyncNotice(null), 3200);
   };
 
@@ -650,7 +882,8 @@ function MainApplication() {
 
   const appContextSummary = useMemo(() => {
     const db = store.db;
-    const totalDoQty = round3(
+    const anyKernelDo = db.doIssues.some((d) => d.category === 'কার্নেল');
+    const totalDoQty = (anyKernelDo ? roundKernel : round3)(
       db.doIssues.reduce((s, d) => s + (Number(d.allocationQty) || 0), 0)
     );
     return [
@@ -921,6 +1154,21 @@ function MainApplication() {
       metaTheme.setAttribute('content', moduleTheme.themeColorHex);
     }
   }, [moduleTheme.themeColorHex]);
+
+  if (collabUser?.role === 'entry_user') {
+    return (
+      <>
+        <EntryUserWorkspace
+          user={collabUser}
+          localFallbackDb={store.db}
+          onLogout={() => {
+            void logoutCollabSession();
+          }}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
 
   return (
     <div
@@ -1193,6 +1441,30 @@ function MainApplication() {
                 <RefreshCw className={`h-3.5 w-3.5 ${store.isSyncingSheets ? 'animate-spin' : ''}`} />
               </button>
 
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingQueueBranch(appModule);
+                  setPendingQueueOpen(true);
+                  void refreshCollabSubmissions();
+                }}
+                aria-label="পেন্ডিং অনুমোদন"
+                title="এন্ট্রি ইউজারের জমা দেওয়া পেন্ডিং এন্ট্রি অনুমোদন"
+                className={`relative h-7 sm:h-8 px-2 rounded-full ${
+                  collabPendingCounts.total > 0
+                    ? 'bg-amber-300 text-slate-950 hover:bg-amber-200'
+                    : `bg-white ${moduleTheme.accentText} ${moduleTheme.softHover}`
+                } inline-flex items-center gap-1 shadow-xs cursor-pointer transition-colors font-bold text-[11px]`}
+              >
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden md:inline">অনুমোদন</span>
+                {collabPendingCounts.total > 0 && (
+                  <span className="rounded-full bg-rose-600 text-white px-1.5 py-0.5 text-[9.5px] font-extrabold leading-none tabular-nums">
+                    {toBnDigits(collabPendingCounts.total)}
+                  </span>
+                )}
+              </button>
+
               {/* Single Branch Dropdown Button (No Branch Icon/Name Shown Until Touched) */}
               <div ref={moduleDropdownRef} className="relative">
                 <button
@@ -1216,7 +1488,7 @@ function MainApplication() {
                   <div
                     role="listbox"
                     aria-label="শাখাসমূহ"
-                    className="absolute right-0 top-full mt-1.5 w-44 rounded-2xl bg-white text-slate-800 shadow-xl border border-slate-200 p-1.5 z-50"
+                    className="absolute right-0 top-full mt-1.5 w-52 rounded-2xl bg-white text-slate-800 shadow-xl border border-slate-200 p-1.5 z-50"
                   >
                     {(
                       [
@@ -1249,6 +1521,51 @@ function MainApplication() {
                         </button>
                       );
                     })}
+                    <div className="my-1 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModuleMenuOpen(false);
+                        setPendingQueueBranch('all');
+                        setPendingQueueOpen(true);
+                        void refreshCollabSubmissions();
+                      }}
+                      className="w-full min-h-[36px] flex items-center justify-between rounded-xl px-3 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-50 cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <UserCheck className="h-3.5 w-3.5" />
+                        <span>পেন্ডিং অনুমোদন</span>
+                      </span>
+                      {collabPendingCounts.total > 0 && (
+                        <span className="rounded-full bg-amber-500 text-white px-1.5 py-0.5 text-[10px] font-bold">
+                          {toBnDigits(collabPendingCounts.total)}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModuleMenuOpen(false);
+                        setAppModule('upazila');
+                        setSettingsTab('admin');
+                        setSection('settings');
+                      }}
+                      className="w-full min-h-[36px] flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5 text-[#E2136E]" />
+                      <span>অ্যাডমিন / ইউজার অ্যাক্সেস</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModuleMenuOpen(false);
+                        setEntryLoginOpen(true);
+                      }}
+                      className="w-full min-h-[36px] flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-50 cursor-pointer"
+                    >
+                      <LogIn className="h-3.5 w-3.5" />
+                      <span>এন্ট্রি ইউজার লগইন</span>
+                    </button>
                     <div className="mt-1 pt-1 border-t border-slate-100 px-2 py-0.5 text-[10px] text-slate-400 text-center">
                       হেডার স্লাইড করেও বদলানো যায়
                     </div>
@@ -1575,6 +1892,12 @@ function MainApplication() {
               onSaveArchive={store.saveOfficialArchive}
               onUpdateArchiveIntentional={store.updateOfficialArchiveIntentional}
               onDeleteArchive={store.deleteOfficialArchive}
+              pendingCollabCount={collabPendingCounts.lsd}
+              onOpenCollabPending={() => {
+                setPendingQueueBranch('lsd');
+                setPendingQueueOpen(true);
+                void refreshCollabSubmissions();
+              }}
             />
           )}
 
@@ -1608,6 +1931,12 @@ function MainApplication() {
               onSaveNotesPrefix={store.saveAccountsNotesPrefix}
               onScanDriveSheets={store.scanOldAccountsDriveSheets}
               onImportOldSheet={store.importOldAccountsSpreadsheet}
+              pendingCollabCount={collabPendingCounts.accounts}
+              onOpenCollabPending={() => {
+                setPendingQueueBranch('accounts');
+                setPendingQueueOpen(true);
+                void refreshCollabSubmissions();
+              }}
             />
           )}
 
@@ -1720,6 +2049,8 @@ function MainApplication() {
                       {TOP_STAGE_TABS.map((tab) => {
                         const isActive = activeStage === tab.key;
                         const stagePending = pendingSummary.stageTotals[tab.key] || 0;
+                        const stageKernelHint = pendingSummary.anyKernelExist ? 'কার্নেল' : undefined;
+                        const stageTol = qtyToleranceByGrain(stageKernelHint);
                         return (
                           <button
                             key={tab.key}
@@ -1737,9 +2068,9 @@ function MainApplication() {
                             }`}
                           >
                             <span>{tab.label}</span>
-                            {stagePending > 0.0005 && (
+                            {stagePending > stageTol && (
                               <span
-                                title={`${formatBnQty(stagePending)} মে.টন পেন্ডিং`}
+                                title={`${formatBnQty(stagePending, stageKernelHint)} মে.টন পেন্ডিং`}
                                 className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none tabular-nums ${
                                   isActive
                                     ? 'bg-amber-300 text-slate-900'
@@ -1747,7 +2078,7 @@ function MainApplication() {
                                 }`}
                               >
                                 <Clock className="h-2.5 w-2.5 shrink-0" />
-                                <span>{formatCompactBnMt(stagePending)} মে.টন</span>
+                                <span>{formatCompactBnMt(stagePending, stageKernelHint)} মে.টন</span>
                               </span>
                             )}
                           </button>
@@ -1773,9 +2104,9 @@ function MainApplication() {
 
                     <p className="mt-1.5 text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">
                       <span>{TOP_STAGE_TABS.find((t) => t.key === activeStage)?.shortDesc}</span>
-                      {(pendingSummary.stageTotals[activeStage] || 0) > 0.0005 && (
+                      {(pendingSummary.stageTotals[activeStage] || 0) > qtyToleranceByGrain(pendingSummary.anyKernelExist ? 'কার্নেল' : undefined) && (
                         <span className="inline-flex items-center gap-1 font-bold text-amber-700">
-                          · মোট পেন্ডিং: {formatCompactBnMt(pendingSummary.stageTotals[activeStage])} মে.টন
+                          · মোট পেন্ডিং: {formatCompactBnMt(pendingSummary.stageTotals[activeStage], pendingSummary.anyKernelExist ? 'কার্নেল' : undefined)} মে.টন
                         </span>
                       )}
                     </p>
@@ -1838,6 +2169,10 @@ function MainApplication() {
                                 const isCompleted = Boolean(
                                   pendingSummary.completedByStage[stageTab.key]?.[catMeta.category]
                                 );
+                                const catKernelHint = pendingSummary.kernelCats.has(catMeta.category)
+                                  ? 'কার্নেল'
+                                  : undefined;
+                                const catTol = qtyToleranceByGrain(catKernelHint);
                                 return (
                                   <button
                                     key={`${stageTab.key}-${catMeta.id}`}
@@ -1860,7 +2195,7 @@ function MainApplication() {
                                     <div className="relative inline-flex items-center justify-center">
                                       <span
                                         className={`h-16 w-16 rounded-full border flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform ${style.bg} ${
-                                          catPending > 0.0005
+                                          catPending > catTol
                                             ? 'ring-2 ring-amber-400/75 ring-offset-1'
                                             : ''
                                         }`}
@@ -1868,13 +2203,13 @@ function MainApplication() {
                                         <Icon className={`h-7 w-7 ${style.fg}`} />
                                       </span>
 
-                                      {catPending > 0.0005 ? (
+                                      {catPending > catTol ? (
                                         <span
-                                          title={`${formatBnQty(catPending)} মে.টন পেন্ডিং`}
+                                          title={`${formatBnQty(catPending, catKernelHint)} মে.টন পেন্ডিং`}
                                           className="absolute -top-2.5 left-1/2 -translate-x-1/2 inline-flex items-center gap-0.5 rounded-full bg-amber-500 text-white border border-white shadow-sm px-2 py-0.5 text-[10px] font-bold leading-none whitespace-nowrap tabular-nums z-10"
                                         >
                                           <Clock className="h-2.5 w-2.5 shrink-0" />
-                                          <span>{formatCompactBnMt(catPending)} মে.টন</span>
+                                          <span>{formatCompactBnMt(catPending, catKernelHint)} মে.টন</span>
                                         </span>
                                       ) : isCompleted ? (
                                         <span
@@ -1888,7 +2223,7 @@ function MainApplication() {
                                     <span className="text-xs sm:text-sm font-bold text-slate-800 leading-snug break-words">
                                       {catMeta.category}
                                     </span>
-                                    {catPending > 0.0005 && (
+                                    {catPending > catTol && (
                                       <span className="text-[10.5px] font-bold text-amber-700 leading-none -mt-0.5">
                                         পেন্ডিং
                                       </span>
@@ -2116,6 +2451,58 @@ function MainApplication() {
                           ভয়েস কমান্ড
                         </span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingQueueBranch('upazila');
+                          setPendingQueueOpen(true);
+                          void refreshCollabSubmissions();
+                        }}
+                        className={`min-h-[68px] flex items-center gap-2.5 rounded-2xl border p-3 text-left transition-colors cursor-pointer ${
+                          collabPendingCounts.total > 0
+                            ? 'border-amber-300 bg-amber-50 hover:bg-amber-100/80'
+                            : 'border-slate-200 bg-slate-50/70 hover:border-rose-300 hover:bg-rose-50/50'
+                        }`}
+                      >
+                        <span
+                          className={`h-10 w-10 rounded-full flex items-center justify-center shrink-0 ${
+                            collabPendingCounts.total > 0
+                              ? 'bg-amber-500 text-white'
+                              : 'bg-slate-700 text-white'
+                          }`}
+                        >
+                          <ShieldCheck className="h-5 w-5" />
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-bold text-slate-900 leading-snug">
+                            পেন্ডিং অনুমোদন
+                          </span>
+                          <span className="block text-[10.5px] font-bold text-amber-800 tabular-nums mt-0.5">
+                            {collabPendingCounts.total > 0
+                              ? `${toBnDigits(collabPendingCounts.total)}টি অপেক্ষমাণ`
+                              : 'এন্ট্রি রিভিউ'}
+                          </span>
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setEntryLoginOpen(true)}
+                        className="min-h-[68px] flex items-center gap-2.5 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3 text-left hover:border-emerald-300 hover:bg-emerald-100/60 transition-colors cursor-pointer"
+                      >
+                        <span className="h-10 w-10 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                          <LogIn className="h-5 w-5" />
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-bold text-slate-900 leading-snug">
+                            ইউজার লগইন
+                          </span>
+                          <span className="block text-[10.5px] font-semibold text-emerald-800 mt-0.5">
+                            এন্ট্রি অপারেটর
+                          </span>
+                        </span>
+                      </button>
                     </div>
                   </div>
 
@@ -2266,6 +2653,15 @@ function MainApplication() {
               onRecoverChallansFromSnapshot={store.recoverChallansFromSnapshot}
               onRestoreFullSnapshot={store.restoreFullSnapshot}
               onClearLocalData={store.clearAllLocalData}
+              collabUser={collabUser}
+              onAdminSessionChanged={() => {
+                void refreshCollabSubmissions();
+                if (getCollabAuthUser()?.role === 'admin') {
+                  void publishMasterRef(buildSharedMasterReferenceBundle(store.db)).catch(() => {
+                    // ignore
+                  });
+                }
+              }}
             />
           )}
         </div>
@@ -2313,12 +2709,12 @@ function MainApplication() {
                         active ? moduleTheme.accentText : 'text-white/90'
                       }`}
                     />
-                    {doPending > 0.0005 && (
+                    {doPending > qtyToleranceByGrain(pendingSummary.anyKernelExist ? 'কার্নেল' : undefined) && (
                       <span
-                        title={`${formatBnQty(doPending)} মে.টন ডিও পেন্ডিং`}
+                        title={`${formatBnQty(doPending, pendingSummary.anyKernelExist ? 'কার্নেল' : undefined)} মে.টন ডিও পেন্ডিং`}
                         className="absolute -top-1.5 -right-3 rounded-full bg-amber-400 text-slate-950 border border-white px-1 py-0.5 text-[8px] font-bold leading-none tabular-nums"
                       >
-                        {formatCompactBnMt(doPending)}
+                        {formatCompactBnMt(doPending, pendingSummary.anyKernelExist ? 'কার্নেল' : undefined)}
                       </span>
                     )}
                   </div>
@@ -2533,6 +2929,33 @@ function MainApplication() {
         isBusy={store.isSyncingSheets}
         onConfirm={() => void store.confirmPendingSheetWrite()}
         onCancel={store.cancelPendingSheetWrite}
+      />
+
+      <EntryUserLoginModal
+        open={entryLoginOpen}
+        onClose={() => setEntryLoginOpen(false)}
+        onSuccess={(user) => {
+          setCollabUser(user);
+        }}
+      />
+
+      <PendingApprovalQueueView
+        open={pendingQueueOpen}
+        onClose={() => setPendingQueueOpen(false)}
+        initialBranchFilter={pendingQueueBranch}
+        collabUser={collabUser}
+        googleAccessToken={getGoogleAccessToken()}
+        googleEmail={store.googleUser?.email || null}
+        submissions={collabSubmissions}
+        loading={collabLoading}
+        onRefresh={refreshCollabSubmissions}
+        onAdminUnlocked={() => {
+          void refreshCollabSubmissions();
+          void publishMasterRef(buildSharedMasterReferenceBundle(store.db)).catch(() => {
+            // ignore
+          });
+        }}
+        onApplyBatchToMainDb={store.applyApprovedSubmissionsBatch}
       />
 
       <OfflineIndicator />

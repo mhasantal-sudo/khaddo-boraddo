@@ -11,6 +11,7 @@ import {
   Car,
   Check,
   ClipboardList,
+  Clock,
   CloudDownload,
   CloudUpload,
   Coins,
@@ -74,6 +75,7 @@ import {
   computeReg2Totals,
   currentMxMonth,
   ensureAccountsData,
+  formatEditableMoneyStr,
   formatInrZeroBn,
   getProcurementRatesForFy,
   k2,
@@ -176,6 +178,8 @@ interface AccountsWorkspaceViewProps {
     error?: string;
   }>;
   onImportOldSheet: (rawIdOrUrl: string) => Promise<ActionResult>;
+  pendingCollabCount?: number;
+  onOpenCollabPending?: () => void;
 }
 
 interface SectorGraphicMeta {
@@ -254,6 +258,8 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   onSaveNotesPrefix,
   onScanDriveSheets,
   onImportOldSheet,
+  pendingCollabCount = 0,
+  onOpenCollabPending,
 }) => {
   const accounts = useMemo(
     () => ensureAccountsData(db.accounts, db.officer),
@@ -466,7 +472,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
       for (const p of fyPayMaster) {
         nextChecked[p.id] = true;
         if (salarySubType === 'regular' && accNum(p.deduction) > 0) {
-          nextDeds[p.id] = String(k2(accNum(p.deduction)));
+          nextDeds[p.id] = formatEditableMoneyStr(p.deduction);
         }
       }
       setSalarySelectedEmpIds(nextChecked);
@@ -512,7 +518,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
     for (const row of resolveBillSalaryBreakdown(sb, accounts.sectors)) {
       const clean = bnToEnDigits(row.code || '').trim();
       if (clean) {
-        manualMap[clean] = String(row.amt);
+        manualMap[clean] = formatEditableMoneyStr(row.amt);
         codeBreakdownSum = k2(codeBreakdownSum + accNum(row.amt));
       }
     }
@@ -527,11 +533,11 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
 
     for (const pm of fyPayMaster) {
       const { basic, houseRent } = getPayMasterBasicAndHr(pm);
-      if (subType === 'festival') specMap[pm.id] = String(basic);
-      else if (subType === 'nababarsha') specMap[pm.id] = String(k2(basic * 0.2));
+      if (subType === 'festival') specMap[pm.id] = formatEditableMoneyStr(basic);
+      else if (subType === 'nababarsha') specMap[pm.id] = formatEditableMoneyStr(k2(basic * 0.2));
       else if (subType === 'arrear') {
-        arrBasicMap[pm.id] = String(basic);
-        arrHrMap[pm.id] = String(houseRent);
+        arrBasicMap[pm.id] = formatEditableMoneyStr(basic);
+        arrHrMap[pm.id] = formatEditableMoneyStr(houseRent);
       }
     }
 
@@ -543,13 +549,14 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
         if (pm) {
           savedEmpByPmId[pm.id] = empEntry;
           const effDed = Math.max(0, k2(accNum(empEntry.ded)));
-          if (effDed > 0) dedMap[pm.id] = String(effDed);
+          if (effDed > 0) dedMap[pm.id] = formatEditableMoneyStr(effDed);
           if (empEntry.dedNote) dedNoteMap[pm.id] = empEntry.dedNote;
-          stampMap[pm.id] = String(
-            empEntry.stamp !== undefined ? accNum(empEntry.stamp) : 0
-          );
+          stampMap[pm.id] =
+            empEntry.stamp !== undefined && accNum(empEntry.stamp) > 0
+              ? formatEditableMoneyStr(empEntry.stamp)
+              : '0';
           if (subType === 'festival' || subType === 'nababarsha') {
-            specMap[pm.id] = String(k2(accNum(empEntry.gross)));
+            specMap[pm.id] = formatEditableMoneyStr(empEntry.gross);
           } else if (subType === 'arrear') {
             const bItem = (empEntry.items || []).find((it) => {
               const c = bnToEnDigits(it.code || '').trim();
@@ -560,17 +567,17 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
             );
             const { hrRatio } = getPayMasterBasicAndHr(pm);
             if (bItem) {
-              arrBasicMap[pm.id] = String(k2(accNum(bItem.amt)));
+              arrBasicMap[pm.id] = formatEditableMoneyStr(bItem.amt);
               arrHrMap[pm.id] = hrItem
-                ? String(k2(accNum(hrItem.amt)))
-                : String(k2(accNum(bItem.amt) * hrRatio));
+                ? formatEditableMoneyStr(hrItem.amt)
+                : formatEditableMoneyStr(k2(accNum(bItem.amt) * hrRatio));
             } else {
               const gVal = k2(accNum(empEntry.gross));
               const calcB = hrRatio > 0 ? k2(gVal / (1 + hrRatio)) : gVal;
-              arrBasicMap[pm.id] = String(calcB);
+              arrBasicMap[pm.id] = formatEditableMoneyStr(calcB);
               arrHrMap[pm.id] = hrItem
-                ? String(k2(accNum(hrItem.amt)))
-                : String(k2(gVal - calcB));
+                ? formatEditableMoneyStr(hrItem.amt)
+                : formatEditableMoneyStr(k2(gVal - calcB));
             }
           }
         }
@@ -578,7 +585,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
     } else if (subType === 'regular') {
       for (const pm of fyPayMaster) {
         if (accNum(pm.deduction) > 0) {
-          dedMap[pm.id] = String(k2(accNum(pm.deduction)));
+          dedMap[pm.id] = formatEditableMoneyStr(pm.deduction);
         }
       }
     }
@@ -784,7 +791,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
       chosen.length > 0 &&
       chosen.every((emp) => Boolean(editingSavedEmpMap[emp.id])) &&
       editingSavedCodeSum !== null &&
-      Math.abs(totalAmt - editingSavedCodeSum) <= 0.5;
+      Math.abs(totalAmt - editingSavedCodeSum) <= 0.009;
 
     let distributedOfficers: Array<{
       empId?: string;
@@ -942,6 +949,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
       salaryBreakdown: computedSalaryBreakdown.list,
       salaryEmployeeNames: empNames,
       salaryEmployeeEntries: computedSalaryBreakdown.employeeEntries,
+      entriesLocked: computedSalaryBreakdown.employeeEntries.length > 0,
       withdrawn: existingBill?.withdrawn || false,
       withdrawDate: existingBill?.withdrawDate || '',
       withdrawMonth: existingBill?.withdrawn
@@ -1215,6 +1223,38 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
           </div>
         </div>
       </div>
+
+      {onOpenCollabPending && (
+        <div
+          className={`no-print rounded-2xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 ${
+            pendingCollabCount > 0
+              ? 'border-amber-300 bg-amber-50 text-amber-950'
+              : 'border-indigo-200 bg-indigo-50/60 text-indigo-950'
+          }`}
+        >
+          <div className="flex items-center gap-2 text-xs font-bold">
+            <Clock className={`h-4 w-4 shrink-0 ${pendingCollabCount > 0 ? 'text-amber-700' : 'text-indigo-700'}`} />
+            <span>
+              {pendingCollabCount > 0
+                ? `অর্থ শাখায় ${toBnDigits(pendingCollabCount)}টি ইউজার এন্ট্রি অ্যাডমিনের অনুমোদনের অপেক্ষায় আছে`
+                : 'অর্থ শাখার ইউজার এন্ট্রি অনুমোদন তালিকা'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenCollabPending}
+            className={`min-h-[34px] rounded-xl px-3 py-1 text-xs font-extrabold text-white cursor-pointer shadow-xs ${
+              pendingCollabCount > 0
+                ? 'bg-amber-600 hover:bg-amber-700'
+                : 'bg-indigo-700 hover:bg-indigo-800'
+            }`}
+          >
+            {pendingCollabCount > 0
+              ? `পেন্ডিং অনুমোদন (${toBnDigits(pendingCollabCount)}টি)`
+              : 'পেন্ডিং অনুমোদন দেখুন'}
+          </button>
+        </div>
+      )}
 
       {/* Single-Line Category Budget Strip Inside Pad: বেতন ভাতাদি / আনুষঙ্গিক / পুনর্ভরণ */}
       <div className="no-print rounded-xl border border-slate-200 bg-slate-50/75 px-3 py-2 overflow-x-auto">

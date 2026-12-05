@@ -43,8 +43,31 @@ import {
   runAllocationLetterOcr,
   runDcProjectLetterOcr,
   runDocumentOcr,
+  runUniversalSmartAllocationOcr,
   transcribeAudioBase64,
 } from './server/geminiAi.ts';
+import {
+  authenticateAdminViaGoogleToken,
+  changeAdminPasscode,
+  checkLoginRateLimit,
+  clearLoginFailures,
+  createEntryUser,
+  createPendingSubmission,
+  deleteEntryUser,
+  deleteSubmissionByActor,
+  getCollabServerStatus,
+  getMasterReferenceBundle,
+  listEntryUsers,
+  listSubmissionsForAuthUser,
+  loginEntryUser,
+  recordLoginFailure,
+  resolveAuthUserFromToken,
+  resubmitReturnedSubmission,
+  reviewSubmissionsByAdmin,
+  saveMasterReferenceBundle,
+  setupOrLoginAdminWithPasscode,
+  updateEntryUser,
+} from './server/collabStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -227,8 +250,8 @@ function packageAndroidProjectIntoZip(
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  app.use(express.json({ limit: '25mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+  app.use(express.json({ limit: '35mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '35mb' }));
 
   // CORS & routes for Gemini AI endpoints (OCR, Letter Templates/Drafting, Voice Commands)
   app.use('/api/ai', (req, res, next) => {
@@ -412,6 +435,55 @@ async function startServer() {
       res.status(status).json({
         ok: false,
         error: err instanceof Error ? err.message : 'বরাদ্দপত্র স্ক্যান করা যায়নি।',
+      });
+    }
+  });
+
+  app.post('/api/ai/smart-scan', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        images?: Array<{ base64?: string; mimeType?: string }>;
+        allowedBranches?: Array<'upazila' | 'lsd' | 'accounts'>;
+        allowedPermissions?: string[];
+        availableCategories?: string[];
+        unionsList?: string[];
+        officePlaceHint?: string;
+        accountsSectors?: Array<{ code: string; name: string }>;
+        recipientsList?: Array<{ name: string; unionName?: string; salesCenter?: string }>;
+        precision?: 'fast' | 'high';
+      };
+      const images = Array.isArray(body.images)
+        ? body.images
+            .filter((img) => typeof img?.base64 === 'string' && img.base64.trim().length > 0)
+            .map((img) => ({
+              base64: String(img.base64),
+              mimeType: typeof img.mimeType === 'string' && img.mimeType ? img.mimeType : 'image/jpeg',
+            }))
+        : [];
+      if (images.length === 0) {
+        res.status(400).json({ ok: false, error: 'স্ক্যান করার জন্য অন্তত একটি ছবি বা PDF দিন।' });
+        return;
+      }
+      const result = await runUniversalSmartAllocationOcr({
+        images,
+        allowedBranches: Array.isArray(body.allowedBranches) ? body.allowedBranches : undefined,
+        allowedPermissions: Array.isArray(body.allowedPermissions) ? body.allowedPermissions : undefined,
+        availableCategories: Array.isArray(body.availableCategories) ? body.availableCategories : [],
+        unionsList: Array.isArray(body.unionsList) ? body.unionsList : [],
+        officePlaceHint: body.officePlaceHint,
+        accountsSectors: Array.isArray(body.accountsSectors) ? body.accountsSectors : [],
+        recipientsList: Array.isArray(body.recipientsList) ? body.recipientsList : [],
+        precision: body.precision === 'high' ? 'high' : 'fast',
+      });
+      res.json({ ok: true, result });
+    } catch (err) {
+      const status =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: number }).statusCode) || 500
+          : 500;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'স্মার্ট ডকুমেন্ট স্ক্যান করা যায়নি।',
       });
     }
   });
@@ -1503,6 +1575,331 @@ async function startServer() {
       const message = err instanceof Error ? err.message : 'GitHub-এ কোড পুশ করা যায়নি।';
       res.status(400).json({ ok: false, error: message });
     }
+  });
+
+  // =========================================================================
+  // Multi-user RBAC & Pending Approval Queue API (/api/collab/*)
+  // Allowlisted origins only (no wildcard '*' on authenticated endpoints)
+  // =========================================================================
+  const isAllowedCollabOrigin = (originHeader: string | undefined, hostHeader: string | undefined): string | null => {
+    if (!originHeader) return null;
+    const o = originHeader.trim();
+    if (o === 'https://appassets.androidplatform.net' || o === 'null') {
+      return o;
+    }
+    try {
+      const parsed = new URL(o);
+      if (parsed.protocol === 'file:') return o;
+      if (hostHeader && parsed.host === hostHeader) return o;
+      if (
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      ) {
+        return o;
+      }
+      if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) {
+        return o;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  app.use('/api/collab', (req, res, next) => {
+    const allowed = isAllowedCollabOrigin(req.headers.origin, req.headers.host);
+    if (allowed) {
+      res.setHeader('Access-Control-Allow-Origin', allowed);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  const extractBearerToken = (req: express.Request): string | null => {
+    const raw = req.headers.authorization || '';
+    if (!raw.toLowerCase().startsWith('bearer ')) return null;
+    return raw.slice(7).trim() || null;
+  };
+
+  const getRateLimitKey = (req: express.Request, tag: string): string => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+      .split(',')[0]
+      .trim();
+    return `${tag}:${ip}`;
+  };
+
+  app.get('/api/collab/status', (_req, res) => {
+    res.json({ ok: true, status: getCollabServerStatus() });
+  });
+
+  app.post('/api/collab/admin/login', (req, res) => {
+    const key = getRateLimitKey(req, 'admin_login');
+    const rl = checkLoginRateLimit(key);
+    if (!rl.allowed) {
+      res.status(429).json({
+        ok: false,
+        error: `অনেকবার ভুল পাসকোড দেওয়া হয়েছে। ${rl.retryAfterSec || 60} সেকেন্ড পর আবার চেষ্টা করুন।`,
+      });
+      return;
+    }
+    const body = (req.body || {}) as { passcode?: string; adminEmail?: string };
+    const result = setupOrLoginAdminWithPasscode({
+      passcode: String(body.passcode || ''),
+      adminEmail: typeof body.adminEmail === 'string' ? body.adminEmail : undefined,
+    });
+    if (!result.ok) {
+      recordLoginFailure(key);
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    clearLoginFailures(key);
+    res.json({ ok: true, token: result.token, user: result.user });
+  });
+
+  app.post('/api/collab/admin/google-session', async (req, res) => {
+    const key = getRateLimitKey(req, 'admin_google');
+    const rl = checkLoginRateLimit(key);
+    if (!rl.allowed) {
+      res.status(429).json({
+        ok: false,
+        error: `অনেকবার চেষ্টা করা হয়েছে। ${rl.retryAfterSec || 60} সেকেন্ড পর আবার চেষ্টা করুন।`,
+      });
+      return;
+    }
+    const body = (req.body || {}) as { googleAccessToken?: string };
+    const result = await authenticateAdminViaGoogleToken(String(body.googleAccessToken || ''));
+    if (!result.ok) {
+      recordLoginFailure(key);
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    clearLoginFailures(key);
+    res.json({ ok: true, token: result.token, user: result.user });
+  });
+
+  app.post('/api/collab/admin/passcode', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser || authUser.role !== 'admin') {
+      res.status(403).json({ ok: false, error: 'শুধুমাত্র অ্যাডমিন পাসকোড পরিবর্তন করতে পারবেন।' });
+      return;
+    }
+    const body = (req.body || {}) as { newPasscode?: string };
+    const result = changeAdminPasscode(String(body.newPasscode || ''));
+    if (!result.ok) {
+      res.status(400).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/collab/login', (req, res) => {
+    const key = getRateLimitKey(req, 'entry_login');
+    const rl = checkLoginRateLimit(key);
+    if (!rl.allowed) {
+      res.status(429).json({
+        ok: false,
+        error: `অনেকবার ভুল লগইন চেষ্টা করা হয়েছে। ${rl.retryAfterSec || 60} সেকেন্ড পর আবার চেষ্টা করুন।`,
+      });
+      return;
+    }
+    const body = (req.body || {}) as { email?: string; password?: string };
+    const result = loginEntryUser(String(body.email || ''), String(body.password || ''));
+    if (!result.ok) {
+      recordLoginFailure(key);
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    clearLoginFailures(key);
+    res.json({ ok: true, token: result.token, user: result.user });
+  });
+
+  app.get('/api/collab/me', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'সেশন বৈধ নয় বা মেয়াদ শেষ হয়েছে।' });
+      return;
+    }
+    res.json({ ok: true, user: authUser });
+  });
+
+  app.get('/api/collab/admin/users', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser || authUser.role !== 'admin') {
+      res.status(403).json({ ok: false, error: 'শুধুমাত্র অ্যাডমিন ইউজার তালিকা দেখতে পারবেন।' });
+      return;
+    }
+    res.json({ ok: true, users: listEntryUsers() });
+  });
+
+  app.post('/api/collab/admin/users', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser || authUser.role !== 'admin') {
+      res.status(403).json({ ok: false, error: 'শুধুমাত্র অ্যাডমিন নতুন ইউজার তৈরি করতে পারবেন।' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      email?: string;
+      password?: string;
+      name?: string;
+      isActive?: boolean;
+      branches?: Array<'upazila' | 'lsd' | 'accounts'>;
+      permissions?: string[];
+      allowedCategories?: string[];
+      note?: string;
+    };
+    const result = createEntryUser({
+      email: String(body.email || ''),
+      password: String(body.password || ''),
+      name: String(body.name || ''),
+      isActive: body.isActive,
+      branches: Array.isArray(body.branches) ? body.branches : [],
+      permissions: Array.isArray(body.permissions) ? (body.permissions as never[]) : [],
+      allowedCategories: Array.isArray(body.allowedCategories) ? (body.allowedCategories as never[]) : undefined,
+      note: typeof body.note === 'string' ? body.note : undefined,
+    });
+    if (!result.ok) {
+      res.status(400).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, user: result.user });
+  });
+
+  app.put('/api/collab/admin/users/:userId', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser || authUser.role !== 'admin') {
+      res.status(403).json({ ok: false, error: 'শুধুমাত্র অ্যাডমিন ইউজার তথ্য হালনাগাদ করতে পারবেন।' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = updateEntryUser(String(req.params.userId || ''), body as never);
+    if (!result.ok) {
+      res.status(400).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, user: result.user });
+  });
+
+  app.delete('/api/collab/admin/users/:userId', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser || authUser.role !== 'admin') {
+      res.status(403).json({ ok: false, error: 'শুধুমাত্র অ্যাডমিন ইউজার মুছতে পারবেন।' });
+      return;
+    }
+    const result = deleteEntryUser(String(req.params.userId || ''));
+    if (!result.ok) {
+      res.status(404).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/collab/master-ref', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'অনুমোদিত লগইন প্রয়োজন।' });
+      return;
+    }
+    res.json({ ok: true, masterRef: getMasterReferenceBundle() });
+  });
+
+  app.post('/api/collab/master-ref', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser || authUser.role !== 'admin') {
+      res.status(403).json({ ok: false, error: 'শুধুমাত্র অ্যাডমিন মাস্টার রেফারেন্স সিঙ্ক করতে পারবেন।' });
+      return;
+    }
+    const body = (req.body || {}) as { masterRef?: unknown };
+    if (!body.masterRef || typeof body.masterRef !== 'object') {
+      res.status(400).json({ ok: false, error: 'মাস্টার রেফারেন্স ডেটা পাওয়া যায়নি।' });
+      return;
+    }
+    const saved = saveMasterReferenceBundle(body.masterRef as never);
+    res.json({ ok: true, updatedAt: saved.updatedAt });
+  });
+
+  app.get('/api/collab/submissions', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'পেন্ডিং তালিকা দেখতে লগইন করুন।' });
+      return;
+    }
+    res.json({ ok: true, submissions: listSubmissionsForAuthUser(authUser) });
+  });
+
+  app.post('/api/collab/submissions', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'এন্ট্রি জমা দিতে লগইন করুন।' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = createPendingSubmission(authUser, body as never);
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, submission: result.submission });
+  });
+
+  app.put('/api/collab/submissions/:id', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'এন্ট্রি সংশোধন করতে লগইন করুন।' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = resubmitReturnedSubmission(authUser, String(req.params.id || ''), body as never);
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, submission: result.submission });
+  });
+
+  app.post('/api/collab/submissions/review', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser || authUser.role !== 'admin') {
+      res.status(403).json({ ok: false, error: 'শুধুমাত্র অ্যাডমিন এন্ট্রি অনুমোদন বা ফেরত দিতে পারবেন।' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      ids?: string[];
+      action?: 'approve' | 'return';
+      reviewNote?: string;
+    };
+    const ids = Array.isArray(body.ids) ? body.ids.filter((id): id is string => typeof id === 'string') : [];
+    if (ids.length === 0) {
+      res.status(400).json({ ok: false, error: 'অন্তত একটি পেন্ডিং এন্ট্রি নির্বাচন করুন।' });
+      return;
+    }
+    const action = body.action === 'return' ? 'return' : 'approve';
+    const result = reviewSubmissionsByAdmin(authUser, {
+      ids,
+      action,
+      reviewNote: typeof body.reviewNote === 'string' ? body.reviewNote : undefined,
+    });
+    res.json({ ok: true, updatedIds: result.updatedIds, submissions: result.submissions });
+  });
+
+  app.delete('/api/collab/submissions/:id', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'লগইন প্রয়োজন।' });
+      return;
+    }
+    const result = deleteSubmissionByActor(authUser, String(req.params.id || ''));
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   if (!isProduction) {

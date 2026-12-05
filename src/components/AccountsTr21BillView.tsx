@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { prepareImageForOcr, runAiAccountsBillOcr } from '../shared/aiClient';
 import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
+import { InAppCameraModal } from './InAppCameraModal';
 import type {
   AccountsBill,
   AccountsBillDeduction,
@@ -38,6 +39,7 @@ import {
   calcBillTotals,
   computeTr21Page2Chain,
   ensureAccountsData,
+  formatEditableMoneyStr,
   formatInrBn,
   formatInrPlainBn,
   formatInrZeroBn,
@@ -124,10 +126,10 @@ function buildBlankBillState(
     bin: '',
     payee: '',
     reward: '',
-    prev: chain && chain.prevBillTot > 0 ? String(chain.prevBillTot) : '',
-    extra: chain && chain.autoExtra > 0 ? String(chain.autoExtra) : '',
+    prev: chain && chain.prevBillTot > 0 ? formatEditableMoneyStr(chain.prevBillTot) : '',
+    extra: chain && chain.autoExtra > 0 ? formatEditableMoneyStr(chain.autoExtra) : '',
     extraRef: chain?.autoExtraRef || '',
-    reduce: chain && chain.autoReduce > 0 ? String(chain.autoReduce) : '',
+    reduce: chain && chain.autoReduce > 0 ? formatEditableMoneyStr(chain.autoReduce) : '',
     reduceRef: chain?.autoReduceRef || '',
     purta: '',
     items: [{ desc: '', amt: '' }],
@@ -148,7 +150,7 @@ function toEditableBillState(b: AccountsBill): EditableBillState {
     return {
       code: existing?.code ?? defCode,
       name: existing?.name ?? defName,
-      amt: existing && accNum(existing.amt) > 0 ? String(existing.amt) : '',
+      amt: existing && accNum(existing.amt) > 0 ? formatEditableMoneyStr(existing.amt) : '',
       manual: Boolean(existing?.manual),
     };
   });
@@ -156,7 +158,7 @@ function toEditableBillState(b: AccountsBill): EditableBillState {
     (b.items || []).length > 0
       ? b.items.map((it) => ({
           desc: it.desc || '',
-          amt: accNum(it.amt) > 0 ? String(it.amt) : '',
+          amt: accNum(it.amt) > 0 ? formatEditableMoneyStr(it.amt) : '',
         }))
       : [{ desc: '', amt: '' }];
 
@@ -173,12 +175,12 @@ function toEditableBillState(b: AccountsBill): EditableBillState {
     bin: b.bin || '',
     payee: b.payee || '',
     reward: b.reward ? String(b.reward) : '',
-    prev: b.prev ? String(b.prev) : '',
-    extra: b.extra ? String(b.extra) : '',
+    prev: b.prev ? formatEditableMoneyStr(b.prev) : '',
+    extra: b.extra ? formatEditableMoneyStr(b.extra) : '',
     extraRef: b.extraRef || '',
-    reduce: b.reduce ? String(b.reduce) : '',
+    reduce: b.reduce ? formatEditableMoneyStr(b.reduce) : '',
     reduceRef: b.reduceRef || '',
-    purta: b.purta ? String(b.purta) : '',
+    purta: b.purta ? formatEditableMoneyStr(b.purta) : '',
     items,
     deds,
     withdrawn: b.withdrawn,
@@ -249,6 +251,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
   const [billOcrRunning, setBillOcrRunning] = useState(false);
   const [billOcrError, setBillOcrError] = useState<string | null>(null);
   const [billOcrSummary, setBillOcrSummary] = useState<string | null>(null);
+  const [inAppCamOpen, setInAppCamOpen] = useState(false);
   const billOcrFileInputRef = useRef<HTMLInputElement>(null);
   const billOcrCamInputRef = useRef<HTMLInputElement>(null);
 
@@ -414,7 +417,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
     }
   };
 
-  const handleBillOcrFilesSelected = async (fileList: FileList | null) => {
+  const handleBillOcrFilesSelected = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
     setBillOcrOpen(true);
     setBillOcrError(null);
@@ -472,7 +475,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
       deds: updated.map((d) => ({
         code: d.code,
         name: d.name,
-        amt: d.amt > 0 ? String(d.amt) : '',
+        amt: d.amt > 0 ? formatEditableMoneyStr(d.amt) : '',
         manual: Boolean(d.manual),
       })),
     };
@@ -490,10 +493,10 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
       const c = computeTr21Page2Chain(accounts.bills, accounts.reg1, normFy, cleanCode);
       nextState = {
         ...nextState,
-        prev: c.prevBillTot > 0 ? String(c.prevBillTot) : '',
-        extra: c.autoExtra > 0 ? String(c.autoExtra) : '',
+        prev: c.prevBillTot > 0 ? formatEditableMoneyStr(c.prevBillTot) : '',
+        extra: c.autoExtra > 0 ? formatEditableMoneyStr(c.autoExtra) : '',
         extraRef: c.autoExtraRef,
-        reduce: c.autoReduce > 0 ? String(c.autoReduce) : '',
+        reduce: c.autoReduce > 0 ? formatEditableMoneyStr(c.autoReduce) : '',
         reduceRef: c.autoReduceRef,
       };
     }
@@ -554,10 +557,10 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
     if (!editing) return;
     setEditing({
       ...editing,
-      prev: page2Chain.prevBillTot > 0 ? String(page2Chain.prevBillTot) : '',
-      extra: page2Chain.autoExtra > 0 ? String(page2Chain.autoExtra) : '',
+      prev: page2Chain.prevBillTot > 0 ? formatEditableMoneyStr(page2Chain.prevBillTot) : '',
+      extra: page2Chain.autoExtra > 0 ? formatEditableMoneyStr(page2Chain.autoExtra) : '',
       extraRef: page2Chain.autoExtraRef,
-      reduce: page2Chain.autoReduce > 0 ? String(page2Chain.autoReduce) : '',
+      reduce: page2Chain.autoReduce > 0 ? formatEditableMoneyStr(page2Chain.autoReduce) : '',
       reduceRef: page2Chain.autoReduceRef,
     });
     onNotify?.(true, 'রেজিস্টার-১ ও পূর্বের বিল অনুযায়ী ২য় পাতার হিসাব হালনাগাদ হয়েছে।');
@@ -1116,7 +1119,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
               <button
                 type="button"
                 disabled={billOcrPreparing || billOcrRunning}
-                onClick={() => billOcrCamInputRef.current?.click()}
+                onClick={() => setInAppCamOpen(true)}
                 className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 px-2.5 py-1.5 text-[11px] font-bold text-white shadow-xs cursor-pointer"
               >
                 <Camera className="h-3.5 w-3.5" />
@@ -2175,6 +2178,19 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
           </div>
         </div>
       </ReportZoomFrame>
+
+      <InAppCameraModal
+        open={inAppCamOpen}
+        title="বিল / ভাউচার ক্যামেরা স্ক্যান"
+        subtitle="বিদ্যুৎ বিল বা ভাউচারের ছবি তুলুন — স্বয়ংক্রিয়ভাবে টি.আর. ফরম-২১ পূরণ হবে"
+        maxPages={Math.max(1, 6 - billOcrPages.length)}
+        onClose={() => setInAppCamOpen(false)}
+        onConfirmFiles={(files) => {
+          void handleBillOcrFilesSelected(files);
+        }}
+        onFallbackNativeCamera={() => billOcrCamInputRef.current?.click()}
+        onFallbackGallery={() => billOcrFileInputRef.current?.click()}
+      />
     </div>
   );
 };

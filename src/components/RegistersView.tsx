@@ -312,7 +312,7 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
               <>
                 <span>·</span>
                 <span className="text-emerald-700">
-                  ডিও: {formatBnQty(finalBuilt.coverSummary.totalDoQty)} মে.টন
+                  ডিও: {formatBnQty(finalBuilt.coverSummary.totalDoQty, finalBuilt.category === 'কার্নেল' ? 'কার্নেল' : undefined)} মে.টন
                 </span>
               </>
             )}

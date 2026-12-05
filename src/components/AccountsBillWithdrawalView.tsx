@@ -34,6 +34,7 @@ import {
   currentMxMonth,
   detectAccountsMonthFromDate,
   ensureAccountsData,
+  formatEditableMoneyStr,
   formatInrZeroBn,
   isSalaryBillRecord,
   k2,
@@ -211,7 +212,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
       for (const [sc, sName] of SAL_CODES) {
         const found = existingByCode.get(sc);
         if (found) {
-          rows.push({ code: sc, name: found.name || sName, amtStr: String(found.amt) });
+          rows.push({ code: sc, name: found.name || sName, amtStr: formatEditableMoneyStr(found.amt) });
           seen.add(sc);
         }
       }
@@ -222,7 +223,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
           rows.push({
             code: clean,
             name: sb.name || sectorNameByCode.get(clean) || clean,
-            amtStr: String(sb.amt),
+            amtStr: formatEditableMoneyStr(sb.amt),
           });
         }
       }
@@ -238,7 +239,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
               SAL_CODES.find(([sc]) => sc === fallbackCode)?.[1] ||
               sectorNameByCode.get(fallbackCode) ||
               fallbackCode,
-            amtStr: String(fallbackGross),
+            amtStr: formatEditableMoneyStr(fallbackGross),
           });
         }
       }
@@ -261,9 +262,9 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
           empId: e.empId,
           name: e.name,
           desig: e.desig,
-          grossStr: String(accNum(e.gross)),
-          dedStr: accNum(e.ded) > 0 ? String(k2(accNum(e.ded))) : '',
-          stampStr: String(accNum(e.stamp)),
+          grossStr: accNum(e.gross) > 0 ? formatEditableMoneyStr(e.gross) : '0',
+          dedStr: accNum(e.ded) > 0 ? formatEditableMoneyStr(e.ded) : '',
+          stampStr: accNum(e.stamp) > 0 ? formatEditableMoneyStr(e.stamp) : '0',
           dedNote: e.dedNote || '',
         };
       });
@@ -292,12 +293,18 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
         );
       }
       setStampDeductionStr(
-        b.stampDeduction !== undefined ? String(b.stampDeduction) : String(defaultStampSum)
+        b.stampDeduction !== undefined
+          ? accNum(b.stampDeduction) > 0
+            ? formatEditableMoneyStr(b.stampDeduction)
+            : '0'
+          : defaultStampSum > 0
+            ? formatEditableMoneyStr(defaultStampSum)
+            : '0'
       );
       const rawBillDeds = (b.deds || []).map((d) => ({
         code: d.code || '',
         name: d.name || '',
-        amtStr: String(d.amt || 0),
+        amtStr: accNum(d.amt) > 0 ? formatEditableMoneyStr(d.amt) : '0',
         manual: d.manual,
       }));
       const rawBillDedSum = k2(rawBillDeds.reduce((s, d) => s + Math.max(0, accNum(d.amtStr)), 0));
@@ -310,7 +317,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
           {
             code: '',
             name: 'বেতন বিল হতে কর্মকর্তা/কর্মচারীভিত্তিক কর্তন (ডিডাক্ট)',
-            amtStr: String(defaultDedSum),
+            amtStr: formatEditableMoneyStr(defaultDedSum),
             manual: true,
           },
         ]);
@@ -325,20 +332,29 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
       setEditSalaryRows([]);
       setEditEmpEntries([]);
       const items = (b.items && b.items.length > 0 ? b.items : [{ desc: '', amt: 0 }]).map(
-        (it) => ({ desc: it.desc || '', amtStr: String(it.amt || 0) })
+        (it) => ({
+          desc: it.desc || '',
+          amtStr: accNum(it.amt) > 0 ? formatEditableMoneyStr(it.amt) : '0',
+        })
       );
       setEditItems(items);
     }
 
     setStampDeductionStr(
-      b.stampDeduction !== undefined ? String(b.stampDeduction) : String(defaultStampSum)
+      b.stampDeduction !== undefined
+        ? accNum(b.stampDeduction) > 0
+          ? formatEditableMoneyStr(b.stampDeduction)
+          : '0'
+        : defaultStampSum > 0
+          ? formatEditableMoneyStr(defaultStampSum)
+          : '0'
     );
 
     setEditDeds(
       (b.deds || []).map((d) => ({
         code: d.code || '',
         name: d.name || '',
-        amtStr: String(d.amt || 0),
+        amtStr: accNum(d.amt) > 0 ? formatEditableMoneyStr(d.amt) : '0',
         manual: d.manual,
       }))
     );
@@ -367,14 +383,14 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
     const totalEmpDed = k2(
       nextEmps.reduce((s, emp) => s + Math.max(0, accNum(emp.dedStr)), 0)
     );
-    setStampDeductionStr(String(totalStamp));
+    setStampDeductionStr(totalStamp > 0 ? formatEditableMoneyStr(totalStamp) : '0');
     setEditDeds(() =>
       totalEmpDed > 0
         ? [
             {
               code: '',
               name: 'বেতন বিল হতে কর্মকর্তা/কর্মচারীভিত্তিক কর্তন (ডিডাক্ট)',
-              amtStr: String(totalEmpDed),
+              amtStr: formatEditableMoneyStr(totalEmpDed),
               manual: true,
             },
           ]
@@ -410,7 +426,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
             SAL_CODES.find(([sc]) => sc === fallbackCode)?.[1] ||
             sectorNameByCode.get(fallbackCode) ||
             fallbackCode;
-          return [{ code: fallbackCode, name: fallbackName, amtStr: String(nextTotal) }];
+          return [{ code: fallbackCode, name: fallbackName, amtStr: formatEditableMoneyStr(nextTotal) }];
         }
         const targetIdx = (() => {
           const basicIdx = prevRows.findIndex(
@@ -418,11 +434,11 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
           );
           return basicIdx >= 0 ? basicIdx : 0;
         })();
-        return prevRows.map((r, rIdx) =>
-          rIdx === targetIdx
-            ? { ...r, amtStr: String(Math.max(0, k2(accNum(r.amtStr) + delta))) }
-            : r
-        );
+        return prevRows.map((r, rIdx) => {
+          if (rIdx !== targetIdx) return r;
+          const updated = Math.max(0, k2(accNum(r.amtStr) + delta));
+          return { ...r, amtStr: updated > 0 ? formatEditableMoneyStr(updated) : '0' };
+        });
       });
     }
   };
@@ -550,6 +566,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
           ? {
               salaryEmployeeNames: cleanEmpEntries.map((e) => e.name),
               salaryEmployeeEntries: cleanEmpEntries,
+              entriesLocked: true,
             }
           : {}),
       };

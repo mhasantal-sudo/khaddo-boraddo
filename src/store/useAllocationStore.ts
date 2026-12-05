@@ -68,6 +68,7 @@ import { createEmptyAllocationDatabase } from '../shared/allocSampleData';
 import {
   ALLOC_SHEET_TABS,
   autoDetectAllocationSpreadsheets,
+  buildSyncBaselineMap,
   countAllocationDatabaseRecords,
   createNewMainAllocationSpreadsheet,
   fetchAllocationFromAppsScript,
@@ -78,6 +79,7 @@ import {
   deduplicateChallanRecords,
   hasPopulatedAccountsData,
   mergeAllocationDatabasesPreserveLocal,
+  mergeAllocationDatabasesThreeWay,
   parsePastedChallanTableText,
   reconcileChallansAndDOs,
   recoverMissingChallansFromDOs,
@@ -85,6 +87,7 @@ import {
   writeAllocationDatabaseToAppsScript,
   writeAllocationDatabaseToOAuthSheet,
 } from '../shared/allocSheetsSync';
+import { enrichGrPuja2026Database } from '../shared/grPuja2026Lookup';
 import {
   accNum,
   detectAccountsMonthFromDate,
@@ -101,6 +104,7 @@ import {
 import {
   detectSalaryEntriesCorruption,
   repairCorruptedSalaryBillsInBundle,
+  sameSalaryPersonName,
 } from '../shared/salaryBillDistribution';
 import {
   discoverAccountsSpreadsheets,
@@ -120,7 +124,10 @@ import {
 import {
   bnToEnDigits,
   fiscalYearLabel,
+  formatBnDate,
+  formatBnQty,
   isChallanOnOrBeforeDo,
+  isKernelGrainOrCategory,
   isPlaceholderUnion,
   isSamePartyName,
   memosLikelyMatch,
@@ -131,14 +138,18 @@ import {
   normMemoNo,
   normalizeAccountsDateStr,
   parseMonthYear,
+  qtyToleranceByGrain,
   round2,
   round3,
+  roundByGrain,
+  roundKernel,
   toBnDigits,
   toIsoDateStr,
   todayIsoDate,
   uid,
   unionsLikelyMatch,
 } from '../shared/bnUtils';
+import { isSameOrLikelyMemo } from '../shared/memoDuplicateGuard';
 import {
   cancelPendingAndroidSignIn,
   clearGoogleAccessToken,
@@ -156,6 +167,171 @@ import {
   saveDurableSnapshots,
   saveDurableSyncMeta,
 } from '../shared/offlineDbStorage';
+import {
+  saveScannedLetter,
+  type ScannedLetterStage,
+} from '../shared/scannedLetterStore';
+import type {
+  PendingEntrySubmission,
+  SharedMasterReferenceBundle,
+} from '../types/collab';
+
+export function buildSharedMasterReferenceBundle(
+  db: AllocationDatabase
+): SharedMasterReferenceBundle {
+  const acc = ensureAccountsData(db.accounts, db.officer);
+  return {
+    updatedAt: new Date().toISOString(),
+    officeLine1: db.officer.officeLine1 || 'উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়',
+    officePlace: db.officer.officerPlace || 'উজিরপুর, বরিশাল',
+    lsdName: db.officer.lsdNames?.[0] || DEFAULT_LSD_NAMES[0],
+    lsdNames:
+      db.officer.lsdNames && db.officer.lsdNames.length > 0
+        ? db.officer.lsdNames
+        : [...DEFAULT_LSD_NAMES],
+    defaultGodowns:
+      db.lsdSettings?.defaultGodowns && db.lsdSettings.defaultGodowns.length > 0
+        ? db.lsdSettings.defaultGodowns
+        : [...DEFAULT_LSD_SETTINGS.defaultGodowns],
+    unions: db.officer.unions || [],
+    defaultFiscalYear: db.officer.defaultFiscalYear,
+    customFiscalYears: db.officer.customFiscalYears,
+    ministryAllocations: (db.ministryAllocations || []).map((m) => ({
+      id: m.id,
+      category: m.category,
+      memoNo: m.memoNo,
+      memoDate: m.memoDate,
+      allocationQty: m.allocationQty,
+      grain: m.grain,
+      phase: m.phase,
+    })),
+    dcAllocations: (db.dcAllocations || []).map((d) => ({
+      id: d.id,
+      category: d.category,
+      ministryMemo: d.ministryMemo,
+      dcMemo: d.dcMemo,
+      dcMemoDate: d.dcMemoDate,
+      allocationQty: d.allocationQty,
+    })),
+    projects: (db.projects || []).map((p) => ({
+      id: p.id,
+      category: p.category,
+      dcMemo: p.dcMemo,
+      projectNo: p.projectNo,
+      projectName: p.projectName,
+      presidentName: p.presidentName,
+      unionName: p.unionName,
+      allocationQty: p.allocationQty,
+    })),
+    unoSuballocations: (db.unoSuballocations || []).map((u) => ({
+      id: u.id,
+      category: u.category,
+      ministryMemo: u.ministryMemo,
+      dcMemo: u.dcMemo,
+      unoMemo: u.unoMemo,
+      unoDate: u.unoDate,
+      unionName: u.unionName,
+      recipientName: u.recipientName,
+      projectNo: u.projectNo,
+      projectName: u.projectName,
+      allocationQty: u.allocationQty,
+    })),
+    dealerSuballocations: (db.dealerSuballocations || []).map((s) => ({
+      id: s.id,
+      category: s.category,
+      sourceMemo: s.sourceMemo,
+      unoMemo: s.unoMemo,
+      unoDate: s.unoDate,
+      dealerName: s.dealerName,
+      unionName: s.unionName,
+      salesCenter: s.salesCenter,
+      cardCount: s.cardCount,
+      unusedCards: s.unusedCards,
+      allocationQty: s.allocationQty,
+      totalAmount: s.totalAmount,
+      taxAmount: s.taxAmount,
+    })),
+    foodDealers: (db.foodDealers || []).map((d) => ({
+      id: d.id,
+      dealerName: d.dealerName,
+      unionName: d.unionName,
+      salesCenter: d.salesCenter,
+      cardCount: d.cardCount,
+      tcbCardCount: d.tcbCardCount,
+    })),
+    omsDealers: (db.omsDealers || []).map((d) => ({
+      id: d.id,
+      dealerName: d.dealerName,
+      areaType: d.areaType,
+      unionName: d.unionName,
+      municipality: d.municipality,
+      salesCenter: d.salesCenter,
+      cardCount: d.cardCount,
+      tcbCardCount: d.tcbCardCount,
+    })),
+    chairmen: (db.chairmen || []).map((c) => ({
+      id: c.id,
+      unionName: c.unionName,
+      chairmanName: c.chairmanName,
+      mobile: c.mobile,
+    })),
+    fireServices: (db.fireServices || []).map((f) => ({
+      id: f.id,
+      officeName: f.officeName,
+      divisionName: f.divisionName,
+      riceRate: f.riceRate,
+      wheatRate: f.wheatRate,
+    })),
+    millers: (db.millers || []).map((m) => ({
+      id: m.id,
+      millerName: m.millerName,
+      millName: m.millName,
+      ownerName: m.ownerName,
+      representativeName: m.representativeName,
+      recipientRole: m.recipientRole,
+      unionName: m.unionName,
+    })),
+    rates: db.rates || [],
+    doBooks: db.doBooks || [],
+    doIssues: (db.doIssues || []).map((d) => ({
+      id: d.id,
+      doNo: d.doNo,
+      issueDate: d.issueDate,
+      lsdName: d.lsdName,
+      category: d.category,
+      unionName: d.unionName,
+      recipientName: d.recipientName,
+      allocationQty: d.allocationQty,
+      ministryMemo: d.ministryMemo,
+      dcMemo: d.dcMemo,
+      unoMemo: d.unoMemo,
+      dealerAllocationId: d.dealerAllocationId,
+      projectNo: d.projectNo,
+    })),
+    lsdReceiptSectors: db.lsdReceiptSectors || [...DEFAULT_LSD_RECEIPT_SECTORS],
+    lsdKhamars: (db.lsdKhamars || []).map((k) => ({
+      id: k.id,
+      commodity: k.commodity,
+      sectorId: k.sectorId,
+      sectorName: k.sectorName,
+      godownNo: k.godownNo,
+      khamarNo: k.khamarNo,
+      khamalCode: k.khamalCode,
+      khamalSerial: k.khamalSerial,
+      khamalCardNo: k.khamalCardNo,
+      receiptDate: k.receiptDate,
+      bagType: k.bagType,
+      initialBags: k.initialBags,
+      initialQty: k.initialQty,
+      shortfallQty: k.shortfallQty,
+    })),
+    lsdSettings: db.lsdSettings || { ...DEFAULT_LSD_SETTINGS },
+    accountsSectors: acc.sectors,
+    accountsTaxRates: acc.taxRates,
+    accountsPayMaster: acc.payMaster,
+    accountsFy: acc.settings.fy,
+  };
+}
 
 const STORAGE_DB_KEY = 'khaddo_boraddo_db_v1';
 const STORAGE_DB_REV_KEY = 'khaddo_boraddo_db_rev_v1';
@@ -165,6 +341,7 @@ const STORAGE_PENDING_PUSH_KEY = 'khaddo_boraddo_pending_push_v1';
 const STORAGE_SNAPSHOTS_KEY = 'khaddo_boraddo_snapshots_v1';
 const STORAGE_DELETED_CHALLAN_KEYS_KEY = 'khaddo_boraddo_deleted_challans_v1';
 const STORAGE_MANUAL_CHALLAN_LOCKS_KEY = 'khaddo_boraddo_manual_challan_locks_v1';
+const STORAGE_SYNCED_BASELINE_KEY = 'khaddo_boraddo_synced_baseline_v1';
 const LEGACY_GRAIN_SHEETS_KEY = 'khaddo_stock_gsheets_config_v1';
 const PORTRAIT_MIGRATION_KEY = 'khaddo_boraddo_portrait_migrated_v1';
 const PURGE_SAMPLE_MIGRATION_KEY = 'khaddo_boraddo_purge_sample_v1';
@@ -174,6 +351,27 @@ const MONTHLY_NO_COPY_MIGRATION_KEY = 'khaddo_boraddo_monthly_no_copy_v1';
 const CHALLAN_SIGN_EQUAL_MIGRATION_KEY = 'khaddo_boraddo_challan_sign_equal_v1';
 const ALLOC_ORDER_V2_MIGRATION_KEY = 'khaddo_boraddo_alloc_orders_v2';
 const ORDER_PORTRAIT_MIGRATION_KEY = 'khaddo_boraddo_order_portrait_v1';
+
+function loadSyncedBaselineMap(): Record<string, string> | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(STORAGE_SYNCED_BASELINE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSyncedBaselineMap(map: Record<string, string>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(STORAGE_SYNCED_BASELINE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 function loadLocalRevision(): number {
   try {
@@ -451,61 +649,125 @@ function recoverAndRepairSalaryBills(
   let recoveredCount = 0;
   let workingAccounts = accounts;
 
-  if (snapshots.length > 0 && Array.isArray(accounts.bills) && accounts.bills.length > 0) {
-    const recoveredBills = accounts.bills.map((b) => {
-      if (!isSalaryBillRecord(b)) return b;
-      const curEntries = b.salaryEmployeeEntries || [];
-      const curCorrupt =
-        curEntries.length > 0 &&
-        (() => {
-          const c = detectSalaryEntriesCorruption({
-            bill: b,
-            entries: curEntries,
-            matchedPmDeds: curEntries.map(() => ({ matched: false, ded: 0 })),
-            resolvedBreakdown: resolveBillSalaryBreakdown(b, accounts.sectors),
+  if (snapshots.length > 0) {
+    // 1. Recover corrupted/empty salary employee entries on bills from snapshots
+    if (Array.isArray(accounts.bills) && accounts.bills.length > 0) {
+      const recoveredBills = accounts.bills.map((b) => {
+        if (!isSalaryBillRecord(b)) return b;
+        const curEntries = b.salaryEmployeeEntries || [];
+        const curCorrupt =
+          curEntries.length > 0 &&
+          (() => {
+            const c = detectSalaryEntriesCorruption({
+              bill: b,
+              entries: curEntries,
+              matchedPmDeds: curEntries.map(() => ({ matched: false, ded: 0 })),
+              resolvedBreakdown: resolveBillSalaryBreakdown(b, accounts.sectors),
+            });
+            return c.dedCorrupted || c.grossCorrupted;
+          })();
+
+        if (curEntries.length > 0 && !curCorrupt) return b;
+
+        const curGross = k2((b.items || []).reduce((s, it) => s + accNum(it.amt), 0));
+        for (const snap of snapshots) {
+          const snapBills = snap.db?.accounts?.bills;
+          if (!Array.isArray(snapBills)) continue;
+          const sb = snapBills.find((x) => x.id === b.id);
+          if (!sb || !Array.isArray(sb.salaryEmployeeEntries) || sb.salaryEmployeeEntries.length === 0) {
+            continue;
+          }
+          const snapGross = k2((sb.items || []).reduce((s, it) => s + accNum(it.amt), 0));
+          if (Math.abs(snapGross - curGross) > 1) continue;
+          const snapCorrupt = detectSalaryEntriesCorruption({
+            bill: sb,
+            entries: sb.salaryEmployeeEntries,
+            matchedPmDeds: sb.salaryEmployeeEntries.map(() => ({ matched: false, ded: 0 })),
+            resolvedBreakdown: resolveBillSalaryBreakdown(sb, snap.db?.accounts?.sectors || accounts.sectors),
           });
-          return c.dedCorrupted || c.grossCorrupted;
-        })();
+          if (snapCorrupt.dedCorrupted || snapCorrupt.grossCorrupted) continue;
 
-      if (curEntries.length > 0 && !curCorrupt) return b;
-
-      const curGross = k2((b.items || []).reduce((s, it) => s + accNum(it.amt), 0));
-      for (const snap of snapshots) {
-        const snapBills = snap.db?.accounts?.bills;
-        if (!Array.isArray(snapBills)) continue;
-        const sb = snapBills.find((x) => x.id === b.id);
-        if (!sb || !Array.isArray(sb.salaryEmployeeEntries) || sb.salaryEmployeeEntries.length === 0) {
-          continue;
+          recoveredCount += 1;
+          return {
+            ...b,
+            entriesLocked: true,
+            salaryEmployeeEntries: sb.salaryEmployeeEntries,
+            salaryEmployeeNames:
+              sb.salaryEmployeeNames || sb.salaryEmployeeEntries.map((e) => e.name),
+            deds: sb.deds?.length ? sb.deds : b.deds,
+            ...(b.stampDeduction === undefined && sb.stampDeduction !== undefined
+              ? { stampDeduction: sb.stampDeduction }
+              : {}),
+          };
         }
-        const snapGross = k2((sb.items || []).reduce((s, it) => s + accNum(it.amt), 0));
-        if (Math.abs(snapGross - curGross) > 1) continue;
-        const snapCorrupt = detectSalaryEntriesCorruption({
-          bill: sb,
-          entries: sb.salaryEmployeeEntries,
-          matchedPmDeds: sb.salaryEmployeeEntries.map(() => ({ matched: false, ded: 0 })),
-          resolvedBreakdown: resolveBillSalaryBreakdown(sb, snap.db?.accounts?.sectors || accounts.sectors),
-        });
-        if (snapCorrupt.dedCorrupted || snapCorrupt.grossCorrupted) continue;
+        return b;
+      });
 
-        recoveredCount += 1;
-        return {
-          ...b,
-          salaryEmployeeEntries: sb.salaryEmployeeEntries,
-          salaryEmployeeNames:
-            sb.salaryEmployeeNames || sb.salaryEmployeeEntries.map((e) => e.name),
-          deds: sb.deds?.length ? sb.deds : b.deds,
-          ...(b.stampDeduction === undefined && sb.stampDeduction !== undefined
-            ? { stampDeduction: sb.stampDeduction }
-            : {}),
+      if (recoveredCount > 0) {
+        workingAccounts = {
+          ...workingAccounts,
+          bills: recoveredBills,
         };
       }
-      return b;
+    }
+
+    // 2. Recover missing FY PayMaster lists (when FY PayMaster became empty) or zeroed deductions from snapshots (never fabricate)
+    const curPmList = Array.isArray(workingAccounts.payMaster) ? [...workingAccounts.payMaster] : [];
+    let pmChanged = false;
+    const fysInCurrentPm = new Set(curPmList.map((p) => bnToEnDigits(p.fy || '').trim()).filter(Boolean));
+    for (const snap of snapshots) {
+      const snapPm = snap.db?.accounts?.payMaster;
+      if (!Array.isArray(snapPm) || snapPm.length === 0) continue;
+      // Restore an entire FY's PayMaster if that FY currently has 0 entries
+      const byFy = new Map<string, AccountsPayMasterEntry[]>();
+      for (const sp of snapPm) {
+        const sfy = bnToEnDigits(sp.fy || '').trim();
+        if (!sfy) continue;
+        const arr = byFy.get(sfy) || [];
+        arr.push(sp);
+        byFy.set(sfy, arr);
+      }
+      for (const [sfy, entries] of byFy.entries()) {
+        if (!fysInCurrentPm.has(sfy) && entries.length > 0) {
+          for (const e of entries) {
+            curPmList.push(e);
+          }
+          fysInCurrentPm.add(sfy);
+          pmChanged = true;
+          recoveredCount += 1;
+        }
+      }
+    }
+
+    const repairedPm = curPmList.map((pm) => {
+      if (accNum(pm.deduction) > 0) return pm;
+      const pmFy = bnToEnDigits(pm.fy || '').trim();
+      for (const snap of snapshots) {
+        const snapPm = snap.db?.accounts?.payMaster;
+        if (!Array.isArray(snapPm)) continue;
+        const match =
+          snapPm.find((s) => pm.id && s.id === pm.id) ||
+          snapPm.find(
+            (s) =>
+              bnToEnDigits(s.fy || '').trim() === pmFy &&
+              sameSalaryPersonName(s.name, pm.name)
+          );
+        if (match && accNum(match.deduction) > 0) {
+          pmChanged = true;
+          recoveredCount += 1;
+          return {
+            ...pm,
+            deduction: k2(accNum(match.deduction)),
+          };
+        }
+      }
+      return pm;
     });
 
-    if (recoveredCount > 0) {
+    if (pmChanged) {
       workingAccounts = {
-        ...accounts,
-        bills: recoveredBills,
+        ...workingAccounts,
+        payMaster: repairedPm,
       };
     }
   }
@@ -703,7 +965,12 @@ function loadInitialDatabase(): AllocationDatabase {
         localStorage.setItem(PURGE_SAMPLE_MIGRATION_KEY, '1');
       }
 
-      return reconcileChallansAndDOs(dbObj);
+      const grEnrichRes = enrichGrPuja2026Database(dbObj);
+      if (grEnrichRes.updatedCount > 0) {
+        savePendingPushFlag(true);
+      }
+
+      return reconcileChallansAndDOs(grEnrichRes.db);
     }
   } catch {
     // ignore storage parse failure
@@ -748,7 +1015,7 @@ function normalizeHydratedDatabase(
       };
     }
   }
-  return reconcileChallansAndDOs({
+  const hydratedBase: AllocationDatabase = {
     ...emptyBase,
     ...parsed,
     millers: Array.isArray(parsed.millers) ? parsed.millers : [],
@@ -777,7 +1044,12 @@ function normalizeHydratedDatabase(
         : createDefaultLetterTemplates(officer),
     savedLetters: Array.isArray(parsed.savedLetters) ? parsed.savedLetters : [],
     officialArchives: Array.isArray(parsed.officialArchives) ? parsed.officialArchives : [],
-  });
+  };
+  const grEnrichRes = enrichGrPuja2026Database(hydratedBase);
+  if (grEnrichRes.updatedCount > 0) {
+    savePendingPushFlag(true);
+  }
+  return reconcileChallansAndDOs(grEnrichRes.db);
 }
 
 function loadInitialSheetsConfig(): AllocationSheetsConfig {
@@ -922,6 +1194,7 @@ export function useAllocationStore() {
   const touchedMainChallansRef = useRef(false);
   const hadNonEmptyDbRef = useRef(hasDatabaseContent(db));
   const deletedChallanKeysRef = useRef<Set<string>>(loadDeletedChallanKeys());
+  const baselineMapRef = useRef<Record<string, string> | null>(loadSyncedBaselineMap());
   const idbHydrationPromiseRef = useRef<Promise<void> | null>(null);
 
   const setDb = useCallback(
@@ -1172,8 +1445,11 @@ export function useAllocationStore() {
       upstreams: Array<{ rec: T; date: string }>,
       downstreams: Array<{ memoKey: string; qty: number; date: string }>,
       getUpstreamMemo: (r: T) => string,
-      outMap: Map<string, { total: number; used: number; remaining: number }>
+      outMap: Map<string, { total: number; used: number; remaining: number }>,
+      isKernelPool = false
     ) => {
+      const rQty = isKernelPool ? roundKernel : round3;
+      const tol = isKernelPool ? 1e-6 : 0.0005;
       const directUsed = new Map<string, number>();
       const unlinked: Array<{ qty: number; date: string }> = [];
 
@@ -1188,7 +1464,7 @@ export function useAllocationStore() {
             upstreams.find((u) => memosLikelyMatch(getUpstreamMemo(u.rec), key))?.rec;
         }
         if (matched) {
-          directUsed.set(matched.id, round3((directUsed.get(matched.id) || 0) + item.qty));
+          directUsed.set(matched.id, rQty((directUsed.get(matched.id) || 0) + item.qty));
         } else {
           unlinked.push({ qty: item.qty, date: item.date });
         }
@@ -1202,7 +1478,7 @@ export function useAllocationStore() {
       for (const u of sortedUpstreams) {
         const total = Number(u.rec.allocationQty) || 0;
         const used = directUsed.get(u.rec.id) || 0;
-        remCap.set(u.rec.id, Math.max(0, round3(total - used)));
+        remCap.set(u.rec.id, Math.max(0, rQty(total - used)));
         fifoUsed.set(u.rec.id, 0);
       }
 
@@ -1220,26 +1496,26 @@ export function useAllocationStore() {
           : [sortedUpstreams];
 
         for (const candidates of passList) {
-          if (left <= 0.0005) break;
+          if (left <= tol) break;
           for (const u of candidates) {
-            if (left <= 0.0005) break;
+            if (left <= tol) break;
             const cap = remCap.get(u.rec.id) || 0;
-            if (cap <= 0.0005) continue;
+            if (cap <= tol) continue;
             const take = Math.min(cap, left);
-            remCap.set(u.rec.id, round3(cap - take));
-            fifoUsed.set(u.rec.id, round3((fifoUsed.get(u.rec.id) || 0) + take));
-            left = round3(left - take);
+            remCap.set(u.rec.id, rQty(cap - take));
+            fifoUsed.set(u.rec.id, rQty((fifoUsed.get(u.rec.id) || 0) + take));
+            left = rQty(left - take);
           }
         }
       }
 
       for (const u of upstreams) {
-        const total = round3(Number(u.rec.allocationQty) || 0);
-        const used = round3((directUsed.get(u.rec.id) || 0) + (fifoUsed.get(u.rec.id) || 0));
+        const total = rQty(Number(u.rec.allocationQty) || 0);
+        const used = rQty((directUsed.get(u.rec.id) || 0) + (fifoUsed.get(u.rec.id) || 0));
         outMap.set(u.rec.id, {
           total,
           used,
-          remaining: round3(total - used),
+          remaining: rQty(total - used),
         });
       }
     };
@@ -1252,6 +1528,9 @@ export function useAllocationStore() {
     for (const category of categories) {
       const meta = CATEGORY_BY_NAME[category];
       if (!meta) continue;
+      const hasKernelInCat =
+        category === 'কার্নেল' ||
+        db.ministryAllocations.some((m) => m.category === category && m.grain === 'কার্নেল');
 
       const mins = db.ministryAllocations
         .filter((m) => m.category === category)
@@ -1281,7 +1560,7 @@ export function useAllocationStore() {
                 date: s.unoDate || s.createdAt,
               }));
 
-      allocatePool(mins, minDownstreams, (m) => m.memoNo, minById);
+      allocatePool(mins, minDownstreams, (m) => m.memoNo, minById, hasKernelInCat);
 
       const dcs = db.dcAllocations
         .filter((d) => d.category === category)
@@ -1304,11 +1583,36 @@ export function useAllocationStore() {
                 date: u.unoDate || u.createdAt,
               }));
 
-      allocatePool(dcs, dcDownstreams, (d) => d.dcMemo, dcById);
+      allocatePool(dcs, dcDownstreams, (d) => d.dcMemo, dcById, hasKernelInCat);
     }
 
     return { minById, dcById };
   }, [db.ministryAllocations, db.dcAllocations, db.unoSuballocations, db.dealerSuballocations]);
+
+  const isKernelSelection = useCallback(
+    (category: AllocationCategory, memoHint?: string): boolean => {
+      if (category === 'কার্নেল') return true;
+      const t = String(memoHint || '').trim();
+      if (!t) return false;
+      const nt = normMemoNo(t);
+      const dcMatch = db.dcAllocations.find(
+        (d) =>
+          d.category === category &&
+          (d.dcMemo === t || (nt && normMemoNo(d.dcMemo) === nt) || memosLikelyMatch(d.dcMemo, t))
+      );
+      const minMemo = dcMatch ? dcMatch.ministryMemo : t;
+      const nm = normMemoNo(minMemo);
+      const minMatch = db.ministryAllocations.find(
+        (m) =>
+          m.category === category &&
+          (m.memoNo === minMemo ||
+            (nm && normMemoNo(m.memoNo) === nm) ||
+            memosLikelyMatch(m.memoNo, minMemo))
+      );
+      return minMatch?.grain === 'কার্নেল';
+    },
+    [db.dcAllocations, db.ministryAllocations]
+  );
 
   const getMinistryUsage = useCallback(
     (category: AllocationCategory, memoNo: string) => {
@@ -1325,10 +1629,11 @@ export function useAllocationStore() {
             )
           : undefined);
       if (!minRec) return { total: 0, used: 0, remaining: 0 };
+      const g = minRec.category === 'কার্নেল' || minRec.grain === 'কার্নেল' ? 'কার্নেল' : minRec.grain;
       return usageIndex.minById.get(minRec.id) || {
-        total: round3(Number(minRec.allocationQty) || 0),
+        total: roundByGrain(Number(minRec.allocationQty) || 0, g),
         used: 0,
-        remaining: round3(Number(minRec.allocationQty) || 0),
+        remaining: roundByGrain(Number(minRec.allocationQty) || 0, g),
       };
     },
     [db.ministryAllocations, usageIndex]
@@ -1349,32 +1654,38 @@ export function useAllocationStore() {
             )
           : undefined);
       if (!dcRec) return { total: 0, used: 0, remaining: 0 };
+      const g = isKernelSelection(category, dcRec.ministryMemo) ? 'কার্নেল' : undefined;
       return usageIndex.dcById.get(dcRec.id) || {
-        total: round3(Number(dcRec.allocationQty) || 0),
+        total: roundByGrain(Number(dcRec.allocationQty) || 0, g),
         used: 0,
-        remaining: round3(Number(dcRec.allocationQty) || 0),
+        remaining: roundByGrain(Number(dcRec.allocationQty) || 0, g),
       };
     },
-    [db.dcAllocations, usageIndex]
+    [db.dcAllocations, isKernelSelection, usageIndex]
   );
 
   const addMinistryAllocation = useCallback(
-    (input: Omit<MinistryAllocation, 'id' | 'createdAt'>): ActionResult => {
-      const memo = input.memoNo.trim();
+    (input: Omit<MinistryAllocation, 'id' | 'createdAt'> & { allowDuplicateMemo?: boolean }): ActionResult => {
+      const { allowDuplicateMemo, ...restInput } = input;
+      const memo = restInput.memoNo.trim();
       if (!memo) return { ok: false, error: 'মন্ত্রণালয়ের স্মারক নং দিন।' };
-      if ((Number(input.allocationQty) || 0) <= 0) {
+      if ((Number(restInput.allocationQty) || 0) <= 0) {
         return { ok: false, error: 'বরাদ্দের পরিমাণ ০-এর বেশি হতে হবে।' };
       }
-      const dup = db.ministryAllocations.some(
-        (m) => m.category === input.category && m.memoNo.trim() === memo
+      const dup = !allowDuplicateMemo && db.ministryAllocations.some(
+        (m) => m.category === restInput.category && isSameOrLikelyMemo(m.memoNo, memo)
       );
       if (dup) {
         return { ok: false, error: `স্মারক নং "${memo}" এই খাতে আগেই এন্ট্রি আছে।` };
       }
+      const grainHint =
+        isKernelGrainOrCategory(restInput.category) || isKernelGrainOrCategory(restInput.grain)
+          ? 'কার্নেল'
+          : restInput.grain;
       const row: MinistryAllocation = {
-        ...input,
+        ...restInput,
         memoNo: memo,
-        allocationQty: round3(input.allocationQty),
+        allocationQty: roundByGrain(restInput.allocationQty, grainHint),
         id: uid('min'),
         createdAt: new Date().toISOString(),
       };
@@ -1390,27 +1701,36 @@ export function useAllocationStore() {
   const updateMinistryAllocation = useCallback(
     (
       id: string,
-      patch: Partial<Omit<MinistryAllocation, 'id' | 'createdAt' | 'category'>>
+      patch: Partial<Omit<MinistryAllocation, 'id' | 'createdAt' | 'category'>> & {
+        allowDuplicateMemo?: boolean;
+      }
     ): ActionResult => {
       const existing = db.ministryAllocations.find((m) => m.id === id);
       if (!existing) return { ok: false, error: 'মন্ত্রণালয় বরাদ্দ খুঁজে পাওয়া যায়নি।' };
-      const nextMemo = (patch.memoNo ?? existing.memoNo).trim();
-      const nextQty = round3(patch.allocationQty ?? existing.allocationQty);
+      const { allowDuplicateMemo, ...restPatch } = patch;
+      const grainHint =
+        isKernelGrainOrCategory(existing.category) ||
+        isKernelGrainOrCategory(restPatch.grain ?? existing.grain)
+          ? 'কার্নেল'
+          : existing.grain;
+      const nextMemo = (restPatch.memoNo ?? existing.memoNo).trim();
+      const nextQty = roundByGrain(restPatch.allocationQty ?? existing.allocationQty, grainHint);
       if (!nextMemo) return { ok: false, error: 'মন্ত্রণালয়ের স্মারক নং দিন।' };
       if (nextQty <= 0) return { ok: false, error: 'বরাদ্দের পরিমাণ ০-এর বেশি হতে হবে।' };
       if (
-        nextMemo !== existing.memoNo &&
+        !allowDuplicateMemo &&
+        !isSameOrLikelyMemo(nextMemo, existing.memoNo) &&
         db.ministryAllocations.some(
-          (m) => m.id !== id && m.category === existing.category && m.memoNo.trim() === nextMemo
+          (m) => m.id !== id && m.category === existing.category && isSameOrLikelyMemo(m.memoNo, nextMemo)
         )
       ) {
         return { ok: false, error: `স্মারক নং "${nextMemo}" এই খাতে আগেই আছে।` };
       }
       const usage = getMinistryUsage(existing.category, existing.memoNo);
-      if (nextQty + 0.0005 < usage.used) {
+      if (nextQty + qtyToleranceByGrain(grainHint) < usage.used) {
         return {
           ok: false,
-          error: `ইতিমধ্যে ${toBnDigits(usage.used.toFixed(3))} মে.টন ব্যবহৃত হয়েছে; এর চেয়ে কম পরিমাণ দেওয়া যাবে না।`,
+          error: `ইতিমধ্যে ${formatBnQty(usage.used, grainHint)} মে.টন ব্যবহৃত হয়েছে; এর চেয়ে কম পরিমাণ দেওয়া যাবে না।`,
         };
       }
       const oldMemo = existing.memoNo;
@@ -1422,7 +1742,7 @@ export function useAllocationStore() {
           m.id === id
             ? {
                 ...m,
-                ...patch,
+                ...restPatch,
                 memoNo: nextMemo,
                 allocationQty: nextQty,
               }
@@ -1472,44 +1792,46 @@ export function useAllocationStore() {
 
   const addDCAllocation = useCallback(
     (
-      input: Omit<DCAllocation, 'id' | 'createdAt'>,
+      input: Omit<DCAllocation, 'id' | 'createdAt'> & { allowDuplicateMemo?: boolean },
       attachedProjects?: Array<Omit<ProjectEntry, 'id' | 'category' | 'dcMemo' | 'createdAt'>>
     ): ActionResult => {
-      const mMemo = input.ministryMemo.trim();
-      const dcMemo = input.dcMemo.trim();
-      const qty = round3(input.allocationQty);
-      if (!mMemo || !dcMemo || !input.dcMemoDate || qty <= 0) {
+      const { allowDuplicateMemo, ...restInput } = input;
+      const mMemo = restInput.ministryMemo.trim();
+      const dcMemo = restInput.dcMemo.trim();
+      const kernelHint = isKernelSelection(restInput.category, mMemo) ? 'কার্নেল' : undefined;
+      const qty = roundByGrain(restInput.allocationQty, kernelHint);
+      if (!mMemo || !dcMemo || !restInput.dcMemoDate || qty <= 0) {
         return { ok: false, error: 'মন্ত্রণালয় স্মারক, ডিসি স্মারক, তারিখ ও পরিমাণ সবগুলো পূরণ করুন।' };
       }
-      const dup = db.dcAllocations.some(
-        (d) => d.category === input.category && d.dcMemo.trim() === dcMemo
+      const dup = !allowDuplicateMemo && db.dcAllocations.some(
+        (d) => d.category === restInput.category && isSameOrLikelyMemo(d.dcMemo, dcMemo)
       );
       if (dup) {
         return { ok: false, error: `ডিসি স্মারক "${dcMemo}" এই খাতে আগেই আছে।` };
       }
-      const usage = getMinistryUsage(input.category, mMemo);
-      if (qty > usage.remaining + 0.0005) {
+      const usage = getMinistryUsage(restInput.category, mMemo);
+      if (qty > usage.remaining + qtyToleranceByGrain(kernelHint)) {
         return {
           ok: false,
-          error: `মন্ত্রণালয় অবশিষ্ট ব্যালেন্স (${toBnDigits(usage.remaining.toFixed(3))} মে.টন) এর চেয়ে বেশি ডিসি বরাদ্দ দেওয়া যাবে না।`,
+          error: `মন্ত্রণালয় অবশিষ্ট ব্যালেন্স (${formatBnQty(usage.remaining, kernelHint)} মে.টন) এর চেয়ে বেশি ডিসি বরাদ্দ দেওয়া যাবে না।`,
         };
       }
       const now = new Date().toISOString();
       const dcRow: DCAllocation = {
-        ...input,
+        ...restInput,
         ministryMemo: mMemo,
         dcMemo,
         allocationQty: qty,
-        comment: input.comment?.trim() || undefined,
+        comment: restInput.comment?.trim() || undefined,
         id: uid('dc'),
         createdAt: now,
       };
       const newProjects: ProjectEntry[] = (attachedProjects || []).map((p) => ({
         ...p,
         id: uid('prj'),
-        category: input.category,
+        category: restInput.category,
         dcMemo,
-        allocationQty: round3(p.allocationQty),
+        allocationQty: roundByGrain(p.allocationQty, kernelHint),
         comment: p.comment?.trim() || undefined,
         createdAt: now,
       }));
@@ -1526,46 +1848,51 @@ export function useAllocationStore() {
             : 'ডিসি বরাদ্দ সংরক্ষিত হয়েছে।',
       };
     },
-    [db.dcAllocations, getMinistryUsage]
+    [db.dcAllocations, getMinistryUsage, isKernelSelection]
   );
 
   const updateDCAllocation = useCallback(
     (
       id: string,
-      patch: Partial<Omit<DCAllocation, 'id' | 'createdAt' | 'category'>>
+      patch: Partial<Omit<DCAllocation, 'id' | 'createdAt' | 'category'>> & {
+        allowDuplicateMemo?: boolean;
+      }
     ): ActionResult => {
       const existing = db.dcAllocations.find((d) => d.id === id);
       if (!existing) return { ok: false, error: 'ডিসি বরাদ্দ খুঁজে পাওয়া যায়নি।' };
-      const nextMinMemo = (patch.ministryMemo ?? existing.ministryMemo).trim();
-      const nextDcMemo = (patch.dcMemo ?? existing.dcMemo).trim();
-      const nextDate = (patch.dcMemoDate ?? existing.dcMemoDate).trim();
-      const nextQty = round3(patch.allocationQty ?? existing.allocationQty);
+      const { allowDuplicateMemo, ...restPatch } = patch;
+      const nextMinMemo = (restPatch.ministryMemo ?? existing.ministryMemo).trim();
+      const nextDcMemo = (restPatch.dcMemo ?? existing.dcMemo).trim();
+      const nextDate = (restPatch.dcMemoDate ?? existing.dcMemoDate).trim();
+      const kernelHint = isKernelSelection(existing.category, nextMinMemo) ? 'কার্নেল' : undefined;
+      const nextQty = roundByGrain(restPatch.allocationQty ?? existing.allocationQty, kernelHint);
       if (!nextMinMemo || !nextDcMemo || !nextDate || nextQty <= 0) {
         return { ok: false, error: 'মন্ত্রণালয় স্মারক, ডিসি স্মারক, তারিখ ও পরিমাণ সবগুলো পূরণ করুন।' };
       }
       if (
-        nextDcMemo !== existing.dcMemo &&
+        !allowDuplicateMemo &&
+        !isSameOrLikelyMemo(nextDcMemo, existing.dcMemo) &&
         db.dcAllocations.some(
-          (d) => d.id !== id && d.category === existing.category && d.dcMemo.trim() === nextDcMemo
+          (d) => d.id !== id && d.category === existing.category && isSameOrLikelyMemo(d.dcMemo, nextDcMemo)
         )
       ) {
         return { ok: false, error: `ডিসি স্মারক "${nextDcMemo}" এই খাতে আগেই আছে।` };
       }
       const minUsage = getMinistryUsage(existing.category, nextMinMemo);
       const effectiveRemaining = memosLikelyMatch(nextMinMemo, existing.ministryMemo)
-        ? round3(minUsage.remaining + existing.allocationQty)
+        ? roundByGrain(minUsage.remaining + existing.allocationQty, kernelHint)
         : minUsage.remaining;
-      if (nextQty > effectiveRemaining + 0.0005) {
+      if (nextQty > effectiveRemaining + qtyToleranceByGrain(kernelHint)) {
         return {
           ok: false,
-          error: `মন্ত্রণালয় অবশিষ্ট ব্যালেন্স (${toBnDigits(effectiveRemaining.toFixed(3))} মে.টন) এর চেয়ে বেশি ডিসি বরাদ্দ দেওয়া যাবে না।`,
+          error: `মন্ত্রণালয় অবশিষ্ট ব্যালেন্স (${formatBnQty(effectiveRemaining, kernelHint)} মে.টন) এর চেয়ে বেশি ডিসি বরাদ্দ দেওয়া যাবে না।`,
         };
       }
       const dcUsage = getDCUsage(existing.category, existing.dcMemo);
-      if (nextQty + 0.0005 < dcUsage.used) {
+      if (nextQty + qtyToleranceByGrain(kernelHint) < dcUsage.used) {
         return {
           ok: false,
-          error: `ইতিমধ্যে ${toBnDigits(dcUsage.used.toFixed(3))} মে.টন উপবরাদ্দ হয়েছে; এর চেয়ে কম পরিমাণ দেওয়া যাবে না।`,
+          error: `ইতিমধ্যে ${formatBnQty(dcUsage.used, kernelHint)} মে.টন উপবরাদ্দ হয়েছে; এর চেয়ে কম পরিমাণ দেওয়া যাবে না।`,
         };
       }
       const oldDcMemo = existing.dcMemo;
@@ -1800,16 +2127,20 @@ export function useAllocationStore() {
       if (!validRows.length) {
         return { ok: false, error: 'কোনো প্রাপক বা পরিমাণ ০-এর বেশি নয়।' };
       }
-      const totalRequested = round3(validRows.reduce((s, r) => s + Number(r.allocationQty), 0));
+      const kernelHint = isKernelSelection(category, sourceMemo) ? 'কার্নেল' : undefined;
+      const totalRequested = roundByGrain(
+        validRows.reduce((s, r) => s + Number(r.allocationQty), 0),
+        kernelHint
+      );
       const meta = CATEGORY_BY_NAME[category];
       const upstream = meta.requiresDC
         ? getDCUsage(category, sourceMemo)
         : getMinistryUsage(category, sourceMemo);
 
-      if (totalRequested > upstream.remaining + 0.0005) {
+      if (totalRequested > upstream.remaining + qtyToleranceByGrain(kernelHint)) {
         return {
           ok: false,
-          error: `মোট চাহিদা (${toBnDigits(totalRequested.toFixed(3))} মে.টন) অবশিষ্ট বরাদ্দের (${toBnDigits(upstream.remaining.toFixed(3))} মে.টন) চেয়ে বেশি!`,
+          error: `মোট চাহিদা (${formatBnQty(totalRequested, kernelHint)} মে.টন) অবশিষ্ট বরাদ্দের (${formatBnQty(upstream.remaining, kernelHint)} মে.টন) চেয়ে বেশি!`,
         };
       }
 
@@ -1828,7 +2159,7 @@ export function useAllocationStore() {
           cardCount: Math.round(r.cardCount || 0),
           unusedCards: Math.round(r.unusedCards || 0),
           openingStock: r.openingStock && r.openingStock > 0 ? round3(r.openingStock) : undefined,
-          allocationQty: round3(r.allocationQty),
+          allocationQty: roundByGrain(r.allocationQty, kernelHint),
           totalAmount: round2(r.totalAmount),
           taxAmount: round2(r.taxAmount),
           ...(effComment ? { comment: effComment } : {}),
@@ -1842,10 +2173,10 @@ export function useAllocationStore() {
       }));
       return {
         ok: true,
-        message: `${toBnDigits(created.length)} জন প্রাপকের উপবরাদ্দ (${toBnDigits(totalRequested.toFixed(3))} মে.টন) সংরক্ষিত হয়েছে।`,
+        message: `${toBnDigits(created.length)} জন প্রাপকের উপবরাদ্দ (${formatBnQty(totalRequested, kernelHint)} মে.টন) সংরক্ষিত হয়েছে।`,
       };
     },
-    [getDCUsage, getMinistryUsage]
+    [getDCUsage, getMinistryUsage, isKernelSelection]
   );
 
   const updateDealerSuballocation = useCallback(
@@ -1860,17 +2191,18 @@ export function useAllocationStore() {
     ): ActionResult => {
       const existing = db.dealerSuballocations.find((r) => r.id === id);
       if (!existing) return { ok: false, error: 'উপবরাদ্দ রেকর্ড পাওয়া যায়নি।' };
-      const nextQty = round3(patch.allocationQty ?? existing.allocationQty);
+      const kernelHint = isKernelSelection(existing.category, existing.sourceMemo) ? 'কার্নেল' : undefined;
+      const nextQty = roundByGrain(patch.allocationQty ?? existing.allocationQty, kernelHint);
       if (nextQty <= 0) return { ok: false, error: 'বরাদ্দ পরিমাণ ০-এর বেশি হতে হবে।' };
       const meta = CATEGORY_BY_NAME[existing.category];
       const upstream = meta.requiresDC
         ? getDCUsage(existing.category, existing.sourceMemo)
         : getMinistryUsage(existing.category, existing.sourceMemo);
-      const effectiveRemaining = round3(upstream.remaining + existing.allocationQty);
-      if (nextQty > effectiveRemaining + 0.0005) {
+      const effectiveRemaining = roundByGrain(upstream.remaining + existing.allocationQty, kernelHint);
+      if (nextQty > effectiveRemaining + qtyToleranceByGrain(kernelHint)) {
         return {
           ok: false,
-          error: `অবশিষ্ট বরাদ্দ (${toBnDigits(effectiveRemaining.toFixed(3))} মে.টন) এর চেয়ে বেশি পরিমাণ দেওয়া যাবে না।`,
+          error: `অবশিষ্ট বরাদ্দ (${formatBnQty(effectiveRemaining, kernelHint)} মে.টন) এর চেয়ে বেশি পরিমাণ দেওয়া যাবে না।`,
         };
       }
       const rate = db.rates.find((r) => r.category === existing.category);
@@ -1910,7 +2242,7 @@ export function useAllocationStore() {
       }));
       return { ok: true, message: 'উপবরাদ্দ হালনাগাদ হয়েছে।' };
     },
-    [db.dealerSuballocations, db.rates, getDCUsage, getMinistryUsage]
+    [db.dealerSuballocations, db.rates, getDCUsage, getMinistryUsage, isKernelSelection]
   );
 
   const deleteDealerSuballocation = useCallback((id: string) => {
@@ -1945,16 +2277,20 @@ export function useAllocationStore() {
       if (!validRows.length) {
         return { ok: false, error: 'কোনো বরাদ্দ পরিমাণ ০-এর বেশি নয়।' };
       }
-      const totalReq = round3(validRows.reduce((s, r) => s + Number(r.allocationQty), 0));
+      const kernelHint = isKernelSelection(category, sourceMemo) ? 'কার্নেল' : undefined;
+      const totalReq = roundByGrain(
+        validRows.reduce((s, r) => s + Number(r.allocationQty), 0),
+        kernelHint
+      );
       const meta = CATEGORY_BY_NAME[category];
       const upstream = meta.requiresDC
         ? getDCUsage(category, sourceMemo)
         : getMinistryUsage(category, sourceMemo);
 
-      if (totalReq > upstream.remaining + 0.0005) {
+      if (totalReq > upstream.remaining + qtyToleranceByGrain(kernelHint)) {
         return {
           ok: false,
-          error: `মোট উপবরাদ্দ (${toBnDigits(totalReq.toFixed(3))} মে.টন) অবশিষ্ট বরাদ্দের (${toBnDigits(upstream.remaining.toFixed(3))} মে.টন) চেয়ে বেশি!`,
+          error: `মোট উপবরাদ্দ (${formatBnQty(totalReq, kernelHint)} মে.টন) অবশিষ্ট বরাদ্দের (${formatBnQty(upstream.remaining, kernelHint)} মে.টন) চেয়ে বেশি!`,
         };
       }
 
@@ -1977,7 +2313,7 @@ export function useAllocationStore() {
           recipientName: r.recipientName,
           projectNo: r.projectNo,
           projectName: r.projectName,
-          allocationQty: round3(r.allocationQty),
+          allocationQty: roundByGrain(r.allocationQty, kernelHint),
           ...(effComment ? { comment: effComment } : {}),
           ...(scannedLetterId ? { scannedLetterId } : {}),
           createdAt: now,
@@ -1989,10 +2325,10 @@ export function useAllocationStore() {
       }));
       return {
         ok: true,
-        message: `${toBnDigits(created.length)} টি ইউএনও উপবরাদ্দ (${toBnDigits(totalReq.toFixed(3))} মে.টন) সংরক্ষিত হয়েছে।`,
+        message: `${toBnDigits(created.length)} টি ইউএনও উপবরাদ্দ (${formatBnQty(totalReq, kernelHint)} মে.টন) সংরক্ষিত হয়েছে।`,
       };
     },
-    [db.dcAllocations, getDCUsage, getMinistryUsage]
+    [db.dcAllocations, getDCUsage, getMinistryUsage, isKernelSelection]
   );
 
   const updateUNOSuballocation = useCallback(
@@ -2007,18 +2343,19 @@ export function useAllocationStore() {
     ): ActionResult => {
       const existing = db.unoSuballocations.find((u) => u.id === id);
       if (!existing) return { ok: false, error: 'উপবরাদ্দ রেকর্ড পাওয়া যায়নি।' };
-      const nextQty = round3(patch.allocationQty ?? existing.allocationQty);
-      if (nextQty <= 0) return { ok: false, error: 'বরাদ্দ পরিমাণ ০-এর বেশি হতে হবে।' };
       const meta = CATEGORY_BY_NAME[existing.category];
       const sourceMemo = meta.requiresDC ? existing.dcMemo : existing.ministryMemo;
+      const kernelHint = isKernelSelection(existing.category, sourceMemo) ? 'কার্নেল' : undefined;
+      const nextQty = roundByGrain(patch.allocationQty ?? existing.allocationQty, kernelHint);
+      if (nextQty <= 0) return { ok: false, error: 'বরাদ্দ পরিমাণ ০-এর বেশি হতে হবে।' };
       const upstream = meta.requiresDC
         ? getDCUsage(existing.category, sourceMemo)
         : getMinistryUsage(existing.category, sourceMemo);
-      const effectiveRemaining = round3(upstream.remaining + existing.allocationQty);
-      if (nextQty > effectiveRemaining + 0.0005) {
+      const effectiveRemaining = roundByGrain(upstream.remaining + existing.allocationQty, kernelHint);
+      if (nextQty > effectiveRemaining + qtyToleranceByGrain(kernelHint)) {
         return {
           ok: false,
-          error: `অবশিষ্ট বরাদ্দ (${toBnDigits(effectiveRemaining.toFixed(3))} মে.টন) এর চেয়ে বেশি পরিমাণ দেওয়া যাবে না।`,
+          error: `অবশিষ্ট বরাদ্দ (${formatBnQty(effectiveRemaining, kernelHint)} মে.টন) এর চেয়ে বেশি পরিমাণ দেওয়া যাবে না।`,
         };
       }
       const nextUnoMemo = (patch.unoMemo ?? existing.unoMemo).trim() || existing.unoMemo;
@@ -2884,6 +3221,10 @@ export function useAllocationStore() {
         );
         const resolvedLsd =
           it.lsdName?.trim() || resolveDefaultLsdForGrain(matchedMin?.grain, it.category);
+        const grainHint =
+          isKernelGrainOrCategory(it.category) || isKernelGrainOrCategory(matchedMin?.grain)
+            ? 'কার্নেল'
+            : matchedMin?.grain;
 
         return {
           id: uid('do'),
@@ -2894,7 +3235,7 @@ export function useAllocationStore() {
           unionName: it.unionName,
           recipientName: it.recipientName,
           salesCenter: it.salesCenter,
-          allocationQty: round3(it.allocationQty),
+          allocationQty: roundByGrain(it.allocationQty, grainHint),
           ministryMemo: it.ministryMemo,
           dcMemo: it.dcMemo,
           unoMemo: it.unoMemo,
@@ -2937,7 +3278,10 @@ export function useAllocationStore() {
       if (!existing) return { ok: false, error: 'ডিও রেকর্ড পাওয়া যায়নি।' };
       const nextDoNo = (patch.doNo ?? existing.doNo).trim();
       const nextDate = (patch.issueDate ?? existing.issueDate).trim();
-      const nextQty = round3(patch.allocationQty ?? existing.allocationQty);
+      const kernelHint = isKernelSelection(existing.category, existing.ministryMemo || existing.dcMemo)
+        ? 'কার্নেল'
+        : undefined;
+      const nextQty = roundByGrain(patch.allocationQty ?? existing.allocationQty, kernelHint);
       const nextDoKey = normDoNo(nextDoNo);
       if (!nextDoKey || !nextDate) {
         return { ok: false, error: 'ডিও নং এবং তারিখ পূরণ করুন।' };
@@ -4529,8 +4873,8 @@ export function useAllocationStore() {
             fy: cleanFy,
             code: cleanCode,
             date: normalizeAccountsDateStr(r.date),
-            allot: Number(r.allot) || 0,
-            billAmt: Number(r.billAmt) || 0,
+            allot: k2(accNum(r.allot)),
+            billAmt: Math.max(0, k2(accNum(r.billAmt))),
           }))
       );
 
@@ -4563,12 +4907,12 @@ export function useAllocationStore() {
       const cleanCode = bnToEnDigits(bill.code).trim();
       const cleanItems = (bill.items || []).map((i) => ({
         desc: String(i.desc || ''),
-        amt: Number(i.amt) || 0,
+        amt: k2(accNum(i.amt)),
       }));
       const cleanDeds = (bill.deds || []).map((d) => ({
         code: bnToEnDigits(d.code || '').trim(),
         name: String(d.name || ''),
-        amt: Number(d.amt) || 0,
+        amt: k2(accNum(d.amt)),
         manual: Boolean(d.manual),
       }));
       const tokenDate = normalizeAccountsDateStr(bill.tokenDate);
@@ -4651,10 +4995,10 @@ export function useAllocationStore() {
         code: cleanCode,
         tokenDate,
         voucherDate,
-        prev: Number(bill.prev) || 0,
-        extra: Number(bill.extra) || 0,
-        reduce: Number(bill.reduce) || 0,
-        purta: Number(bill.purta) || 0,
+        prev: k2(accNum(bill.prev)),
+        extra: k2(accNum(bill.extra)),
+        reduce: k2(accNum(bill.reduce)),
+        purta: k2(accNum(bill.purta)),
         items: cleanItems,
         deds: cleanDeds,
         ...(bill.billKind ? { billKind: bill.billKind } : {}),
@@ -4679,6 +5023,9 @@ export function useAllocationStore() {
         ...preliminaryBill,
         code: effectiveCode,
         ...(isSalaryBill ? { billKind: 'salary' as const } : {}),
+        ...(isSalaryBill && cleanEmpEntries && cleanEmpEntries.length > 0
+          ? { entriesLocked: true }
+          : {}),
       };
       const baseVoucherLabel = savedBill.voucher
         ? `${savedBill.voucher}${savedBill.voucherDate ? ` তাং-${savedBill.voucherDate}` : ''}`
@@ -4998,9 +5345,9 @@ export function useAllocationStore() {
           ...r,
           id: r.id || uid('sal'),
           fy: cleanFy,
-          monthly: Number(r.monthly) || 0,
-          annual: Number(r.annual) || 0,
-          c: Array.from({ length: 16 }, (_, j) => Number(r.c?.[j]) || 0),
+          monthly: k2(accNum(r.monthly)),
+          annual: k2(accNum(r.annual)),
+          c: Array.from({ length: 16 }, (_, j) => k2(accNum(r.c?.[j]))),
         }));
       setDb((prev) => {
         const acc = ensureAccountsData(prev.accounts, prev.officer);
@@ -5025,28 +5372,34 @@ export function useAllocationStore() {
       }
       const cleanFy = bnToEnDigits(entry.fy).trim();
       const entryId = entry.id || uid('pm');
-      const cleaned: AccountsPayMasterEntry = {
+      const nowIso = new Date().toISOString();
+      const baseCleaned: Omit<AccountsPayMasterEntry, 'createdAt' | 'updatedAt'> = {
         ...entry,
         id: entryId,
         fy: cleanFy,
         name: entry.name.trim(),
         deduction: Math.max(0, k2(accNum(entry.deduction))),
         items: (entry.items || [])
-          .filter((x) => x.code && Number(x.amt) > 0)
+          .filter((x) => x.code && accNum(x.amt) > 0)
           .map((x) => ({
             code: bnToEnDigits(x.code).trim(),
             name: x.name || '',
-            amt: Number(x.amt) || 0,
+            amt: k2(accNum(x.amt)),
           })),
       };
       setDb((prev) => {
         const acc = ensureAccountsData(prev.accounts, prev.officer);
-        const exists = acc.payMaster.some((p) => p.id === entryId);
+        const existing = acc.payMaster.find((p) => p.id === entryId);
+        const cleaned: AccountsPayMasterEntry = {
+          ...baseCleaned,
+          createdAt: entry.createdAt || existing?.createdAt || nowIso,
+          updatedAt: nowIso,
+        };
         return {
           ...prev,
           accounts: {
             ...acc,
-            payMaster: exists
+            payMaster: existing
               ? acc.payMaster.map((p) => (p.id === entryId ? cleaned : p))
               : [...acc.payMaster, cleaned],
           },
@@ -5075,14 +5428,14 @@ export function useAllocationStore() {
     (fy: string, entries: AccountsKhaEntry[]): ActionResult => {
       const cleanFy = bnToEnDigits(fy).trim();
       const cleaned = entries
-        .filter((e) => Number(e.arrears) > 0 || Number(e.demand) > 0 || e.remark.trim())
+        .filter((e) => accNum(e.arrears) > 0 || accNum(e.demand) > 0 || e.remark.trim())
         .map((e) => ({
           ...e,
           id: e.id || `${cleanFy}::${e.code}`,
           fy: cleanFy,
           code: bnToEnDigits(e.code).trim(),
-          arrears: Number(e.arrears) || 0,
-          demand: Number(e.demand) || 0,
+          arrears: k2(accNum(e.arrears)),
+          demand: k2(accNum(e.demand)),
         }));
       setDb((prev) => {
         const acc = ensureAccountsData(prev.accounts, prev.officer);
@@ -5108,20 +5461,20 @@ export function useAllocationStore() {
       id,
       fy: cleanFy,
       rows: (monthEntry.rows || [])
-        .filter((r) => r.manualV2 === true || Number(r.cur) > 0 || r.note.trim())
+        .filter((r) => r.manualV2 === true || accNum(r.cur) > 0 || r.note.trim())
         .map((r) => ({
           code: bnToEnDigits(r.code).trim(),
           name: r.name || '',
-          cur: Number(r.cur) || 0,
+          cur: k2(accNum(r.cur)),
           note: r.note || '',
           ...(r.manualV2 === true
-            ? { manualV2: true, manualDelta: k2(Number(r.manualDelta) || 0) }
+            ? { manualV2: true, manualDelta: k2(accNum(r.manualDelta)) }
             : {}),
         })),
       approved: (monthEntry.approved || []).map((a) => ({
         id: String(a.id),
         code: bnToEnDigits(a.code).trim(),
-        amt: Number(a.amt) || 0,
+        amt: k2(accNum(a.amt)),
       })),
     };
     setDb((prev) => {
@@ -5489,6 +5842,139 @@ export function useAllocationStore() {
     [recordAutoSnapshot]
   );
 
+  const fetchRemoteSheetSnapshot = useCallback(
+    async (
+      targetId: string,
+      challanTargetId: string,
+      challanGasUrl: string,
+      mainGasUrl: string,
+      token: string | null,
+      curDb: AllocationDatabase,
+      fallbackTitle: string
+    ): Promise<{
+      db: AllocationDatabase;
+      mainTitle: string;
+      tabsCount: number;
+      resolvedSheetId: string;
+      challanTitle: string;
+      challanSyncedCount: number;
+    }> => {
+      let nextDb = curDb;
+      let mainTitle = fallbackTitle;
+      let tabsCount = 0;
+      let resolvedSheetId = targetId;
+
+      if (targetId || mainGasUrl) {
+        let res: {
+          db: AllocationDatabase;
+          title: string;
+          tabsFound: string[];
+          matchedTabNames: string[];
+          spreadsheetId?: string;
+        };
+        if (token && targetId) {
+          try {
+            res = await fetchAllocationFromOAuthSheet(token, targetId, curDb);
+          } catch (oauthErr) {
+            if (oauthErr instanceof GoogleAuthExpiredError) {
+              clearGoogleAccessToken();
+              setGoogleAccessToken(null);
+              tokenRef.current = null;
+            }
+            try {
+              if (mainGasUrl) {
+                res = await fetchAllocationFromAppsScript(mainGasUrl, targetId, curDb);
+              } else {
+                res = await fetchAllocationFromPublicSheet(targetId, curDb);
+              }
+            } catch (secondErr) {
+              if (DEFAULT_ALLOCATION_APPS_SCRIPT_URL && mainGasUrl !== DEFAULT_ALLOCATION_APPS_SCRIPT_URL) {
+                try {
+                  res = await fetchAllocationFromAppsScript(
+                    DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
+                    targetId,
+                    curDb
+                  );
+                } catch {
+                  throw secondErr || oauthErr;
+                }
+              } else {
+                throw secondErr || oauthErr;
+              }
+            }
+          }
+        } else if (targetId) {
+          try {
+            res = await fetchAllocationFromPublicSheet(targetId, curDb);
+          } catch (pubErr) {
+            if (mainGasUrl) {
+              try {
+                res = await fetchAllocationFromAppsScript(mainGasUrl, targetId, curDb);
+              } catch {
+                throw pubErr;
+              }
+            } else if (DEFAULT_ALLOCATION_APPS_SCRIPT_URL) {
+              try {
+                res = await fetchAllocationFromAppsScript(
+                  DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
+                  targetId,
+                  curDb
+                );
+              } catch {
+                throw pubErr;
+              }
+            } else {
+              throw pubErr;
+            }
+          }
+        } else {
+          res = await fetchAllocationFromAppsScript(mainGasUrl, '', curDb);
+        }
+        nextDb = res.db;
+        mainTitle = res.title;
+        tabsCount = res.matchedTabNames.length || res.tabsFound.length;
+        if (!resolvedSheetId && res.spreadsheetId) {
+          resolvedSheetId = extractSpreadsheetId(res.spreadsheetId);
+        }
+      }
+
+      let challanTitle = '';
+      let challanSyncedCount = 0;
+
+      if (challanTargetId) {
+        const extChallan = await fetchExternalChallansFromSheet(
+          challanTargetId,
+          token,
+          challanGasUrl || mainGasUrl || DEFAULT_ALLOCATION_APPS_SCRIPT_URL
+        );
+        challanTitle = extChallan.title || challanTitle;
+        if (extChallan.challans.length > 0) {
+          const dedupedExt = deduplicateChallanRecords(extChallan.challans);
+          challanSyncedCount = dedupedExt.length;
+          nextDb = { ...nextDb, challans: dedupedExt };
+        }
+      } else if (challanGasUrl) {
+        const extGas = await fetchExternalChallansFromAppsScript(challanGasUrl);
+        challanTitle = 'চালান ওয়েব অ্যাপ';
+        if (extGas.challans.length > 0) {
+          const dedupedGas = deduplicateChallanRecords(extGas.challans);
+          challanSyncedCount = dedupedGas.length;
+          nextDb = { ...nextDb, challans: dedupedGas };
+        }
+      }
+
+      return {
+        db: nextDb,
+        mainTitle,
+        tabsCount,
+        resolvedSheetId,
+        challanTitle,
+        challanSyncedCount,
+      };
+    },
+    []
+  );
+
   const syncFromGoogleSheet = useCallback(
     async (
       rawIdOrUrl?: string,
@@ -5515,139 +6001,54 @@ export function useAllocationStore() {
       recordAutoSnapshot(curDb, 'Google Sheet সিঙ্ক (Pull)-এর আগে');
       try {
         const token = tokenOverride ?? tokenRef.current ?? getGoogleAccessToken();
-        let nextDb = curDb;
-        let mainTitle = cfg.spreadsheetName;
-        let tabsCount = 0;
-        let resolvedSheetId = targetId;
-
-        if (targetId || mainGasUrl) {
-          let res: {
-            db: AllocationDatabase;
-            title: string;
-            tabsFound: string[];
-            matchedTabNames: string[];
-            spreadsheetId?: string;
-          };
-          if (token && targetId) {
-            try {
-              res = await fetchAllocationFromOAuthSheet(token, targetId, curDb);
-            } catch (oauthErr) {
-              if (oauthErr instanceof GoogleAuthExpiredError) {
-                clearGoogleAccessToken();
-                setGoogleAccessToken(null);
-                tokenRef.current = null;
-              }
-              try {
-                if (mainGasUrl) {
-                  res = await fetchAllocationFromAppsScript(mainGasUrl, targetId, curDb);
-                } else {
-                  res = await fetchAllocationFromPublicSheet(targetId, curDb);
-                }
-              } catch (secondErr) {
-                if (DEFAULT_ALLOCATION_APPS_SCRIPT_URL && mainGasUrl !== DEFAULT_ALLOCATION_APPS_SCRIPT_URL) {
-                  try {
-                    res = await fetchAllocationFromAppsScript(
-                      DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
-                      targetId,
-                      curDb
-                    );
-                  } catch {
-                    throw secondErr || oauthErr;
-                  }
-                } else {
-                  throw secondErr || oauthErr;
-                }
-              }
-            }
-          } else if (targetId) {
-            try {
-              res = await fetchAllocationFromPublicSheet(targetId, curDb);
-            } catch (pubErr) {
-              if (mainGasUrl) {
-                try {
-                  res = await fetchAllocationFromAppsScript(mainGasUrl, targetId, curDb);
-                } catch {
-                  throw pubErr;
-                }
-              } else if (DEFAULT_ALLOCATION_APPS_SCRIPT_URL) {
-                try {
-                  res = await fetchAllocationFromAppsScript(
-                    DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
-                    targetId,
-                    curDb
-                  );
-                } catch {
-                  throw pubErr;
-                }
-              } else {
-                throw pubErr;
-              }
-            }
-          } else {
-            res = await fetchAllocationFromAppsScript(mainGasUrl, '', curDb);
-          }
-          nextDb = res.db;
-          mainTitle = res.title;
-          tabsCount = res.matchedTabNames.length || res.tabsFound.length;
-          if (!resolvedSheetId && res.spreadsheetId) {
-            resolvedSheetId = extractSpreadsheetId(res.spreadsheetId);
-          }
-        }
-
-        let challanTitle = cfg.challanSpreadsheetName || '';
-        let challanSyncedCount = 0;
-
-        if (challanTargetId) {
-          const extChallan = await fetchExternalChallansFromSheet(
-            challanTargetId,
-            token,
-            challanGasUrl || mainGasUrl || DEFAULT_ALLOCATION_APPS_SCRIPT_URL
-          );
-          challanTitle = extChallan.title || challanTitle;
-          if (extChallan.challans.length > 0) {
-            const dedupedExt = deduplicateChallanRecords(extChallan.challans);
-            challanSyncedCount = dedupedExt.length;
-            nextDb = { ...nextDb, challans: dedupedExt };
-          }
-        } else if (challanGasUrl) {
-          const extGas = await fetchExternalChallansFromAppsScript(challanGasUrl);
-          challanTitle = 'চালান ওয়েব অ্যাপ';
-          if (extGas.challans.length > 0) {
-            const dedupedGas = deduplicateChallanRecords(extGas.challans);
-            challanSyncedCount = dedupedGas.length;
-            nextDb = { ...nextDb, challans: dedupedGas };
-          }
-        }
-
-        // Preserve unsynced local records (LSD বিতরণ, খামাল, খালি বস্তা, চালান, ডিও, বরাদ্দ, অর্থ ইত্যাদি)
-        const hasNewerLocalLsd = (curDb.lsdDeliveries || []).some(
-          (d) => !cfg.lastSyncAt || (d.createdAt && d.createdAt > cfg.lastSyncAt)
+        const remote = await fetchRemoteSheetSnapshot(
+          targetId,
+          challanTargetId,
+          challanGasUrl,
+          mainGasUrl,
+          token,
+          curDb,
+          cfg.spreadsheetName
         );
-        const hadUnsyncedLocal =
-          loadPendingPushFlag() ||
-          localRevisionRef.current > syncedRevisionRef.current ||
-          !cfg.lastSyncAt ||
-          cfg.lastSyncStatus === 'error' ||
-          hasNewerLocalLsd ||
-          JSON.stringify(curDb) !== lastSyncedDbJsonRef.current;
+        let nextDb = remote.db;
+        const { mainTitle, tabsCount, resolvedSheetId, challanSyncedCount } = remote;
+        const challanTitle = remote.challanTitle || cfg.challanSpreadsheetName || '';
 
-        let preservedLocalCount = 0;
-        if (
-          hadUnsyncedLocal &&
-          hasDatabaseContent(curDb)
-        ) {
-          const mergeRes = mergeAllocationDatabasesPreserveLocal(curDb, nextDb, {
-            deletedChallanKeys: deletedChallanKeysRef.current,
-            preferLocal: true,
-          });
+        // Preserve genuinely unsynced local edits while NEVER erasing direct entries/edits made in Google Sheets
+        const hasNewerLocalLsd = (curDb.lsdDeliveries || []).some(
+          (d) => Boolean(cfg.lastSyncAt) && Boolean(d.createdAt) && d.createdAt > (cfg.lastSyncAt || '')
+        );
+        const isDirtyByFlagOrRev =
+          loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current;
+        const isDirtyByJson =
+          lastSyncedDbJsonRef.current !== '' &&
+          JSON.stringify(curDb) !== lastSyncedDbJsonRef.current;
+        const hadUnsyncedLocal =
+          isDirtyByFlagOrRev ||
+          hasNewerLocalLsd ||
+          isDirtyByJson ||
+          (!cfg.lastSyncAt && hasDatabaseContent(curDb));
+
+        let needsPushBack = false;
+        if (hadUnsyncedLocal && hasDatabaseContent(curDb)) {
+          const mergeRes = mergeAllocationDatabasesThreeWay(
+            curDb,
+            nextDb,
+            baselineMapRef.current,
+            {
+              deletedChallanKeys: deletedChallanKeysRef.current,
+              respectLocalDeletions: isDirtyByFlagOrRev,
+              preferRemoteOnBothModified: false,
+            }
+          );
           nextDb = mergeRes.merged;
-          preservedLocalCount = mergeRes.preservedCount;
+          needsPushBack = mergeRes.needsPushBack;
         } else if (
           !hasPopulatedAccountsData(nextDb.accounts) &&
           hasPopulatedAccountsData(curDb.accounts)
         ) {
           nextDb = { ...nextDb, accounts: curDb.accounts };
-          preservedLocalCount = 1;
+          needsPushBack = true;
         }
 
         if (nextDb.accounts) {
@@ -5657,7 +6058,7 @@ export function useAllocationStore() {
           );
           if (pullRepairRes.recoveredOrRepairedCount > 0) {
             nextDb = { ...nextDb, accounts: pullRepairRes.accounts };
-            preservedLocalCount += pullRepairRes.recoveredOrRepairedCount;
+            needsPushBack = true;
           }
         }
 
@@ -5666,7 +6067,12 @@ export function useAllocationStore() {
           challans: applyManualChallanLocks(nextDb.challans),
         };
         nextDb = reconcileChallansAndDOs(nextDb);
-        if (preservedLocalCount > 0) {
+
+        const nextBaseline = buildSyncBaselineMap(nextDb);
+        baselineMapRef.current = nextBaseline;
+        saveSyncedBaselineMap(nextBaseline);
+
+        if (needsPushBack) {
           touchedMainChallansRef.current = true;
           setDb(nextDb);
           lastSyncedDbJsonRef.current = '';
@@ -5737,14 +6143,15 @@ export function useAllocationStore() {
         setIsSyncingSheets(false);
       }
     },
-    [recordAutoSnapshot]
+    [fetchRemoteSheetSnapshot, recordAutoSnapshot, setDb, snapshots]
   );
 
   const pushToGoogleSheet = useCallback(
     async (
       overrideGasUrl?: string,
       overrideSheetId?: string,
-      tokenOverride?: string | null
+      tokenOverride?: string | null,
+      opts?: { skipPrePull?: boolean }
     ): Promise<ActionResult> => {
       const cfg = sheetsConfigRef.current;
       const targetId = extractSpreadsheetId(overrideSheetId ?? cfg.spreadsheetId);
@@ -5771,7 +6178,7 @@ export function useAllocationStore() {
         };
       }
 
-      const curDb = dbRef.current;
+      let curDb = dbRef.current;
       if (!hasDatabaseContent(curDb) && !hadNonEmptyDbRef.current) {
         return {
           ok: false,
@@ -5802,25 +6209,68 @@ export function useAllocationStore() {
         };
       }
 
-      const writeOpts = {
-        skipChallansTab: false,
-        allowEmptyOverwrite: hadNonEmptyDbRef.current,
-        deletedChallanKeys: Array.from(deletedChallanKeysRef.current),
-      };
       recordAutoSnapshot(curDb, 'Google Sheet-এ সেভ (Push)-এর আগে');
-      const snapshotJson = JSON.stringify(curDb);
-      const pushStartRevision = localRevisionRef.current;
       isPushingRef.current = true;
       setIsSyncingSheets(true);
       let pushSucceeded = false;
       try {
+        // Pre-pull & merge remote Sheet rows/edits BEFORE writing so direct entries saved in Google Sheet are never erased
+        if (!opts?.skipPrePull && (targetId || gasUrl)) {
+          try {
+            const remote = await fetchRemoteSheetSnapshot(
+              targetId,
+              '',
+              '',
+              gasUrl,
+              token,
+              curDb,
+              cfg.spreadsheetName
+            );
+            if (hasDatabaseContent(remote.db)) {
+              const preMerge = mergeAllocationDatabasesThreeWay(
+                curDb,
+                remote.db,
+                baselineMapRef.current,
+                {
+                  deletedChallanKeys: deletedChallanKeysRef.current,
+                  respectLocalDeletions: true,
+                  preferRemoteOnBothModified: false,
+                }
+              );
+              if (preMerge.importedFromRemoteCount > 0) {
+                curDb = reconcileChallansAndDOs({
+                  ...preMerge.merged,
+                  challans: applyManualChallanLocks(preMerge.merged.challans),
+                });
+                setDb(curDb, { skipBump: true });
+              }
+            }
+          } catch (preErr) {
+            if (preErr instanceof GoogleAuthExpiredError) {
+              clearGoogleAccessToken();
+              setGoogleAccessToken(null);
+              tokenRef.current = null;
+            }
+            // Non-fatal if sheet is brand new or public read is unavailable; write protections still guard challans/empty sheets
+          }
+        }
+
+        const snapshotJson = JSON.stringify(curDb);
+        const pushStartRevision = localRevisionRef.current;
+        const writeOpts = {
+          skipChallansTab: false,
+          allowEmptyOverwrite: hadNonEmptyDbRef.current,
+          deletedChallanKeys: Array.from(deletedChallanKeysRef.current),
+        };
+
         let tabsUpdated = 0;
         let modeLabel = 'Google OAuth';
+        const activeToken = tokenRef.current ?? token;
 
-        if (token && targetId) {
+        if (activeToken && targetId) {
           try {
             const res = await writeAllocationDatabaseToOAuthSheet(
-              token,
+              activeToken,
               targetId,
               curDb,
               writeOpts
@@ -5860,6 +6310,10 @@ export function useAllocationStore() {
         syncedRevisionRef.current = Math.max(syncedRevisionRef.current, pushStartRevision);
         saveSyncedRevision(syncedRevisionRef.current);
         lastSyncedDbJsonRef.current = snapshotJson;
+
+        const pushedBaseline = buildSyncBaselineMap(curDb);
+        baselineMapRef.current = pushedBaseline;
+        saveSyncedBaselineMap(pushedBaseline);
 
         const hasMidFlightEdits =
           localRevisionRef.current > pushStartRevision ||
@@ -5940,7 +6394,7 @@ export function useAllocationStore() {
         }
       }
     },
-    [recordAutoSnapshot]
+    [fetchRemoteSheetSnapshot, recordAutoSnapshot, setDb]
   );
 
   const buildWriteConfirmRequest = useCallback(
@@ -6268,8 +6722,23 @@ export function useAllocationStore() {
         return;
       }
 
-      // If unsynced offline edits exist, push them FIRST so remote pulls never overwrite offline changes.
+      // If unsynced offline edits exist, pull & merge remote safely (preferring local edits) BEFORE pushing so Web & APK stay in parity.
       if (hasDirtyOffline) {
+        if (
+          cfg.autoSync !== false &&
+          (cfg.spreadsheetId ||
+            cfg.appsScriptUrl ||
+            cfg.challanSpreadsheetId ||
+            cfg.challanAppsScriptUrl)
+        ) {
+          await syncFromGoogleSheet(
+            cfg.spreadsheetId,
+            cfg.challanSpreadsheetId,
+            cfg.challanAppsScriptUrl,
+            undefined,
+            cfg.appsScriptUrl
+          );
+        }
         const targetId = extractSpreadsheetId(cfg.spreadsheetId);
         const gasUrl = String(cfg.appsScriptUrl || '').trim();
         const token = tokenRef.current ?? getGoogleAccessToken();
@@ -6736,6 +7205,830 @@ export function useAllocationStore() {
     );
   }, [recordAutoSnapshot, setDb]);
 
+  const applyApprovedSubmissionsBatch = useCallback(
+    async (
+      submissions: PendingEntrySubmission[]
+    ): Promise<{
+      ok: boolean;
+      appliedIds: string[];
+      failed: Array<{ id: string; title: string; error: string }>;
+      message: string;
+    }> => {
+      if (!submissions || submissions.length === 0) {
+        return { ok: false, appliedIds: [], failed: [], message: 'কোনো এন্ট্রি নির্বাচিত নেই।' };
+      }
+
+      const stageOrder: Record<PendingEntrySubmission['entryKind'], number> = {
+        ministry: 1,
+        dc: 2,
+        uno: 3,
+        ucf: 4,
+        challan: 5,
+        do: 6,
+        lsd_khamar: 7,
+        lsd_delivery: 8,
+        lsd_shortfall: 9,
+        lsd_empty_bag: 10,
+        acc_allot: 11,
+        acc_bill: 12,
+        acc_salary: 13,
+      };
+      const ordered = [...submissions].sort(
+        (a, b) => (stageOrder[a.entryKind] || 99) - (stageOrder[b.entryKind] || 99)
+      );
+
+      let working: AllocationDatabase = {
+        ...dbRef.current,
+        ministryAllocations: [...dbRef.current.ministryAllocations],
+        dcAllocations: [...dbRef.current.dcAllocations],
+        projects: [...dbRef.current.projects],
+        unoSuballocations: [...dbRef.current.unoSuballocations],
+        dealerSuballocations: [...dbRef.current.dealerSuballocations],
+        challans: [...dbRef.current.challans],
+        doIssues: [...dbRef.current.doIssues],
+        lsdKhamars: [...(dbRef.current.lsdKhamars || [])],
+        lsdDeliveries: [...(dbRef.current.lsdDeliveries || [])],
+        lsdEmptyBags: [...(dbRef.current.lsdEmptyBags || [])],
+      };
+
+      const toLongAccountsFy = (rawFy: string | undefined, fallbackFy: string): string => {
+        const clean = bnToEnDigits(rawFy || '').trim();
+        if (/^\d{4}-\d{4}$/.test(clean)) return clean;
+        const mShort = clean.match(/^(\d{4})-(\d{2})$/);
+        if (mShort) {
+          const y1 = Number(mShort[1]);
+          return `${y1}-${y1 + 1}`;
+        }
+        return bnToEnDigits(fallbackFy || '').trim() || '2026-2027';
+      };
+
+      const computeWorkingMinRemaining = (cat: AllocationCategory, memoNo: string): number => {
+        const normM = normMemoNo(memoNo);
+        const minRec =
+          working.ministryAllocations.find((m) => m.category === cat && normMemoNo(m.memoNo) === normM) ||
+          working.ministryAllocations.find((m) => m.category === cat && memosLikelyMatch(m.memoNo, memoNo));
+        if (!minRec) return 0;
+        const meta = CATEGORY_BY_NAME[cat];
+        const gHint = cat === 'কার্নেল' || minRec.grain === 'কার্নেল' ? 'কার্নেল' : undefined;
+        let used = 0;
+        if (meta?.requiresDC) {
+          used = working.dcAllocations
+            .filter((d) => d.category === cat && memosLikelyMatch(d.ministryMemo, minRec.memoNo))
+            .reduce((s, d) => s + (Number(d.allocationQty) || 0), 0);
+        } else if (meta?.flowType === 'vwb') {
+          used = working.unoSuballocations
+            .filter((u) => u.category === cat && memosLikelyMatch(u.ministryMemo || u.dcMemo, minRec.memoNo))
+            .reduce((s, u) => s + (Number(u.allocationQty) || 0), 0);
+        } else {
+          used = working.dealerSuballocations
+            .filter((d) => d.category === cat && memosLikelyMatch(d.sourceMemo, minRec.memoNo))
+            .reduce((s, d) => s + (Number(d.allocationQty) || 0), 0);
+        }
+        return Math.max(0, roundByGrain((Number(minRec.allocationQty) || 0) - used, gHint));
+      };
+
+      const computeWorkingDcRemaining = (cat: AllocationCategory, dcMemo: string): number => {
+        const normD = normMemoNo(dcMemo);
+        const dcRec =
+          working.dcAllocations.find((d) => d.category === cat && normMemoNo(d.dcMemo) === normD) ||
+          working.dcAllocations.find((d) => d.category === cat && memosLikelyMatch(d.dcMemo, dcMemo));
+        if (!dcRec) return 0;
+        const meta = CATEGORY_BY_NAME[cat];
+        const gHint = cat === 'কার্নেল' ? 'কার্নেল' : undefined;
+        const used =
+          meta?.flowType === 'dealer_oms' || meta?.flowType === 'dealer_food' || meta?.flowType === 'ep'
+            ? working.dealerSuballocations
+                .filter((s) => s.category === cat && memosLikelyMatch(s.sourceMemo, dcRec.dcMemo))
+                .reduce((sum, s) => sum + (Number(s.allocationQty) || 0), 0)
+            : working.unoSuballocations
+                .filter((u) => u.category === cat && memosLikelyMatch(u.dcMemo, dcRec.dcMemo))
+                .reduce((sum, u) => sum + (Number(u.allocationQty) || 0), 0);
+        return Math.max(0, roundByGrain((Number(dcRec.allocationQty) || 0) - used, gHint));
+      };
+
+      const appliedIds: string[] = [];
+      const failed: Array<{ id: string; title: string; error: string }> = [];
+      const pendingScannedLetters: Array<{
+        id: string;
+        stage: ScannedLetterStage;
+        category: string;
+        memoNo: string;
+        memoDate: string;
+        pages: PendingEntrySubmission['scannedPages'];
+      }> = [];
+
+      const nowIso = new Date().toISOString();
+
+      for (const sub of ordered) {
+        const p = sub.payload || {};
+        try {
+          if (sub.entryKind === 'ministry') {
+            const cat = (String(p.category || sub.category || 'খাদ্য বান্ধব') as AllocationCategory);
+            const memo = String(p.memoNo || sub.memoNo || '').trim();
+            const memoDate = String(p.memoDate || sub.entryDate || todayIsoDate()).trim();
+            const qty = Number(p.allocationQty) || 0;
+            const grain = (String(p.grain || CATEGORY_BY_NAME[cat]?.defaultGrain || 'চাল') as MinistryAllocation['grain']);
+            if (!memo || qty <= 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'স্মারক নং বা পরিমাণ অসম্পূর্ণ।' });
+              continue;
+            }
+            if (working.ministryAllocations.some((m) => m.category === cat && isSameOrLikelyMemo(m.memoNo, memo))) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: `স্মারক নং "${memo}" এই খাতে আগেই আছে।` });
+              continue;
+            }
+            const gHint = isKernelGrainOrCategory(cat) || isKernelGrainOrCategory(grain) ? 'কার্নেল' : grain;
+            let scannedId: string | undefined;
+            if (sub.scannedPages && sub.scannedPages.length > 0) {
+              scannedId = uid('ltr');
+              pendingScannedLetters.push({
+                id: scannedId,
+                stage: 'ministry',
+                category: cat,
+                memoNo: memo,
+                memoDate,
+                pages: sub.scannedPages,
+              });
+            }
+            working.ministryAllocations = [
+              {
+                id: uid('min'),
+                category: cat,
+                memoNo: memo,
+                memoDate,
+                allocationQty: roundByGrain(qty, gHint),
+                grain,
+                phase: Number(p.phase) || 0,
+                comment: String(p.comment || '').trim() || undefined,
+                ...(scannedId ? { scannedLetterId: scannedId } : {}),
+                createdAt: nowIso,
+              },
+              ...working.ministryAllocations,
+            ];
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'dc') {
+            const cat = (String(p.category || sub.category || 'টিআর') as AllocationCategory);
+            let mMemo = String(p.ministryMemo || p.sourceMemo || '').trim();
+            const dcMemo = String(p.dcMemo || sub.memoNo || '').trim();
+            const dcMemoDate = String(p.dcMemoDate || sub.entryDate || todayIsoDate()).trim();
+            const qty = Number(p.allocationQty) || 0;
+            if (!mMemo) {
+              const latestMin = working.ministryAllocations.find((m) => m.category === cat);
+              if (latestMin) mMemo = latestMin.memoNo;
+            }
+            if (!mMemo || !dcMemo || qty <= 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'মন্ত্রণালয়/ডিসি স্মারক বা পরিমাণ অসম্পূর্ণ।' });
+              continue;
+            }
+            if (working.dcAllocations.some((d) => d.category === cat && isSameOrLikelyMemo(d.dcMemo, dcMemo))) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: `ডিসি স্মারক "${dcMemo}" আগেই আছে।` });
+              continue;
+            }
+            const gHint = cat === 'কার্নেল' ? 'কার্নেল' : undefined;
+            const rem = computeWorkingMinRemaining(cat, mMemo);
+            if (qty > rem + qtyToleranceByGrain(gHint)) {
+              failed.push({
+                id: sub.id,
+                title: sub.summaryTitle,
+                error: `মন্ত্রণালয় অবশিষ্ট ব্যালেন্স (${formatBnQty(rem, gHint)} মে.টন) এর চেয়ে বেশি।`,
+              });
+              continue;
+            }
+            let scannedId: string | undefined;
+            if (sub.scannedPages && sub.scannedPages.length > 0) {
+              scannedId = uid('ltr');
+              pendingScannedLetters.push({
+                id: scannedId,
+                stage: 'dc',
+                category: cat,
+                memoNo: dcMemo,
+                memoDate: dcMemoDate,
+                pages: sub.scannedPages,
+              });
+            }
+            working.dcAllocations = [
+              {
+                id: uid('dc'),
+                category: cat,
+                ministryMemo: mMemo,
+                dcMemo,
+                dcMemoDate,
+                allocationQty: roundByGrain(qty, gHint),
+                comment: String(p.comment || '').trim() || undefined,
+                ...(scannedId ? { scannedLetterId: scannedId } : {}),
+                createdAt: nowIso,
+              },
+              ...working.dcAllocations,
+            ];
+            const rawRows = Array.isArray(p.rows) ? (p.rows as Array<Record<string, unknown>>) : [];
+            if (rawRows.length > 0) {
+              const prjs: ProjectEntry[] = rawRows
+                .filter((r) => Number(r.allocationQty) > 0)
+                .map((r) => ({
+                  id: uid('prj'),
+                  category: cat,
+                  dcMemo,
+                  projectNo: String(r.projectNo || '').trim() || '১',
+                  projectName: String(r.projectName || '').trim() || 'প্রকল্প',
+                  presidentName: String(r.presidentName || r.recipientName || '').trim(),
+                  unionName: String(r.unionName || '').trim(),
+                  allocationQty: roundByGrain(Number(r.allocationQty) || 0, gHint),
+                  createdAt: nowIso,
+                }));
+              working.projects = [...prjs, ...working.projects];
+            }
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'uno') {
+            const cat = (String(p.category || sub.category || 'ভিজিএফ') as AllocationCategory);
+            const meta = CATEGORY_BY_NAME[cat];
+            let sourceMemo = String(p.sourceMemo || '').trim();
+            const unoMemo = String(p.unoMemo || sub.memoNo || '').trim();
+            const unoDate = String(p.unoDate || sub.entryDate || todayIsoDate()).trim();
+            const rawRows = Array.isArray(p.rows) ? (p.rows as Array<Record<string, unknown>>) : [];
+            const validRows = rawRows.filter((r) => Number(r.allocationQty) > 0);
+            if (!sourceMemo) {
+              sourceMemo = meta?.requiresDC
+                ? working.dcAllocations.find((d) => d.category === cat)?.dcMemo || ''
+                : working.ministryAllocations.find((m) => m.category === cat)?.memoNo || '';
+            }
+            if (!sourceMemo || !unoMemo || validRows.length === 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'উৎস স্মারক, ইউএনও স্মারক বা প্রাপক তালিকা অসম্পূর্ণ।' });
+              continue;
+            }
+            const gHint = cat === 'কার্নেল' ? 'কার্নেল' : undefined;
+            const totalReq = validRows.reduce((s, r) => s + (Number(r.allocationQty) || 0), 0);
+            const rem = meta?.requiresDC
+              ? computeWorkingDcRemaining(cat, sourceMemo)
+              : computeWorkingMinRemaining(cat, sourceMemo);
+            if (totalReq > rem + qtyToleranceByGrain(gHint)) {
+              failed.push({
+                id: sub.id,
+                title: sub.summaryTitle,
+                error: `অবশিষ্ট বরাদ্দ (${formatBnQty(rem, gHint)} মে.টন) এর চেয়ে বেশি।`,
+              });
+              continue;
+            }
+            let scannedId: string | undefined;
+            if (sub.scannedPages && sub.scannedPages.length > 0) {
+              scannedId = uid('ltr');
+              pendingScannedLetters.push({
+                id: scannedId,
+                stage: 'uno',
+                category: cat,
+                memoNo: unoMemo,
+                memoDate: unoDate,
+                pages: sub.scannedPages,
+              });
+            }
+            const dcRec = meta?.requiresDC
+              ? working.dcAllocations.find((d) => d.category === cat && memosLikelyMatch(d.dcMemo, sourceMemo))
+              : undefined;
+            const created: UNOSuballocation[] = validRows.map((r) => ({
+              id: uid('uno'),
+              category: cat,
+              ministryMemo: meta?.requiresDC ? dcRec?.ministryMemo || '' : sourceMemo,
+              dcMemo: meta?.requiresDC ? sourceMemo : '',
+              unoMemo,
+              unoDate,
+              unionName: String(r.unionName || '').trim(),
+              recipientName: String(r.recipientName || '').trim(),
+              projectNo: String(r.projectNo || '').trim() || undefined,
+              projectName: String(r.projectName || '').trim() || undefined,
+              allocationQty: roundByGrain(Number(r.allocationQty) || 0, gHint),
+              comment: String(p.comment || '').trim() || undefined,
+              ...(scannedId ? { scannedLetterId: scannedId } : {}),
+              createdAt: nowIso,
+            }));
+            working.unoSuballocations = [...created, ...working.unoSuballocations];
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'ucf') {
+            const cat = (String(p.category || sub.category || 'খাদ্য বান্ধব') as AllocationCategory);
+            const meta = CATEGORY_BY_NAME[cat];
+            let sourceMemo = String(p.sourceMemo || '').trim();
+            const unoMemo = String(p.unoMemo || sub.memoNo || sourceMemo).trim();
+            const unoDate = String(p.unoDate || sub.entryDate || todayIsoDate()).trim();
+            const rawRows = Array.isArray(p.rows) ? (p.rows as Array<Record<string, unknown>>) : [];
+            const validRows = rawRows.filter((r) => Number(r.allocationQty) > 0);
+            if (!sourceMemo) {
+              sourceMemo = meta?.requiresDC
+                ? working.dcAllocations.find((d) => d.category === cat)?.dcMemo || ''
+                : working.ministryAllocations.find((m) => m.category === cat)?.memoNo || '';
+            }
+            if (!sourceMemo || validRows.length === 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'উৎস স্মারক বা প্রাপক তালিকা অসম্পূর্ণ।' });
+              continue;
+            }
+            const gHint = cat === 'কার্নেল' ? 'কার্নেল' : undefined;
+            const totalReq = validRows.reduce((s, r) => s + (Number(r.allocationQty) || 0), 0);
+            const rem = meta?.requiresDC
+              ? computeWorkingDcRemaining(cat, sourceMemo)
+              : computeWorkingMinRemaining(cat, sourceMemo);
+            if (totalReq > rem + qtyToleranceByGrain(gHint)) {
+              failed.push({
+                id: sub.id,
+                title: sub.summaryTitle,
+                error: `অবশিষ্ট বরাদ্দ (${formatBnQty(rem, gHint)} মে.টন) এর চেয়ে বেশি।`,
+              });
+              continue;
+            }
+            const rate = working.rates.find((r) => r.category === cat);
+            let scannedId: string | undefined;
+            if (sub.scannedPages && sub.scannedPages.length > 0) {
+              scannedId = uid('ltr');
+              pendingScannedLetters.push({
+                id: scannedId,
+                stage: 'ucf',
+                category: cat,
+                memoNo: unoMemo || sourceMemo,
+                memoDate: unoDate,
+                pages: sub.scannedPages,
+              });
+            }
+            const created: DealerSuballocation[] = validRows.map((r) => {
+              const q = roundByGrain(Number(r.allocationQty) || 0, gHint);
+              return {
+                id: uid('ds'),
+                category: cat,
+                sourceMemo,
+                unoMemo: unoMemo || sourceMemo,
+                unoDate,
+                dealerName: String(r.dealerName || r.recipientName || '').trim(),
+                unionName: String(r.unionName || '').trim(),
+                salesCenter: String(r.salesCenter || '').trim(),
+                cardCount: Math.round(Number(r.cardCount) || 0),
+                unusedCards: 0,
+                allocationQty: q,
+                totalAmount: rate && rate.unitPrice > 0 ? round2(q * rate.unitPrice) : 0,
+                taxAmount: rate && rate.taxRate > 0 ? round2(q * rate.taxRate) : 0,
+                comment: String(p.comment || '').trim() || undefined,
+                ...(scannedId ? { scannedLetterId: scannedId } : {}),
+                createdAt: nowIso,
+              };
+            });
+            working.dealerSuballocations = [...created, ...working.dealerSuballocations];
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'challan') {
+            const cat = (String(p.category || sub.category || 'খাদ্য বান্ধব') as AllocationCategory);
+            const challanNo = String(p.challanNo || sub.memoNo || '').trim();
+            const challanDate = String(p.challanDate || sub.entryDate || todayIsoDate()).trim();
+            const challanType =
+              p.challanType === 'আয়কর চালান' ? 'আয়কর চালান' : 'মূল চালান';
+            const dealerName = String(p.dealerName || '').trim();
+            const amt = round2(Number(p.depositedAmount || p.recordedAmount) || 0);
+            const normNo = normChallanNo(challanNo);
+            if (!normNo || !dealerName || amt <= 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'চালান নং, ডিলার বা টাকার পরিমাণ অসম্পূর্ণ।' });
+              continue;
+            }
+            if (
+              working.challans.some(
+                (c) => c.challanType === challanType && normChallanNo(c.challanNo) === normNo
+              )
+            ) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: `চালান নং ${toBnDigits(challanNo)} আগেই ব্যবহৃত হয়েছে।` });
+              continue;
+            }
+            const chRow: ChallanRecord = {
+              id: uid('chln'),
+              challanNo,
+              challanDate,
+              category: cat,
+              dealerName,
+              challanType,
+              bankName: String(p.bankName || 'সোনালী ব্যাংক').trim(),
+              allocationQty: round3(Number(p.allocationQty) || 0),
+              recordedAmount: amt,
+              depositedAmount: amt,
+              note: String(p.note || '').trim() || undefined,
+              createdAt: nowIso,
+            };
+            working = reconcileChallansAndDOs({
+              ...working,
+              challans: [chRow, ...working.challans],
+            });
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'do') {
+            const cat = (String(p.category || sub.category || 'খাদ্য বান্ধব') as AllocationCategory);
+            const doNo = String(p.doNo || sub.memoNo || '').trim();
+            const issueDate = String(p.issueDate || sub.entryDate || todayIsoDate()).trim();
+            const recipientName = String(p.recipientName || '').trim();
+            const q = Number(p.allocationQty) || 0;
+            const dKey = normDoNo(doNo);
+            if (!dKey || !recipientName || q <= 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'ডিও নম্বর, প্রাপক বা পরিমাণ অসম্পূর্ণ।' });
+              continue;
+            }
+            if (working.doIssues.some((d) => normDoNo(d.doNo) === dKey)) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: `ডিও নং ${toBnDigits(doNo)} আগেই ইস্যু হয়েছে।` });
+              continue;
+            }
+            const matchedMin = working.ministryAllocations.find(
+              (m) => m.category === cat && (!p.ministryMemo || memosLikelyMatch(m.memoNo, String(p.ministryMemo)))
+            );
+            const gHint = isKernelGrainOrCategory(cat) || isKernelGrainOrCategory(matchedMin?.grain) ? 'কার্নেল' : matchedMin?.grain;
+            const doRow: DOIssue = {
+              id: uid('do'),
+              doNo,
+              issueDate,
+              lsdName: String(p.lsdName || '').trim() || resolveDefaultLsdForGrain(matchedMin?.grain, cat),
+              category: cat,
+              grain: (String(p.grain || matchedMin?.grain || '') as DOIssue['grain']) || undefined,
+              unionName: String(p.unionName || '').trim(),
+              recipientName,
+              salesCenter: String(p.salesCenter || '').trim() || undefined,
+              allocationQty: roundByGrain(q, gHint),
+              ministryMemo: String(p.ministryMemo || matchedMin?.memoNo || '').trim(),
+              dcMemo: '',
+              unoMemo: String(p.unoMemo || '').trim(),
+              challanNo: String(p.challanNo || '').trim() || undefined,
+              challanAmount: Number(p.challanAmount) > 0 ? round2(Number(p.challanAmount)) : undefined,
+              comment: String(p.comment || '').trim() || undefined,
+              createdAt: nowIso,
+            };
+            working = reconcileChallansAndDOs({
+              ...working,
+              doIssues: [doRow, ...working.doIssues],
+            });
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'lsd_khamar') {
+            const khamarNo = String(p.khamarNo || sub.memoNo || '').trim();
+            const commodity = (String(p.commodity || 'চাল') as LsdCommodity);
+            const receiptDate = String(p.receiptDate || sub.entryDate || todayIsoDate()).trim();
+            const initialQty = round3(Math.max(0, Number(p.initialQty) || 0));
+            const initialBags = Math.max(0, Math.round(Number(p.initialBags) || 0));
+            if (!khamarNo || initialQty <= 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'খামাল নং বা পরিমাণ অসম্পূর্ণ।' });
+              continue;
+            }
+            const parsed = parseKhamalSerialAndCard({ khamarNo });
+            if (parsed.serial !== null && parsed.serial > 0) {
+              const yr = extractReceiptYear(receiptDate);
+              const dupSerial = (working.lsdKhamars || []).some(
+                (k) =>
+                  k.commodity === commodity &&
+                  extractReceiptYear(k.receiptDate) === yr &&
+                  parseKhamalSerialAndCard(k).serial === parsed.serial
+              );
+              if (dupSerial) {
+                failed.push({
+                  id: sub.id,
+                  title: sub.summaryTitle,
+                  error: `${toBnDigits(yr)} সালে ${commodity}-এর সিরিয়াল নং ${toBnDigits(parsed.serial)} আগেই আছে।`,
+                });
+                continue;
+              }
+            }
+            const sec = (working.lsdReceiptSectors || []).find((s) => s.id === p.sectorId);
+            const khRow: LsdKhamar = {
+              id: uid('khm'),
+              commodity,
+              sectorId: String(sec?.id || p.sectorId || ''),
+              sectorName: String(sec?.name || p.sectorName || 'ভি ইনভয়েস'),
+              reportGroupLabel: sec?.reportGroupLabel,
+              godownNo: String(p.godownNo || '০১').trim() || '০১',
+              khamarNo,
+              khamalCode: parsed.code || undefined,
+              khamalSerial: parsed.serial ?? undefined,
+              khamalCardNo: parsed.cardNo || undefined,
+              receiptDate,
+              bagType: p.bagType === '৩০ কেজি' ? '৩০ কেজি' : '৫০ কেজি',
+              initialBags,
+              initialQty,
+              shortfallQty: 0,
+              comment: String(p.comment || '').trim() || undefined,
+              createdAt: nowIso,
+            };
+            working.lsdKhamars = [...(working.lsdKhamars || []), khRow];
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'lsd_delivery') {
+            const khamarId = String(p.khamarId || '').trim();
+            const reqQty = round3(Math.max(0, Number(p.totalRequestedQty) || 0));
+            const delType =
+              p.deliveryType === 'v-invoice' || p.deliveryType === 'crushing'
+                ? p.deliveryType
+                : 'do';
+            const doNo = String(p.doNo || p.vInvoiceNo || sub.memoNo || '').trim();
+            const balances = computeKhamarBalances(working.lsdKhamars || [], working.lsdDeliveries || []);
+            const bal = balances.find((b) => b.khamar.id === khamarId);
+            if (!bal || reqQty <= 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'খামাল পাওয়া যায়নি বা পরিমাণ ০।' });
+              continue;
+            }
+            if (reqQty > bal.verifiedQty + 0.0005) {
+              failed.push({
+                id: sub.id,
+                title: sub.summaryTitle,
+                error: `খামাল ${toBnDigits(bal.khamar.khamarNo)}-এ পর্যাপ্ত মজুদ (${formatBnQty(bal.verifiedQty)} মে.টন) নেই।`,
+              });
+              continue;
+            }
+            const estBags =
+              bal.khamar.initialQty > 0
+                ? Math.min(
+                    bal.verifiedBags,
+                    Math.max(1, Math.round((reqQty / bal.khamar.initialQty) * bal.khamar.initialBags))
+                  )
+                : Math.min(bal.verifiedBags, Math.round(reqQty * 20));
+            const matchedDo =
+              delType === 'do' && doNo
+                ? working.doIssues.find((d) => normDoNo(d.doNo) === normDoNo(doNo))
+                : undefined;
+            const newDel: LsdDeliveryItem = {
+              id: uid('ldel'),
+              deliveryType: delType,
+              deliveryDate: String(p.deliveryDate || sub.entryDate || todayIsoDate()),
+              doId: matchedDo?.id || '',
+              doNo: doNo || 'বিতরণ',
+              ...(delType === 'v-invoice' ? { vInvoiceNo: doNo, destinationCenter: String(p.recipientName || '') } : {}),
+              ...(delType === 'crushing' ? { millName: String(p.recipientName || '') } : {}),
+              category: (delType === 'v-invoice'
+                ? 'অন্য কেন্দ্রে প্রেরণ'
+                : delType === 'crushing'
+                  ? 'ধান ক্রাশিং'
+                  : String(p.category || matchedDo?.category || 'খাদ্য বান্ধব')) as LsdDeliveryItem['category'],
+              commodity: bal.khamar.commodity,
+              recipientName: String(p.recipientName || matchedDo?.recipientName || 'প্রাপক'),
+              totalRequestedQty: reqQty,
+              khamarAllocations: [
+                {
+                  khamarId: bal.khamar.id,
+                  khamarNo: bal.khamar.khamarNo,
+                  godownNo: bal.khamar.godownNo,
+                  bags: estBags,
+                  qty: reqQty,
+                },
+              ],
+              note: String(p.note || '').trim() || undefined,
+              createdAt: nowIso,
+            };
+            working.lsdDeliveries = [...(working.lsdDeliveries || []), newDel];
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'lsd_empty_bag') {
+            const bags = Math.max(0, Math.round(Number(p.bags) || 0));
+            if (bags <= 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'বস্তার সংখ্যা ০-এর বেশি হতে হবে।' });
+              continue;
+            }
+            const eb: LsdEmptyBagEntry = {
+              id: uid('ebg'),
+              godownNo: String(p.godownNo || '০১').trim() || '০১',
+              bagType: p.bagType === '৩০ কেজি' ? '৩০ কেজি' : '৫০ কেজি',
+              entryDate: String(p.entryDate || sub.entryDate || todayIsoDate()),
+              direction: p.direction === 'বিতরণ' ? 'বিতরণ' : 'প্রাপ্তি',
+              bags,
+              sourceOrNote: String(p.sourceOrNote || '').trim() || undefined,
+              createdAt: nowIso,
+            };
+            working.lsdEmptyBags = [...(working.lsdEmptyBags || []), eb];
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'lsd_shortfall') {
+            const khamarId = String(p.khamarId || '').trim();
+            const sfQty = round3(Math.max(0, Number(p.shortfallQty) || 0));
+            const res = applyKhamarShortfallWithCascade(
+              working.lsdKhamars || [],
+              working.lsdDeliveries || [],
+              khamarId,
+              sfQty,
+              String(p.shortfallDate || sub.entryDate || todayIsoDate()),
+              String(p.shortfallNote || 'গুদাম ঘাটতি')
+            );
+            if (!res.ok) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: res.error || 'ঘাটতি সমন্বয় করা যায়নি।' });
+              continue;
+            }
+            working.lsdKhamars = res.khamars;
+            working.lsdDeliveries = res.deliveries;
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'acc_allot') {
+            const acc = ensureAccountsData(working.accounts, working.officer);
+            const cleanFy = toLongAccountsFy(String(p.fy || sub.fy || ''), acc.settings.fy);
+            const cleanCode = bnToEnDigits(String(p.code || '')).trim();
+            const allotAmt = k2(accNum(p.allot));
+            const allotNo = String(p.allotNo || sub.memoNo || '').trim();
+            if (!cleanCode || !allotNo || allotAmt <= 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'কোড, মঞ্জুরি নং বা বরাদ্দ টাকা অসম্পূর্ণ।' });
+              continue;
+            }
+            const newRow: AccountsReg1Row = {
+              id: uid('reg1'),
+              fy: cleanFy,
+              code: cleanCode,
+              date: normalizeAccountsDateStr(String(p.date || formatBnDate(sub.entryDate || todayIsoDate()))),
+              allotNo,
+              allot: allotAmt,
+              billNo: '',
+              billAmt: 0,
+              sig: '',
+            };
+            const targetRows = sortReg1RowsFifo([
+              ...acc.reg1.filter(
+                (r) =>
+                  bnToEnDigits(r.fy).trim() === cleanFy &&
+                  bnToEnDigits(r.code).trim() === cleanCode
+              ),
+              newRow,
+            ]);
+            const otherRows = acc.reg1.filter(
+              (r) =>
+                !(
+                  bnToEnDigits(r.fy).trim() === cleanFy &&
+                  bnToEnDigits(r.code).trim() === cleanCode
+                )
+            );
+            working.accounts = {
+              ...acc,
+              reg1: [...otherRows, ...targetRows],
+            };
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'acc_bill') {
+            const acc = ensureAccountsData(working.accounts, working.officer);
+            const cleanFy = toLongAccountsFy(String(p.fy || sub.fy || ''), acc.settings.fy);
+            const cleanCode = bnToEnDigits(String(p.code || '')).trim();
+            const rawItems = Array.isArray(p.items) ? (p.items as Array<{ desc?: string; amt?: number }>) : [];
+            const cleanItems = rawItems
+              .map((it) => ({ desc: String(it.desc || 'বিল বাবদ'), amt: k2(accNum(it.amt)) }))
+              .filter((it) => it.amt > 0);
+            if (!cleanCode || cleanItems.length === 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'কোড বা বিলের পরিমাণ অসম্পূর্ণ।' });
+              continue;
+            }
+            const deds: AccountsBill['deds'] = [];
+            const vatAmt = k2(accNum(p.vat));
+            const taxAmt = k2(accNum(p.tax));
+            if (taxAmt > 0) deds.push({ code: '1111101', name: 'ব্যক্তি কর্তৃক দেয় আয়কর', amt: taxAmt, manual: true });
+            if (vatAmt > 0) deds.push({ code: '1141101', name: 'দেশজ পণ্য ও সেবার ওপর মূসক', amt: vatAmt, manual: true });
+            const billId = uid('abill');
+            const vDate = normalizeAccountsDateStr(String(p.voucherDate || formatBnDate(sub.entryDate || todayIsoDate())));
+            const voucherNo = String(p.voucher || sub.memoNo || '').trim();
+            const newBill: AccountsBill = {
+              id: billId,
+              fy: cleanFy,
+              code: cleanCode,
+              title: String(p.title || 'দাপ্তরিক ব্যয় বিল').trim(),
+              token: '',
+              tokenDate: '',
+              voucher: voucherNo,
+              voucherDate: vDate,
+              tin: String(p.tin || '').trim(),
+              bin: String(p.bin || '').trim(),
+              payee: String(p.payee || '').trim(),
+              reward: '',
+              prev: 0,
+              extra: 0,
+              extraRef: '',
+              reduce: 0,
+              reduceRef: '',
+              purta: 0,
+              items: cleanItems,
+              deds,
+              billKind: 'tr21',
+              withdrawn: false,
+              withdrawDate: '',
+              withdrawMonth: '',
+              createdAt: nowIso,
+            };
+            const billEntries = extractBillCodeAmounts(newBill);
+            const billLabel = `${voucherNo || newBill.title}${vDate ? ` তাং-${vDate}` : ''}`;
+            const regRowsToAdd: AccountsReg1Row[] = billEntries.map((be) => ({
+              id: uid('reg1'),
+              fy: cleanFy,
+              code: be.code,
+              date: vDate,
+              allotNo: '',
+              allot: 0,
+              billNo: billLabel,
+              billAmt: be.amt,
+              sig: '',
+              billId,
+            }));
+            const mergedReg1 = [...acc.reg1, ...regRowsToAdd];
+            const regForCode = sortReg1RowsFifo(
+              mergedReg1.filter(
+                (r) => bnToEnDigits(r.fy).trim() === cleanFy && bnToEnDigits(r.code).trim() === cleanCode
+              )
+            );
+            const regOthers = mergedReg1.filter(
+              (r) => !(bnToEnDigits(r.fy).trim() === cleanFy && bnToEnDigits(r.code).trim() === cleanCode)
+            );
+            working.accounts = {
+              ...acc,
+              bills: [...acc.bills, newBill],
+              reg1: [...regOthers, ...regForCode],
+            };
+            appliedIds.push(sub.id);
+          } else if (sub.entryKind === 'acc_salary') {
+            const acc = ensureAccountsData(working.accounts, working.officer);
+            const cleanFy = toLongAccountsFy(String(p.fy || sub.fy || ''), acc.settings.fy);
+            const cleanCode = bnToEnDigits(String(p.code || '3111101')).trim() || '3111101';
+            const empName = String(p.employeeName || '').trim();
+            const salAmt = k2(accNum(p.grossAmount));
+            if (!empName || salAmt <= 0) {
+              failed.push({ id: sub.id, title: sub.summaryTitle, error: 'কর্মচারীর নাম বা বেতন অঙ্ক অসম্পূর্ণ।' });
+              continue;
+            }
+            const salMonth = String(p.salaryMonth || '').trim() || 'মাসিক';
+            const eDate = normalizeAccountsDateStr(String(p.entryDate || formatBnDate(sub.entryDate || todayIsoDate())));
+            const secName = acc.sectors.find((s) => s.code === cleanCode)?.name || 'বেতন-ভাতা';
+            const billId = uid('abill');
+            const newSalBill: AccountsBill = {
+              id: billId,
+              fy: cleanFy,
+              code: cleanCode,
+              title: `${salMonth} মাসের বেতন বিল — ${empName}`,
+              token: '',
+              tokenDate: '',
+              voucher: '',
+              voucherDate: eDate,
+              tin: '',
+              bin: '',
+              payee: empName,
+              reward: '',
+              prev: 0,
+              extra: 0,
+              extraRef: '',
+              reduce: 0,
+              reduceRef: '',
+              purta: 0,
+              items: [{ desc: `${secName} (${cleanCode})`, amt: salAmt }],
+              deds: [],
+              billKind: 'salary',
+              salaryMonth: salMonth,
+              salaryBreakdown: [{ code: cleanCode, name: secName, amt: salAmt }],
+              salaryEmployeeNames: [empName],
+              salaryEmployeeEntries: [
+                {
+                  name: empName,
+                  gross: salAmt,
+                  ded: 0,
+                  stamp: 0,
+                  net: salAmt,
+                  items: [{ code: cleanCode, name: secName, amt: salAmt }],
+                },
+              ],
+              withdrawn: false,
+              withdrawDate: '',
+              withdrawMonth: '',
+              entriesLocked: true,
+              createdAt: nowIso,
+            };
+            const salRegRow: AccountsReg1Row = {
+              id: uid('reg1'),
+              fy: cleanFy,
+              code: cleanCode,
+              date: eDate,
+              allotNo: '',
+              allot: 0,
+              billNo: `বেতন বিল (${salMonth}) — ${empName}`,
+              billAmt: salAmt,
+              sig: '',
+              billId,
+            };
+            const mergedReg1 = [...acc.reg1, salRegRow];
+            const regForCode = sortReg1RowsFifo(
+              mergedReg1.filter(
+                (r) => bnToEnDigits(r.fy).trim() === cleanFy && bnToEnDigits(r.code).trim() === cleanCode
+              )
+            );
+            const regOthers = mergedReg1.filter(
+              (r) => !(bnToEnDigits(r.fy).trim() === cleanFy && bnToEnDigits(r.code).trim() === cleanCode)
+            );
+            working.accounts = {
+              ...acc,
+              bills: [...acc.bills, newSalBill],
+              reg1: [...regOthers, ...regForCode],
+            };
+            appliedIds.push(sub.id);
+          }
+        } catch (err) {
+          failed.push({
+            id: sub.id,
+            title: sub.summaryTitle,
+            error: err instanceof Error ? err.message : 'এন্ট্রি প্রয়োগ ব্যর্থ।',
+          });
+        }
+      }
+
+      if (appliedIds.length > 0) {
+        savePendingPushFlag(true);
+        setHasPendingSheetSync(true);
+        setDb(() => working);
+        for (const ltr of pendingScannedLetters) {
+          void saveScannedLetter(ltr);
+        }
+      }
+
+      return {
+        ok: appliedIds.length > 0,
+        appliedIds,
+        failed,
+        message:
+          appliedIds.length > 0
+            ? `${toBnDigits(appliedIds.length)}টি এন্ট্রি অনুমোদিত হয়ে মূল ডেটাবেজ ও রেজিস্টারে যুক্ত হয়েছে।`
+            : 'কোনো এন্ট্রি অনুমোদন করা যায়নি।',
+      };
+    },
+    [setDb]
+  );
+
   const unusedDoList = useMemo(() => getUnusedDoNumbers(db), [db]);
 
   return {
@@ -6755,6 +8048,7 @@ export function useAllocationStore() {
     cancelPendingSheetWrite,
     driveFiles,
     unusedDoList,
+    applyApprovedSubmissionsBatch,
     getMinistryUsage,
     getDCUsage,
     addMinistryAllocation,

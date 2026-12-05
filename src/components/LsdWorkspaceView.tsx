@@ -10,6 +10,7 @@ import {
   Check,
   CheckCircle2,
   ClipboardList,
+  Clock,
   CloudUpload,
   Edit3,
   Eye,
@@ -176,6 +177,8 @@ interface LsdWorkspaceViewProps {
     >
   ) => ActionResult;
   onDeleteArchive?: (id: string) => ActionResult;
+  pendingCollabCount?: number;
+  onOpenCollabPending?: () => void;
 }
 
 type LsdReceiptCategory = LsdCommodity | 'খালি বস্তা';
@@ -334,6 +337,8 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
   onSaveArchive,
   onUpdateArchiveIntentional,
   onDeleteArchive,
+  pendingCollabCount = 0,
+  onOpenCollabPending,
 }) => {
   const lsdSettings = db.lsdSettings || DEFAULT_LSD_SETTINGS;
   const sectors =
@@ -1669,6 +1674,38 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                 </button>
               )}
           </div>
+        </div>
+      )}
+
+      {onOpenCollabPending && (
+        <div
+          className={`no-print rounded-2xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 ${
+            pendingCollabCount > 0
+              ? 'border-amber-300 bg-amber-50 text-amber-950'
+              : 'border-teal-200 bg-teal-50/60 text-teal-950'
+          }`}
+        >
+          <div className="flex items-center gap-2 text-xs font-bold">
+            <Clock className={`h-4 w-4 shrink-0 ${pendingCollabCount > 0 ? 'text-amber-700' : 'text-teal-700'}`} />
+            <span>
+              {pendingCollabCount > 0
+                ? `এলএসডি শাখায় ${toBnDigits(pendingCollabCount)}টি ইউজার এন্ট্রি অ্যাডমিনের অনুমোদনের অপেক্ষায় আছে`
+                : 'এলএসডি শাখার ইউজার এন্ট্রি অনুমোদন তালিকা'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenCollabPending}
+            className={`min-h-[34px] rounded-xl px-3 py-1 text-xs font-extrabold text-white cursor-pointer shadow-xs ${
+              pendingCollabCount > 0
+                ? 'bg-amber-600 hover:bg-amber-700'
+                : 'bg-teal-700 hover:bg-teal-800'
+            }`}
+          >
+            {pendingCollabCount > 0
+              ? `পেন্ডিং অনুমোদন (${toBnDigits(pendingCollabCount)}টি)`
+              : 'পেন্ডিং অনুমোদন দেখুন'}
+          </button>
         </div>
       )}
 

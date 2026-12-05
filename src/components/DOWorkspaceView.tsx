@@ -45,6 +45,7 @@ import {
   normMemoNo,
   parseNum,
   round3,
+  roundByGrain,
   toBnDigits,
   toIsoDateStr,
   todayIsoDate,
@@ -316,7 +317,10 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
       const g = resolveItemGrain(item.category, item.ministryMemo);
       if (g && !grp.grains.includes(g)) grp.grains.push(g);
       grp.items.push(item);
-      grp.totalRemaining = round3(grp.totalRemaining + item.remaining);
+      grp.totalRemaining = roundByGrain(
+        grp.totalRemaining + item.remaining,
+        grp.grains.includes('কার্নেল') || item.category === 'কার্নেল' ? 'কার্নেল' : undefined
+      );
     }
     return groups;
   }, [filteredPending, ministryGrainByKey]);
@@ -588,6 +592,39 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
   const selectedBook =
     db.doBooks.find((b) => b.id === selectedBookId) || db.doBooks[0] || null;
 
+  const unoByIdForDo = useMemo(() => {
+    const m = new Map<string, (typeof db.unoSuballocations)[number]>();
+    for (const u of db.unoSuballocations) {
+      m.set(u.id, u);
+      const nid = normMemoNo(u.id);
+      if (nid) m.set(nid, u);
+    }
+    return m;
+  }, [db.unoSuballocations]);
+
+  const projectByCatDcProjNo = useMemo(() => {
+    const m = new Map<string, (typeof db.projects)[number]>();
+    for (const p of db.projects) {
+      if (!p.projectNo) continue;
+      const key = `${p.category}::${normMemoNo(p.dcMemo)}::${normDoNo(p.projectNo)}`;
+      if (!m.has(key)) m.set(key, p);
+    }
+    return m;
+  }, [db.projects]);
+
+  const resolveDoProjectMeta = (d: (typeof db.doIssues)[number]) => {
+    const unoRec = d.dealerAllocationId
+      ? unoByIdForDo.get(d.dealerAllocationId) || unoByIdForDo.get(normMemoNo(d.dealerAllocationId))
+      : undefined;
+    const pNo = (d.projectNo || unoRec?.projectNo || '').trim();
+    const dcKey = normMemoNo(d.dcMemo || unoRec?.dcMemo);
+    const projRec = pNo
+      ? projectByCatDcProjNo.get(`${d.category}::${dcKey}::${normDoNo(pNo)}`)
+      : undefined;
+    const pName = (d.projectName || unoRec?.projectName || projRec?.projectName || '').trim();
+    return { projectNo: pNo, projectName: pName };
+  };
+
   const filteredIssuedDos = useMemo(() => {
     const q = doSearch.trim().toLowerCase();
     const qDo = normDoNo(doSearch);
@@ -597,16 +634,20 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
         return false;
       }
       if (!q) return true;
+      const meta = resolveDoProjectMeta(d);
       return (
         d.doNo.toLowerCase().includes(q) ||
         toBnDigits(d.doNo).toLowerCase().includes(q) ||
         (Boolean(qDo) && normDoNo(d.doNo).includes(qDo)) ||
         d.recipientName.toLowerCase().includes(q) ||
         d.category.toLowerCase().includes(q) ||
-        d.unionName.toLowerCase().includes(q)
+        d.unionName.toLowerCase().includes(q) ||
+        meta.projectName.toLowerCase().includes(q) ||
+        meta.projectNo.toLowerCase().includes(q) ||
+        toBnDigits(meta.projectNo).toLowerCase().includes(q)
       );
     });
-  }, [db.doIssues, doSearch, doCatFilter, selectedFy, db.officer]);
+  }, [db.doIssues, doSearch, doCatFilter, selectedFy, db.officer, unoByIdForDo, projectByCatDcProjNo]);
 
   return (
     <div className="space-y-4 font-nikosh">
@@ -1181,7 +1222,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                           </span>
                           <span className="text-slate-400">·</span>
                           <span className="font-bold text-[#E2136E] tabular-nums">
-                            মোট বাকি ({formatBnQty(grp.totalRemaining)} মে.টন)
+                            মোট বাকি ({formatBnQty(grp.totalRemaining, grp.grains.includes('কার্নেল') ? 'কার্নেল' : undefined)} মে.টন)
                           </span>
                         </div>
 
@@ -1251,7 +1292,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                                 {/* Remaining Qty + Challan Verify */}
                                 <div className="lg:col-span-3 flex flex-wrap items-center justify-between lg:justify-end gap-2 pl-7 lg:pl-0">
                                   <span className="font-bold text-[#E2136E] text-[13px] whitespace-nowrap">
-                                    {formatBnQty(p.remaining)} মে.টন
+                                    {formatBnQty(p.remaining, resolveItemGrain(p.category, p.ministryMemo))} মে.টন
                                   </span>
                                   {!check.applicable ? (
                                     <span className="text-[11px] text-slate-500">প্রযোজ্য নয়</span>
@@ -1673,7 +1714,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                             {isEditing ? (
                               <input
                                 type="number"
-                                step="0.001"
+                                step={resolveItemGrain(d.category, d.ministryMemo) === 'কার্নেল' ? '0.000001' : '0.001'}
                                 value={editingDoRow.qty}
                                 onChange={(e) =>
                                   setEditingDoRow((prev) =>
@@ -1683,7 +1724,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                                 className="w-24 rounded border border-slate-300 px-2 py-1.5 text-right font-bold bg-white"
                               />
                             ) : (
-                              <span>{formatBnQty(d.allocationQty)} মে.টন</span>
+                              <span>{formatBnQty(d.allocationQty, resolveItemGrain(d.category, d.ministryMemo))} মে.টন</span>
                             )}
                           </div>
                         </div>
@@ -1698,10 +1739,27 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                           )}
                         </div>
 
-                        {/* Recipient & Union */}
+                        {/* Recipient, Project & Union */}
                         <div className="lg:col-span-3 min-w-0">
-                          <div className="font-bold text-slate-900 break-words">{d.recipientName}</div>
-                          <div className="text-[11px] text-slate-500 break-words">{d.unionName}</div>
+                          {(() => {
+                            const projMeta = resolveDoProjectMeta(d);
+                            return (
+                              <>
+                                {projMeta.projectName && (
+                                  <div className="font-bold text-slate-900 break-words">
+                                    {projMeta.projectName}
+                                  </div>
+                                )}
+                                <div className={projMeta.projectName ? 'text-[11px] font-semibold text-slate-700 break-words' : 'font-bold text-slate-900 break-words'}>
+                                  {projMeta.projectName ? `সভাপতি/সেক্রেটারি: ${d.recipientName}` : d.recipientName}
+                                </div>
+                                <div className="text-[11px] text-slate-500 break-words">
+                                  {d.unionName}
+                                  {projMeta.projectNo ? ` · প্র: নং- ${toBnDigits(projMeta.projectNo)}` : ''}
+                                </div>
+                              </>
+                            );
+                          })()}
                           {isEditing ? (
                             <input
                               type="text"
@@ -1728,7 +1786,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                           {isEditing ? (
                             <input
                               type="number"
-                              step="0.001"
+                              step={resolveItemGrain(d.category, d.ministryMemo) === 'কার্নেল' ? '0.000001' : '0.001'}
                               value={editingDoRow.qty}
                               onChange={(e) =>
                                 setEditingDoRow((prev) =>
@@ -1738,7 +1796,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                               className="w-full rounded border border-slate-300 px-2 py-1 text-right font-bold bg-white"
                             />
                           ) : (
-                            `${formatBnQty(d.allocationQty)} মে.টন`
+                            `${formatBnQty(d.allocationQty, resolveItemGrain(d.category, d.ministryMemo))} মে.টন`
                           )}
                         </div>
 

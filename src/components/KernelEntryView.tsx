@@ -17,7 +17,15 @@ import {
   todayIsoDate,
 } from '../shared/bnUtils';
 import type { ActionResult } from '../store/useAllocationStore';
+import {
+  findMemoUsageInCategory,
+  type DuplicateMemoCheckResult,
+} from '../shared/memoDuplicateGuard';
 import type { EntryStageKey } from './CategoryEntryView';
+import {
+  DuplicateMemoAlertModal,
+  DuplicateMemoInlineBanner,
+} from './DuplicateMemoAlertModal';
 
 interface KernelEntryViewProps {
   db: AllocationDatabase;
@@ -34,6 +42,7 @@ interface KernelEntryViewProps {
     grain: GrainType;
     phase?: number;
     comment?: string;
+    allowDuplicateMemo?: boolean;
   }) => ActionResult;
   onUpdateMinistry?: (
     id: string,
@@ -44,6 +53,7 @@ interface KernelEntryViewProps {
       grain: GrainType;
       phase?: number;
       comment?: string;
+      allowDuplicateMemo?: boolean;
     }
   ) => ActionResult;
   onDeleteMinistry: (id: string) => void;
@@ -72,6 +82,21 @@ export const KernelEntryView: React.FC<KernelEntryViewProps> = ({
   const [phase, setPhase] = useState('1');
   const [comment, setComment] = useState('');
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [dupPrompt, setDupPrompt] = useState<{
+    match: DuplicateMemoCheckResult;
+    onConfirm: () => void;
+  } | null>(null);
+
+  const dupMatch = useMemo(
+    () =>
+      findMemoUsageInCategory(db, {
+        category,
+        memoNo,
+        stage: 'ministry',
+        excludeId: editingId || undefined,
+      }),
+    [db, category, memoNo, editingId]
+  );
 
   const kernelList = useMemo(() => {
     return db.ministryAllocations
@@ -98,8 +123,7 @@ export const KernelEntryView: React.FC<KernelEntryViewProps> = ({
     setComment('');
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSave = (allowDuplicateMemo = false) => {
     const catMeta = CATEGORY_BY_NAME[category];
     const qtyNum = parseNum(allocationQty);
 
@@ -111,6 +135,7 @@ export const KernelEntryView: React.FC<KernelEntryViewProps> = ({
         grain,
         phase: catMeta?.hasPhase ? Number(phase) || 1 : undefined,
         comment: comment.trim() || undefined,
+        ...(allowDuplicateMemo ? { allowDuplicateMemo: true } : {}),
       });
       setFeedback({
         ok: res.ok,
@@ -128,12 +153,29 @@ export const KernelEntryView: React.FC<KernelEntryViewProps> = ({
       grain,
       phase: catMeta?.hasPhase ? Number(phase) || 1 : undefined,
       comment: comment.trim() || undefined,
+      ...(allowDuplicateMemo ? { allowDuplicateMemo: true } : {}),
     });
     setFeedback({
       ok: res.ok,
       text: res.ok ? res.message || 'কার্নেল বরাদ্দ সংরক্ষিত হয়েছে।' : res.error || 'ত্রুটি হয়েছে।',
     });
     if (res.ok) resetForm();
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const qtyNum = parseNum(allocationQty);
+    if (memoNo.trim() && qtyNum > 0 && dupMatch) {
+      setDupPrompt({
+        match: dupMatch,
+        onConfirm: () => {
+          setDupPrompt(null);
+          executeSave(true);
+        },
+      });
+      return;
+    }
+    executeSave(false);
   };
 
   return (
@@ -253,8 +295,13 @@ export const KernelEntryView: React.FC<KernelEntryViewProps> = ({
                 value={memoNo}
                 onChange={(e) => setMemoNo(e.target.value)}
                 placeholder="যেমন: ১৩.০১.০০০০.০৩১.৩৩"
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                className={`w-full rounded-lg border px-3 py-2 focus:outline-none ${
+                  dupMatch
+                    ? 'border-rose-500 bg-rose-50/40 text-rose-800 focus:border-rose-600'
+                    : 'border-slate-300 focus:border-[#E2136E]'
+                }`}
               />
+              <DuplicateMemoInlineBanner match={dupMatch} />
             </div>
 
             <div className="grid grid-cols-2 gap-2.5">
@@ -463,6 +510,17 @@ export const KernelEntryView: React.FC<KernelEntryViewProps> = ({
           </div>
         </div>
       </div>
+
+      <DuplicateMemoAlertModal
+        open={Boolean(dupPrompt)}
+        sourceKind="manual"
+        match={dupPrompt?.match || null}
+        onConfirm={() => dupPrompt?.onConfirm()}
+        onCancel={() => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        }}
+      />
     </div>
   );
 };

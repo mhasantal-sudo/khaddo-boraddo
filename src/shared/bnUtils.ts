@@ -48,9 +48,54 @@ export function round2(n: number): number {
   return Math.round((Number(n) || 0) * 100) / 100;
 }
 
-export function formatBnQty(val: number | null | undefined): string {
+export function isKernelGrainOrCategory(catOrGrain?: string | null): boolean {
+  return String(catOrGrain || '').trim() === 'কার্নেল';
+}
+
+export function roundKernel(n: number): number {
+  const r = Math.round((Number(n) || 0) * 1e6) / 1e6;
+  return Math.abs(r) < 1e-9 ? 0 : r;
+}
+
+export function roundByGrain(n: number, catOrGrain?: string | null): number {
+  return isKernelGrainOrCategory(catOrGrain) ? roundKernel(n) : round3(n);
+}
+
+export function qtyToleranceByGrain(catOrGrain?: string | null): number {
+  return isKernelGrainOrCategory(catOrGrain) ? 1e-6 : 0.0005;
+}
+
+/**
+ * Formats quantity in English digits:
+ * - Non-kernel: strictly 3 decimal places.
+ * - কার্নেল (Kernel): preserves gram/sub-gram decimals up to 6 decimal places when present,
+ *   while showing strictly 3 decimal places when no extra gram digits exist (no trailing zero padding).
+ */
+export function formatEnQtyStr(
+  val: number | null | undefined,
+  catOrGrain?: string | null
+): string {
+  if (!isKernelGrainOrCategory(catOrGrain)) {
+    return round3(Number(val) || 0).toFixed(3);
+  }
+  const n = roundKernel(Number(val) || 0);
+  return n.toFixed(6).replace(/(\.\d{3,}?)0+$/, '$1');
+}
+
+export function formatQtyInputStr(
+  val: number | null | undefined,
+  catOrGrain?: string | null
+): string {
   const n = Number(val) || 0;
-  return toBnDigits(n.toFixed(3));
+  if (!(Math.abs(n) > 0)) return '';
+  return formatEnQtyStr(n, catOrGrain);
+}
+
+export function formatBnQty(
+  val: number | null | undefined,
+  catOrGrain?: string | null
+): string {
+  return toBnDigits(formatEnQtyStr(val, catOrGrain));
 }
 
 export function formatBnMoney(val: number | null | undefined): string {

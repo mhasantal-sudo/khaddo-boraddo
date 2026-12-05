@@ -65,13 +65,16 @@ import {
   isDateInFiscalYear,
   isSamePartyName,
   listFiscalYearOptions,
+  memosLikelyMatch,
   normChallanNo,
   normDoNo,
   normMemoNo,
   parseMonthYear,
   parseNum,
+  qtyToleranceByGrain,
   round2,
   round3,
+  roundKernel,
   toBnDigits,
   todayIsoDate,
 } from '../shared/bnUtils';
@@ -398,14 +401,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const pendingAllocRows = useMemo(() => {
     const summary = buildAllocationSummaryReport(fyDb, 'ALL');
-    return summary.rows.filter(
-      (r) =>
-        r.ministryQty > r.doQty + 0.0005 ||
-        (r.dcQty ?? 0) > r.doQty + 0.0005 ||
-        r.subQty > r.doQty + 0.0005 ||
-        r.projectQty > r.doQty + 0.0005 ||
-        r.unissuedQty > 0.0005
-    );
+    return summary.rows.filter((r) => {
+      const tol = qtyToleranceByGrain(r.category === 'কার্নেল' ? 'কার্নেল' : undefined);
+      return (
+        r.ministryQty > r.doQty + tol ||
+        (r.dcQty ?? 0) > r.doQty + tol ||
+        r.subQty > r.doQty + tol ||
+        r.projectQty > r.doQty + tol ||
+        r.unissuedQty > tol
+      );
+    });
   }, [fyDb]);
 
   const foodMemos = useMemo(
@@ -733,15 +738,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           pr: formatBnQty(r.previousRice),
           pw: formatBnQty(r.previousWheat),
           pa: formatBnQty(r.previousAtta),
-          pk: formatBnQty(r.previousKernel),
+          pk: formatBnQty(r.previousKernel, 'কার্নেল'),
           cr: formatBnQty(r.currentRice),
           cw: formatBnQty(r.currentWheat),
           ca: formatBnQty(r.currentAtta),
-          ck: formatBnQty(r.currentKernel),
+          ck: formatBnQty(r.currentKernel, 'কার্নেল'),
           tr: formatBnQty(r.cumulativeRice),
           tw: formatBnQty(r.cumulativeWheat),
           ta: formatBnQty(r.cumulativeAtta),
-          tk: formatBnQty(r.cumulativeKernel),
+          tk: formatBnQty(r.cumulativeKernel, 'কার্নেল'),
         },
         hasSignature: false,
       }));
@@ -752,15 +757,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           pr: formatBnQty(rep.totals.previousRice),
           pw: formatBnQty(rep.totals.previousWheat),
           pa: formatBnQty(rep.totals.previousAtta),
-          pk: formatBnQty(rep.totals.previousKernel),
+          pk: formatBnQty(rep.totals.previousKernel, 'কার্নেল'),
           cr: formatBnQty(rep.totals.currentRice),
           cw: formatBnQty(rep.totals.currentWheat),
           ca: formatBnQty(rep.totals.currentAtta),
-          ck: formatBnQty(rep.totals.currentKernel),
+          ck: formatBnQty(rep.totals.currentKernel, 'কার্নেল'),
           tr: formatBnQty(rep.totals.cumulativeRice),
           tw: formatBnQty(rep.totals.cumulativeWheat),
           ta: formatBnQty(rep.totals.cumulativeAtta),
-          tk: formatBnQty(rep.totals.cumulativeKernel),
+          tk: formatBnQty(rep.totals.cumulativeKernel, 'কার্নেল'),
         },
       };
       const isPortraitDist = template.orientation === 'portrait';
@@ -870,19 +875,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         serialColLabel: 'ক্রম',
         colWidths: ['5%', '23%', '8%', '13%', '13%', '13%', '13%', '12%'],
         tableLayoutFixed: true,
-        rows: activeSumRows.map((r) => ({
-          id: r.category,
-          cells: {
-            cat: r.categoryBn,
-            grain: r.grain,
-            ministry: formatBnQty(r.ministryQty),
-            dc: r.dcQty === null ? '—' : formatBnQty(r.dcQty),
-            sub: formatBnQty(r.subQty),
-            doQty: formatBnQty(r.doQty),
-            remaining: formatBnQty(r.unissuedQty),
-          },
-          hasSignature: false,
-        })),
+        rows: activeSumRows.map((r) => {
+          const sumGrain = r.category === 'কার্নেল' || r.grain.includes('কার্নেল') ? 'কার্নেল' : undefined;
+          return {
+            id: r.category,
+            cells: {
+              cat: r.categoryBn,
+              grain: r.grain,
+              ministry: formatBnQty(r.ministryQty, sumGrain),
+              dc: r.dcQty === null ? '—' : formatBnQty(r.dcQty, sumGrain),
+              sub: formatBnQty(r.subQty, sumGrain),
+              doQty: formatBnQty(r.doQty, sumGrain),
+              remaining: formatBnQty(r.unissuedQty, sumGrain),
+            },
+            hasSignature: false,
+          };
+        }),
         totalRow:
           activeSumRows.length > 0
             ? {
@@ -1090,8 +1098,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       const totTotalRice = round3(rowComputed.reduce((s, x) => s + x.totalRice, 0));
       const totOpeningStock = round3(rowComputed.reduce((s, x) => s + x.openingStock, 0));
       const totWithoutKernel = round3(rowComputed.reduce((s, x) => s + x.qtyWithoutKernel, 0));
-      const totKernelQty = round3(rowComputed.reduce((s, x) => s + x.kernelQty, 0));
-      const totWithKernel = round3(rowComputed.reduce((s, x) => s + x.qtyWithKernel, 0));
+      const totKernelQty = roundKernel(rowComputed.reduce((s, x) => s + x.kernelQty, 0));
+      const totWithKernel =
+        totKernelQty > 0
+          ? roundKernel(rowComputed.reduce((s, x) => s + x.qtyWithKernel, 0))
+          : round3(rowComputed.reduce((s, x) => s + x.qtyWithKernel, 0));
       const totAmt = round2(rowComputed.reduce((s, x) => s + x.amount, 0));
       const totTax = round2(rowComputed.reduce((s, x) => s + x.tax, 0));
 
@@ -1148,8 +1159,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 ...(includeKernel
                   ? {
                       qtyWithoutKernel: formatBnQty(qtyWithoutKernel),
-                      kernelQty: formatBnQty(kernelQty),
-                      qtyWithKernel: formatBnQty(qtyWithKernel),
+                      kernelQty: formatBnQty(kernelQty, 'কার্নেল'),
+                      qtyWithKernel: formatBnQty(
+                        qtyWithKernel,
+                        kernelQty > 0 ? 'কার্নেল' : undefined
+                      ),
                     }
                   : {
                       qty: formatBnQty(qtyWithoutKernel),
@@ -1170,8 +1184,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 totalRice: formatBnQty(totTotalRice),
                 openingStock: formatBnQty(totOpeningStock),
                 qtyWithoutKernel: formatBnQty(totWithoutKernel),
-                kernelQty: formatBnQty(totKernelQty),
-                qtyWithKernel: formatBnQty(totWithKernel),
+                kernelQty: formatBnQty(totKernelQty, 'কার্নেল'),
+                qtyWithKernel: formatBnQty(
+                  totWithKernel,
+                  totKernelQty > 0 ? 'কার্নেল' : undefined
+                ),
                 amount: formatBnMoney(totAmt),
                 tax: formatBnMoney(totTax),
               }
@@ -1444,7 +1461,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         isSignature: def.key === 'signature',
       }));
 
-      const totQty = round3(filtered.reduce((s, d) => s + d.allocationQty, 0));
+      const hasKernelDo = filtered.some(
+        (d) =>
+          d.category === 'কার্নেল' ||
+          db.ministryAllocations.some(
+            (m) => m.category === d.category && memosLikelyMatch(m.memoNo, d.ministryMemo) && m.grain === 'কার্নেল'
+          )
+      );
+      const totQty = (hasKernelDo ? roundKernel : round3)(
+        filtered.reduce((s, d) => s + d.allocationQty, 0)
+      );
       const qtyIdx = allIssueLeaves.findIndex((l) => l.key === 'qty');
 
       return {
@@ -1514,7 +1540,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               recipient: d.recipientName,
               salesCenter: d.salesCenter || '—',
               unoMemo: toBnDigits(d.unoMemo || '—'),
-              qty: formatBnQty(d.allocationQty),
+              qty: formatBnQty(
+                d.allocationQty,
+                d.category === 'কার্নেল' ||
+                  db.ministryAllocations.some(
+                    (m) => m.category === d.category && memosLikelyMatch(m.memoNo, d.ministryMemo) && m.grain === 'কার্নেল'
+                  )
+                  ? 'কার্নেল'
+                  : undefined
+              ),
               challan: challanParts.length > 0 ? challanParts.join('\n') : '—',
               signature: '',
             },
@@ -1527,7 +1561,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 label: template.totalLabel || 'মোট',
                 labelColSpan: qtyIdx,
                 values: {
-                  qty: formatBnQty(totQty),
+                  qty: formatBnQty(totQty, hasKernelDo ? 'কার্নেল' : undefined),
                 },
               }
             : null,
@@ -1991,7 +2025,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     <div className="text-[11px] text-slate-700 font-semibold">
                       <span>পূর্ববর্তী ক্রমপুঞ্জিত কার্নেল সমন্বয় ({monthlyDistPreview.fiscalYear})</span>
                       <span className="ml-2 text-slate-500">
-                        · বর্তমান মাস: {formatBnQty(monthlyDistPreview.totals.currentKernel)} · মোট ক্রমপুঞ্জিত: {formatBnQty(monthlyDistPreview.totals.cumulativeKernel)} মে.টন
+                        · বর্তমান মাস: {formatBnQty(monthlyDistPreview.totals.currentKernel, 'কার্নেল')} · মোট ক্রমপুঞ্জিত: {formatBnQty(monthlyDistPreview.totals.cumulativeKernel, 'কার্নেল')} মে.টন
                       </span>
                     </div>
                     <div className="flex items-center gap-1.5">
@@ -2016,7 +2050,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                           const trimmed = raw.trim();
                           if (trimmed === '' || /[.\u0964]$/.test(trimmed)) return;
                           const nextMap = { ...(db.officer?.monthlyDistPrevKernelByFy || {}) };
-                          nextMap[monthlyDistPreview.fiscalYear] = Math.max(0, round3(parseNum(trimmed)));
+                          nextMap[monthlyDistPreview.fiscalYear] = Math.max(0, roundKernel(parseNum(trimmed)));
                           onUpdateOfficer({ monthlyDistPrevKernelByFy: nextMap });
                         }}
                         onBlur={() => {
@@ -2026,7 +2060,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                             if (trimmed === '') {
                               delete nextMap[monthlyDistPreview.fiscalYear];
                             } else {
-                              nextMap[monthlyDistPreview.fiscalYear] = Math.max(0, round3(parseNum(trimmed)));
+                              nextMap[monthlyDistPreview.fiscalYear] = Math.max(0, roundKernel(parseNum(trimmed)));
                             }
                             onUpdateOfficer({ monthlyDistPrevKernelByFy: nextMap });
                             setPrevKernelDraft(null);
@@ -2077,7 +2111,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         ) : (
                           foodMemos.map((m) => (
                             <option key={m.memo} value={m.memo}>
-                              {toBnDigits(m.memo)} ({formatBnDate(m.date)} · {formatBnQty(m.totalQty)} মে.টন · {m.grain})
+                              {toBnDigits(m.memo)} ({formatBnDate(m.date)} · {formatBnQty(m.totalQty, m.grain)} মে.টন · {m.grain})
                             </option>
                           ))
                         )}

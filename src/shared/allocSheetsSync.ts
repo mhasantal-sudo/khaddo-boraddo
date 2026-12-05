@@ -7,6 +7,7 @@ import {
   createDefaultTemplatesMap,
   type AccountBudgetHead,
   type AccountTransaction,
+  type AccountsDataBundle,
   type AllocationCategory,
   type AllocationDatabase,
   type CategoryRate,
@@ -41,7 +42,7 @@ import {
 } from '../types/allocation';
 import { createDefaultLetterTemplates } from './letterTemplates';
 import { SOURCE_DATA_SPREADSHEET_ID, type DriveSpreadsheetFile } from '../types/grain';
-import { bnToEnDigits, fiscalYearLabel, isChallanOnOrBeforeDo, isFireServiceLabel, isPlaceholderUnion, isSamePartyName, memosLikelyMatch, namesFuzzyMatch, namesLikelyMatch, normChallanNo, normDoNo, normMemoNo, normPersonName, parseMonthYear, parseNum, round2, round3, toBnDigits, toIsoDateStr, uid, unionsLikelyMatch } from './bnUtils';
+import { bnToEnDigits, fiscalYearLabel, isChallanOnOrBeforeDo, isFireServiceLabel, isPlaceholderUnion, isSamePartyName, memosLikelyMatch, namesFuzzyMatch, namesLikelyMatch, normChallanNo, normDoNo, normMemoNo, normPersonName, parseMonthYear, parseNum, round2, round3, roundByGrain, roundKernel, toBnDigits, toIsoDateStr, uid, unionsLikelyMatch } from './bnUtils';
 import { callGasAction } from './gasBridge';
 import {
   GoogleAuthExpiredError,
@@ -60,6 +61,7 @@ import {
 } from './accountsSheetsSync';
 import { accNum, ensureAccountsData, isSalaryBillRecord, resolveBillSalaryBreakdown } from './accountsEngine';
 import { detectSalaryEntriesCorruption } from './salaryBillDistribution';
+import { enrichGrPuja2026Database } from './grPuja2026Lookup';
 
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 
@@ -1356,6 +1358,7 @@ export function buildAllocationDbFromRawTables(
         dcMemo: pickField(o, ['dcmemo', 'ডিসিস্মারক']),
         unoMemo: pickField(o, ['unomemo', 'ucfmemo', 'suballocationmemo', 'memono', 'memo', 'ইউসিএফস্মারক', 'ইউএনওস্মারক', 'উপবরাদ্দস্মারক', 'স্মারক']),
         projectNo: pickField(o, ['projectno', 'প্রকল্পনং']),
+        projectName: pickField(o, ['projectname', 'projname', 'প্রকল্পেরনাম', 'প্রকল্পনাম', 'প্রনাম']) || undefined,
         dealerAllocationId,
         challanNo: pickField(o, ['challanno', 'mainchallanno', 'মূলচালান', 'মূলচালাননং', 'চালাননং']),
         challanDate: parseDateStr(pickField(o, ['challandate', 'mainchallandate', 'চালানেরতারিখ']), doChallanDatePref),
@@ -2705,11 +2708,15 @@ export function reconcileChallansAndDOs(db: AllocationDatabase): AllocationDatab
       : d.unionName;
     const nextUnoMemo = matchedUno.unoMemo.trim() || d.unoMemo;
     const nextAllocId = d.dealerAllocationId || matchedUno.id;
+    const nextProjectNo = matchedUno.projectNo?.trim() || d.projectNo;
+    const nextProjectName = matchedUno.projectName?.trim() || d.projectName;
     if (
       nextRecipient === d.recipientName &&
       nextUnion === d.unionName &&
       nextUnoMemo === d.unoMemo &&
-      nextAllocId === d.dealerAllocationId
+      nextAllocId === d.dealerAllocationId &&
+      nextProjectNo === d.projectNo &&
+      nextProjectName === d.projectName
     ) {
       return d;
     }
@@ -2719,6 +2726,8 @@ export function reconcileChallansAndDOs(db: AllocationDatabase): AllocationDatab
       recipientName: nextRecipient,
       unionName: nextUnion,
       unoMemo: nextUnoMemo,
+      ...(nextProjectNo ? { projectNo: nextProjectNo } : {}),
+      ...(nextProjectName ? { projectName: nextProjectName } : {}),
     };
   });
 
@@ -2742,7 +2751,7 @@ export function reconcileChallansAndDOs(db: AllocationDatabase): AllocationDatab
     return del;
   });
 
-  return {
+  const reconciledDb: AllocationDatabase = {
     ...db,
     unoSuballocations: enrichedUnoSubs,
     dealerSuballocations: enrichedSubs,
@@ -2750,6 +2759,7 @@ export function reconcileChallansAndDOs(db: AllocationDatabase): AllocationDatab
     doIssues: syncedDosFromUno,
     lsdDeliveries: syncedLsdDeliveries,
   };
+  return enrichGrPuja2026Database(reconciledDb).db;
 }
 
 export async function fetchAllocationFromPublicSheet(
@@ -3028,7 +3038,7 @@ export function mergeAllocationDatabasesPreserveLocal(
     localDb.lsdDeliveries || [],
     (d) => [
       d.id,
-      `${d.deliveryType || 'do'}::${d.deliveryDate}::${d.doId || d.vInvoiceNo || d.millName || d.doNo}::${round3(d.totalRequestedQty)}::${d.createdAt}`,
+      `${d.deliveryType || 'do'}::${d.deliveryDate}::${d.doId || d.vInvoiceNo || d.millName || d.doNo}::${roundKernel(d.totalRequestedQty)}::${d.createdAt}`,
     ]
   );
   const lsdEmptyBags = mergeByKey(
@@ -3284,6 +3294,456 @@ export function mergeAllocationDatabasesPreserveLocal(
   });
 
   return { merged, preservedCount };
+}
+
+function fnv1aHash(str: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function stableRecordSig(item: unknown): string {
+  if (!item || typeof item !== 'object') return fnv1aHash(String(item ?? ''));
+  const obj = item as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => k !== 'createdAt' && k !== 'id')
+    .sort();
+  const norm: Record<string, unknown> = {};
+  for (const k of keys) {
+    const v = obj[k];
+    if (v === undefined || v === null || v === '') continue;
+    norm[k] = v;
+  }
+  return fnv1aHash(JSON.stringify(norm));
+}
+
+export function buildSyncBaselineMap(db: AllocationDatabase): Record<string, string> {
+  const map: Record<string, string> = {};
+  const addList = <T>(
+    prefix: string,
+    arr: T[] | undefined,
+    getPrimaryKey: (item: T, idx: number) => string
+  ) => {
+    if (!Array.isArray(arr)) return;
+    arr.forEach((item, idx) => {
+      const k = getPrimaryKey(item, idx);
+      if (k) map[`${prefix}:${k}`] = stableRecordSig(item);
+    });
+  };
+
+  addList('min', db.ministryAllocations, (m) => m.id || `${m.category}::${normMemoNo(m.memoNo)}`);
+  addList('dc', db.dcAllocations, (d) => d.id || `${d.category}::${normMemoNo(d.dcMemo)}`);
+  addList('dsub', db.dealerSuballocations, (s, i) => s.id || `i${i}`);
+  addList('prj', db.projects, (p) => p.id || `${p.category}::${normMemoNo(p.dcMemo)}::${p.projectNo}`);
+  addList('usub', db.unoSuballocations, (u, i) => u.id || `i${i}`);
+  addList('dob', db.doBooks, (b) => b.id || `${b.bookNo}::${b.startPage}::${b.endPage}`);
+  addList('doi', db.doIssues, (d) => d.id || (d.doNo ? `${normDoNo(d.doNo)}::${d.category}` : ''));
+  addList('chl', db.challans, (c) => {
+    const n = normChallanNo(c.challanNo);
+    return n ? `${n}::${c.challanType}` : c.id;
+  });
+  addList('fd', db.foodDealers, (d) => d.id || `${normPersonName(d.dealerName)}::${normPersonName(d.unionName)}`);
+  addList('od', db.omsDealers, (d) => d.id || `${normPersonName(d.dealerName)}::${normPersonName(d.salesCenter || d.unionName)}`);
+  addList('chm', db.chairmen, (c) => c.id || `${normPersonName(c.unionName)}::${normPersonName(c.chairmanName)}`);
+  addList('fs', db.fireServices, (f) => f.id || normPersonName(f.officeName));
+  addList('ml', db.millers, (m) => m.id || `${normPersonName(m.millerName)}::${normPersonName(m.millName)}`);
+  addList('rt', db.rates, (r) => r.category || r.id);
+  addList('lsdS', db.lsdReceiptSectors, (s) => s.id || `${s.commodity}::${s.name.trim()}`);
+  addList('lsdK', db.lsdKhamars, (k) => k.id || `${k.commodity}::${k.godownNo}::${k.khamarNo}::${k.receiptDate}`);
+  addList('lsdD', db.lsdDeliveries, (d, i) => d.id || `i${i}`);
+  addList('lsdE', db.lsdEmptyBags, (e, i) => e.id || `i${i}`);
+  addList('accTx', db.accountTransactions, (t, i) => t.id || `i${i}`);
+  addList('accBg', db.accountBudgets, (b) => b.id || `${b.fiscalYear}::${b.economicCode}`);
+  addList('sl', db.savedLetters, (l, i) => l.id || `i${i}`);
+  addList('oa', db.officialArchives, (a, i) => a.id || `i${i}`);
+
+  if (db.accounts) {
+    addList('aReg1', db.accounts.reg1, (r, i) => r.id || `i${i}`);
+    addList('aBill', db.accounts.bills, (b, i) => b.id || `i${i}`);
+    addList('aPm', db.accounts.payMaster, (p) => `${bnToEnDigits(p.fy || '').trim()}::${p.id || String(p.name || '').trim().toLowerCase()}`);
+    addList('aSal', db.accounts.salary, (s, i) => s.id || `i${i}`);
+    addList('aKha', db.accounts.kha, (k) => k.id || `${k.fy}::${k.code}`);
+    addList('aMexp', db.accounts.mexp, (m) => m.id || `${m.fy}::${m.month}`);
+    addList('aNotes', db.accounts.notes, (n) => n.id || `${n.fy}::${n.key}`);
+    addList('aSec', db.accounts.sectors, (s) => s.code);
+  }
+
+  return map;
+}
+
+export function mergeAllocationDatabasesThreeWay(
+  localDb: AllocationDatabase,
+  remoteDb: AllocationDatabase,
+  baselineMap: Record<string, string> | null,
+  opts?: {
+    deletedChallanKeys?: Set<string>;
+    respectLocalDeletions?: boolean;
+    preferRemoteOnBothModified?: boolean;
+  }
+): {
+  merged: AllocationDatabase;
+  needsPushBack: boolean;
+  importedFromRemoteCount: number;
+} {
+  let needsPushBack = false;
+  let importedFromRemoteCount = 0;
+  const respectLocalDeletions = Boolean(opts?.respectLocalDeletions);
+  const preferRemoteOnBoth = Boolean(opts?.preferRemoteOnBothModified);
+
+  const mergeCollection = <T>(
+    prefix: string,
+    localArr: T[] | undefined,
+    remoteArr: T[] | undefined,
+    getKeys: (item: T) => string[],
+    getBaselineKey: (item: T, idx: number) => string
+  ): T[] => {
+    const safeLocal = Array.isArray(localArr) ? localArr : [];
+    const safeRemote = Array.isArray(remoteArr) ? remoteArr : [];
+
+    if (safeLocal.length === 0 && safeRemote.length === 0) return [];
+
+    const remoteByAnyKey = new Map<string, { item: T; idx: number }>();
+    safeRemote.forEach((r, idx) => {
+      for (const k of getKeys(r)) {
+        if (k && !remoteByAnyKey.has(k)) {
+          remoteByAnyKey.set(k, { item: r, idx });
+        }
+      }
+    });
+
+    const matchedRemoteIndices = new Set<number>();
+    const out: T[] = [];
+
+    for (let li = 0; li < safeLocal.length; li++) {
+      const l = safeLocal[li];
+      const lKeys = getKeys(l).filter(Boolean);
+      let matchedRemote: { item: T; idx: number } | undefined;
+      for (const k of lKeys) {
+        const hit = remoteByAnyKey.get(k);
+        if (hit && !matchedRemoteIndices.has(hit.idx)) {
+          matchedRemote = hit;
+          break;
+        }
+      }
+
+      if (!matchedRemote) {
+        // Only in local
+        out.push(l);
+        needsPushBack = true;
+        continue;
+      }
+
+      matchedRemoteIndices.add(matchedRemote.idx);
+      const r = matchedRemote.item;
+      const lSig = stableRecordSig(l);
+      const rSig = stableRecordSig(r);
+      if (lSig === rSig) {
+        out.push(r);
+        continue;
+      }
+
+      const bKey = `${prefix}:${getBaselineKey(l, li)}`;
+      const rBKey = `${prefix}:${getBaselineKey(r, matchedRemote.idx)}`;
+      const baseSig = baselineMap ? baselineMap[bKey] ?? baselineMap[rBKey] : undefined;
+
+      if (baseSig !== undefined) {
+        const localChanged = lSig !== baseSig;
+        const remoteChanged = rSig !== baseSig;
+        if (remoteChanged && !localChanged) {
+          // Edited directly in Google Sheet! Preserve Sheet edit.
+          out.push(r);
+          importedFromRemoteCount += 1;
+        } else if (localChanged && !remoteChanged) {
+          // Edited in App only. Keep App edit & mark push.
+          out.push(l);
+          needsPushBack = true;
+        } else if (preferRemoteOnBoth) {
+          out.push(r);
+          importedFromRemoteCount += 1;
+        } else {
+          out.push(l);
+          needsPushBack = true;
+        }
+      } else {
+        // No baseline yet for this row
+        if (preferRemoteOnBoth) {
+          out.push(r);
+          importedFromRemoteCount += 1;
+        } else {
+          out.push(l);
+          needsPushBack = true;
+        }
+      }
+    }
+
+    // Items present ONLY in remote (Google Sheet)
+    for (let ri = 0; ri < safeRemote.length; ri++) {
+      if (matchedRemoteIndices.has(ri)) continue;
+      const r = safeRemote[ri];
+      const rBKey = `${prefix}:${getBaselineKey(r, ri)}`;
+      const existedAtBaseline = Boolean(baselineMap && baselineMap[rBKey] !== undefined);
+
+      if (prefix === 'chl') {
+        const c = r as unknown as ChallanRecord;
+        const n = normChallanNo(c.challanNo);
+        const ck = n ? `${n}::${c.challanType}` : `id::${c.id}`;
+        if (opts?.deletedChallanKeys?.has(ck)) continue;
+      }
+
+      if (respectLocalDeletions && existedAtBaseline) {
+        // Existed at last sync and was explicitly deleted locally
+        needsPushBack = true;
+        continue;
+      }
+
+      // Direct entry in Google Sheet (not seen at baseline, or not deleting) -> ALWAYS preserve!
+      out.push(r);
+      importedFromRemoteCount += 1;
+    }
+
+    return out;
+  };
+
+  const ministryAllocations = mergeCollection(
+    'min',
+    localDb.ministryAllocations,
+    remoteDb.ministryAllocations,
+    (m) => [m.id, `${m.category}::${normMemoNo(m.memoNo)}`],
+    (m) => m.id || `${m.category}::${normMemoNo(m.memoNo)}`
+  );
+  const dcAllocations = mergeCollection(
+    'dc',
+    localDb.dcAllocations,
+    remoteDb.dcAllocations,
+    (d) => [d.id, `${d.category}::${normMemoNo(d.dcMemo)}`],
+    (d) => d.id || `${d.category}::${normMemoNo(d.dcMemo)}`
+  );
+  const dealerSuballocations = mergeCollection(
+    'dsub',
+    localDb.dealerSuballocations,
+    remoteDb.dealerSuballocations,
+    (s) => [s.id],
+    (s, i) => s.id || `i${i}`
+  );
+  const projects = mergeCollection(
+    'prj',
+    localDb.projects,
+    remoteDb.projects,
+    (p) => [p.id, `${p.category}::${normMemoNo(p.dcMemo)}::${p.projectNo}`],
+    (p) => p.id || `${p.category}::${normMemoNo(p.dcMemo)}::${p.projectNo}`
+  );
+  const unoSuballocations = mergeCollection(
+    'usub',
+    localDb.unoSuballocations,
+    remoteDb.unoSuballocations,
+    (u) => [u.id],
+    (u, i) => u.id || `i${i}`
+  );
+  const doBooks = mergeCollection(
+    'dob',
+    localDb.doBooks,
+    remoteDb.doBooks,
+    (b) => [b.id, `${b.bookNo}::${b.startPage}::${b.endPage}`],
+    (b) => b.id || `${b.bookNo}::${b.startPage}::${b.endPage}`
+  );
+  const doIssues = mergeCollection(
+    'doi',
+    localDb.doIssues,
+    remoteDb.doIssues,
+    (d) => [d.id, d.doNo ? `${normDoNo(d.doNo)}::${d.category}` : ''],
+    (d) => d.id || (d.doNo ? `${normDoNo(d.doNo)}::${d.category}` : '')
+  );
+  const challansRaw = mergeCollection(
+    'chl',
+    localDb.challans,
+    remoteDb.challans,
+    (c) => {
+      const n = normChallanNo(c.challanNo);
+      return [c.id, n ? `${n}::${c.challanType}` : ''];
+    },
+    (c) => {
+      const n = normChallanNo(c.challanNo);
+      return n ? `${n}::${c.challanType}` : c.id;
+    }
+  );
+  const challans = sortChallansCleanly(deduplicateChallanRecords(challansRaw));
+
+  const foodDealers = mergeCollection(
+    'fd',
+    localDb.foodDealers,
+    remoteDb.foodDealers,
+    (d) => [d.id, `${normPersonName(d.dealerName)}::${normPersonName(d.unionName)}`],
+    (d) => d.id || `${normPersonName(d.dealerName)}::${normPersonName(d.unionName)}`
+  );
+  const omsDealers = mergeCollection(
+    'od',
+    localDb.omsDealers,
+    remoteDb.omsDealers,
+    (d) => [d.id, `${normPersonName(d.dealerName)}::${normPersonName(d.salesCenter || d.unionName)}`],
+    (d) => d.id || `${normPersonName(d.dealerName)}::${normPersonName(d.salesCenter || d.unionName)}`
+  );
+  const chairmen = mergeCollection(
+    'chm',
+    localDb.chairmen,
+    remoteDb.chairmen,
+    (c) => [c.id, `${normPersonName(c.unionName)}::${normPersonName(c.chairmanName)}`],
+    (c) => c.id || `${normPersonName(c.unionName)}::${normPersonName(c.chairmanName)}`
+  );
+  const fireServices = mergeCollection(
+    'fs',
+    localDb.fireServices,
+    remoteDb.fireServices,
+    (f) => [f.id, normPersonName(f.officeName)],
+    (f) => f.id || normPersonName(f.officeName)
+  );
+  const millers = mergeCollection(
+    'ml',
+    localDb.millers,
+    remoteDb.millers,
+    (m) => [m.id, `${normPersonName(m.millerName)}::${normPersonName(m.millName)}`],
+    (m) => m.id || `${normPersonName(m.millerName)}::${normPersonName(m.millName)}`
+  );
+  const rates = mergeCollection(
+    'rt',
+    localDb.rates,
+    remoteDb.rates,
+    (r) => [r.category, r.id],
+    (r) => r.category || r.id
+  );
+  const lsdReceiptSectors = mergeCollection(
+    'lsdS',
+    localDb.lsdReceiptSectors,
+    remoteDb.lsdReceiptSectors,
+    (s) => [s.id, `${s.commodity}::${s.name.trim()}`],
+    (s) => s.id || `${s.commodity}::${s.name.trim()}`
+  );
+  const lsdKhamars = mergeCollection(
+    'lsdK',
+    localDb.lsdKhamars,
+    remoteDb.lsdKhamars,
+    (k) => [k.id, k.khamarNo ? `${k.commodity}::${k.godownNo}::${k.khamarNo}::${k.receiptDate}` : ''],
+    (k) => k.id || `${k.commodity}::${k.godownNo}::${k.khamarNo}::${k.receiptDate}`
+  );
+  const lsdDeliveries = mergeCollection(
+    'lsdD',
+    localDb.lsdDeliveries,
+    remoteDb.lsdDeliveries,
+    (d) => [
+      d.id,
+      `${d.deliveryType || 'do'}::${d.deliveryDate}::${d.doId || d.vInvoiceNo || d.millName || d.doNo}::${roundKernel(d.totalRequestedQty)}::${d.createdAt}`,
+    ],
+    (d, i) => d.id || `i${i}`
+  );
+  const lsdEmptyBags = mergeCollection(
+    'lsdE',
+    localDb.lsdEmptyBags,
+    remoteDb.lsdEmptyBags,
+    (e) => [e.id],
+    (e, i) => e.id || `i${i}`
+  );
+  const accountTransactions = mergeCollection(
+    'accTx',
+    localDb.accountTransactions,
+    remoteDb.accountTransactions,
+    (t) => [t.id],
+    (t, i) => t.id || `i${i}`
+  );
+  const accountBudgets = mergeCollection(
+    'accBg',
+    localDb.accountBudgets,
+    remoteDb.accountBudgets,
+    (b) => [b.id, `${b.fiscalYear}::${b.economicCode}`],
+    (b) => b.id || `${b.fiscalYear}::${b.economicCode}`
+  );
+  const savedLetters = mergeCollection(
+    'sl',
+    localDb.savedLetters,
+    remoteDb.savedLetters,
+    (l) => [l.id],
+    (l, i) => l.id || `i${i}`
+  );
+  const officialArchives = mergeCollection(
+    'oa',
+    localDb.officialArchives,
+    remoteDb.officialArchives,
+    (a) => [a.id],
+    (a, i) => a.id || `i${i}`
+  );
+
+  let accounts = remoteDb.accounts;
+  if (!hasPopulatedAccountsData(remoteDb.accounts) && hasPopulatedAccountsData(localDb.accounts)) {
+    accounts = localDb.accounts;
+    needsPushBack = true;
+  } else if (localDb.accounts && remoteDb.accounts) {
+    const la = localDb.accounts;
+    const ra = remoteDb.accounts;
+    const pmKey = (p: AccountsDataBundle['payMaster'][number]) =>
+      `${bnToEnDigits(p.fy || '').trim()}::${p.id}`;
+    const pmNameKey = (p: AccountsDataBundle['payMaster'][number]) =>
+      `${bnToEnDigits(p.fy || '').trim()}::${String(p.name || '').trim().toLowerCase()}`;
+    accounts = {
+      settings: {
+        ...(ra.settings || {}),
+        ...(la.settings || {}),
+        procRatesByFy: {
+          ...(ra.settings?.procRatesByFy || {}),
+          ...(la.settings?.procRatesByFy || {}),
+        },
+      },
+      sectors: mergeCollection('aSec', la.sectors, ra.sectors, (s) => [s.code], (s) => s.code),
+      taxRates: { ...(ra.taxRates || {}), ...(la.taxRates || {}) },
+      reg1: mergeCollection('aReg1', la.reg1, ra.reg1, (r) => [r.id], (r, i) => r.id || `i${i}`),
+      bills: mergeCollection('aBill', la.bills, ra.bills, (b) => [b.id], (b, i) => b.id || `i${i}`),
+      payMaster: mergeCollection(
+        'aPm',
+        la.payMaster,
+        ra.payMaster,
+        (p) => [pmKey(p), pmNameKey(p)],
+        (p) => `${bnToEnDigits(p.fy || '').trim()}::${p.id || String(p.name || '').trim().toLowerCase()}`
+      ),
+      salary: mergeCollection('aSal', la.salary, ra.salary, (s) => [s.id], (s, i) => s.id || `i${i}`),
+      kha: mergeCollection('aKha', la.kha, ra.kha, (k) => [k.id, `${k.fy}::${k.code}`], (k) => k.id || `${k.fy}::${k.code}`),
+      mexp: mergeCollection('aMexp', la.mexp, ra.mexp, (m) => [m.id, `${m.fy}::${m.month}`], (m) => m.id || `${m.fy}::${m.month}`),
+      notes: mergeCollection('aNotes', la.notes, ra.notes, (n) => [n.id, `${n.fy}::${n.key}`], (n) => n.id || `${n.fy}::${n.key}`),
+    };
+  } else if (localDb.accounts && !remoteDb.accounts) {
+    accounts = localDb.accounts;
+    needsPushBack = true;
+  }
+
+  const merged = reconcileChallansAndDOs({
+    ...remoteDb,
+    ...localDb,
+    ministryAllocations,
+    dcAllocations,
+    dealerSuballocations,
+    projects,
+    unoSuballocations,
+    doBooks,
+    doIssues,
+    challans,
+    foodDealers,
+    omsDealers,
+    chairmen,
+    fireServices,
+    millers,
+    rates,
+    lsdReceiptSectors:
+      lsdReceiptSectors.length > 0 ? lsdReceiptSectors : localDb.lsdReceiptSectors || remoteDb.lsdReceiptSectors,
+    lsdKhamars,
+    lsdDeliveries,
+    lsdEmptyBags,
+    accounts,
+    accountTransactions,
+    accountBudgets,
+    savedLetters,
+    officialArchives,
+  });
+
+  return { merged, needsPushBack, importedFromRemoteCount };
 }
 
 export function countAllocationDatabaseRecords(db: AllocationDatabase | undefined | null): number {
@@ -3602,7 +4062,7 @@ export function recoverMissingChallansFromDOs(db: AllocationDatabase): {
         bankName: '',
         doNo: d.doNo,
         doDate: d.issueDate,
-        allocationQty: d.allocationQty > 0 ? round3(d.allocationQty) : undefined,
+        allocationQty: d.allocationQty > 0 ? roundByGrain(d.allocationQty, d.category) : undefined,
         recordedAmount: round2(recAmt),
         depositedAmount: round2(depAmt),
         note: 'ডিও রেকর্ড থেকে পুনরুদ্ধার',
@@ -3640,7 +4100,7 @@ export function recoverMissingChallansFromDOs(db: AllocationDatabase): {
         bankName: '',
         doNo: d.doNo,
         doDate: d.issueDate,
-        allocationQty: d.allocationQty > 0 ? round3(d.allocationQty) : undefined,
+        allocationQty: d.allocationQty > 0 ? roundByGrain(d.allocationQty, d.category) : undefined,
         recordedAmount: round2(recTax),
         depositedAmount: round2(depTax),
         note: 'ডিও রেকর্ড থেকে পুনরুদ্ধার',
@@ -3919,7 +4379,7 @@ export function parseChallanRowsFromTable(
       'taxAmount', 'depositedTaxAmount', 'আয়কর টাকা', 'আয়কর টাকা', 'আয়করের পরিমাণ', 'আয়করের পরিমাণ',
     ]);
 
-    const parsedQty = qty > 0 ? round3(qty) : undefined;
+    const parsedQty = qty > 0 ? roundByGrain(qty, baseCategory) : undefined;
     const rawRowId = pickField(r, ['ID', 'id']);
     const baseRowId = rawRowId ? rawRowId.replace(/-(TAX|MAIN)$/i, '').trim() : '';
 

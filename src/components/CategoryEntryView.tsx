@@ -53,14 +53,18 @@ import {
   formatBnInt,
   formatBnMoney,
   formatBnQty,
+  formatEnQtyStr,
   getEffectiveDefaultFy,
   isDateInFiscalYear,
   listFiscalYearOptions,
   memosLikelyMatch,
   normMemoNo,
   parseNum,
+  qtyToleranceByGrain,
   round2,
   round3,
+  roundByGrain,
+  roundKernel,
   toBnDigits,
   todayIsoDate,
 } from '../shared/bnUtils';
@@ -87,8 +91,19 @@ import {
   type ScannedLetterStage,
 } from '../shared/scannedLetterStore';
 import type { ActionResult } from '../store/useAllocationStore';
+import {
+  buildApprovedDuplicateKey,
+  findMemoUsageInCategory,
+  type AllocationMemoStage,
+  type DuplicateMemoCheckResult,
+} from '../shared/memoDuplicateGuard';
 import { DOWorkspaceView } from './DOWorkspaceView';
+import {
+  DuplicateMemoAlertModal,
+  DuplicateMemoInlineBanner,
+} from './DuplicateMemoAlertModal';
 import { ScannedLetterViewerModal } from './ScannedLetterViewerModal';
+import { InAppCameraModal } from './InAppCameraModal';
 
 export type EntryStageKey = 'ministry' | 'dc' | 'uno' | 'ucf';
 
@@ -113,6 +128,7 @@ interface CategoryEntryViewProps {
     phase?: number;
     comment?: string;
     scannedLetterId?: string;
+    allowDuplicateMemo?: boolean;
   }) => ActionResult;
   onUpdateMinistry?: (
     id: string,
@@ -124,6 +140,7 @@ interface CategoryEntryViewProps {
       phase?: number;
       comment?: string;
       scannedLetterId?: string;
+      allowDuplicateMemo?: boolean;
     }
   ) => ActionResult;
   onDeleteMinistry: (id: string) => void;
@@ -136,6 +153,7 @@ interface CategoryEntryViewProps {
       allocationQty: number;
       comment?: string;
       scannedLetterId?: string;
+      allowDuplicateMemo?: boolean;
     },
     attachedProjects?: Array<{
       projectNo: string;
@@ -155,6 +173,7 @@ interface CategoryEntryViewProps {
       allocationQty: number;
       comment?: string;
       scannedLetterId?: string;
+      allowDuplicateMemo?: boolean;
     }
   ) => ActionResult;
   onDeleteDC: (id: string) => void;
@@ -453,6 +472,19 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   const stageScanInputRefs = useRef<
     Partial<Record<'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf', HTMLInputElement | null>>
   >({});
+  const stageCamInputRefs = useRef<
+    Partial<Record<'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf', HTMLInputElement | null>>
+  >({});
+  const [inAppCameraSlot, setInAppCameraSlot] = useState<
+    | {
+        kind: 'stage';
+        slot: 'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf';
+        ocrStage: AllocationStageOcrType;
+        targetCat: AllocationCategory;
+      }
+    | { kind: 'dcOcr' }
+    | null
+  >(null);
 
   // Office-level ("দপ্তরভিত্তিক") Ministry Entry state
   const [editingOfficeMinId, setEditingOfficeMinId] = useState<string | null>(null);
@@ -556,6 +588,68 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     if (isDealerOrEpFlow) return 'dealer';
     return meta.supportsProjects ? 'project' : 'chairman';
   });
+
+  // Duplicate memo warning modal & pre-approved AI-scan bypass keys
+  const [dupPrompt, setDupPrompt] = useState<{
+    sourceKind: 'manual' | 'ai';
+    match: DuplicateMemoCheckResult;
+    onConfirm: () => void;
+    onCancel?: () => void;
+  } | null>(null);
+  const [approvedDupKeys, setApprovedDupKeys] = useState<Record<string, boolean>>({});
+  const markApprovedDup = useCallback(
+    (stage: AllocationMemoStage, cat: AllocationCategory, memo: string) => {
+      const k = buildApprovedDuplicateKey(stage, cat, memo);
+      setApprovedDupKeys((prev) => ({ ...prev, [k]: true }));
+    },
+    []
+  );
+  const isApprovedDup = useCallback(
+    (stage: AllocationMemoStage, cat: AllocationCategory, memo: string) =>
+      Boolean(approvedDupKeys[buildApprovedDuplicateKey(stage, cat, memo)]),
+    [approvedDupKeys]
+  );
+
+  const officeMinDupMatch = useMemo(
+    () =>
+      findMemoUsageInCategory(db, {
+        category: offMinCat,
+        memoNo: offMinMemo,
+        stage: 'ministry',
+        excludeId: editingOfficeMinId || undefined,
+      }),
+    [db, offMinCat, offMinMemo, editingOfficeMinId]
+  );
+  const minDupMatch = useMemo(
+    () =>
+      findMemoUsageInCategory(db, {
+        category: selectedCategory,
+        memoNo: minMemo,
+        stage: 'ministry',
+        excludeId: editingMinId || undefined,
+      }),
+    [db, selectedCategory, minMemo, editingMinId]
+  );
+  const dcDupMatch = useMemo(
+    () =>
+      findMemoUsageInCategory(db, {
+        category: selectedCategory,
+        memoNo: dcMemo,
+        stage: 'dc',
+        excludeId: editingDcId || undefined,
+      }),
+    [db, selectedCategory, dcMemo, editingDcId]
+  );
+  const subUnoDupMatch = useMemo(
+    () =>
+      findMemoUsageInCategory(db, {
+        category: selectedCategory,
+        memoNo: subUnoMemo,
+        stage: isDealerOrEpFlow ? 'ucf' : 'uno',
+        ignoreSourceMemoMatch: subSourceMemo,
+      }),
+    [db, selectedCategory, subUnoMemo, isDealerOrEpFlow, subSourceMemo]
+  );
 
   // Pending project selection, transfer & lock state (for GR & Kabikha UNO project-only entry)
   const [localProjectUnlocked, setLocalProjectUnlocked] = useState(false);
@@ -670,19 +764,59 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     [db.dcAllocations, selectedCategory, selectedFy, db.officer]
   );
 
+  const getCatOrMinKernel = useCallback(
+    (cat: AllocationCategory, minMemo?: string): 'কার্নেল' | undefined => {
+      if (cat === 'কার্নেল') return 'কার্নেল';
+      if (
+        minMemo &&
+        db.ministryAllocations.some(
+          (m) =>
+            m.category === cat &&
+            m.grain === 'কার্নেল' &&
+            memosLikelyMatch(m.memoNo, minMemo)
+        )
+      ) {
+        return 'কার্নেল';
+      }
+      return undefined;
+    },
+    [db.ministryAllocations]
+  );
+
   const availableMinistryMemos = useMemo(
-    () => catMinistryList.filter((m) => getMinistryUsage(selectedCategory, m.memoNo).remaining > 0.0005),
+    () =>
+      catMinistryList.filter(
+        (m) =>
+          getMinistryUsage(selectedCategory, m.memoNo).remaining >
+          qtyToleranceByGrain(
+            m.grain === 'কার্নেল' || selectedCategory === 'কার্নেল' ? 'কার্নেল' : undefined
+          )
+      ),
     [catMinistryList, getMinistryUsage, selectedCategory]
   );
 
   const availableDCMemos = useMemo(
-    () => catDCList.filter((d) => getDCUsage(selectedCategory, d.dcMemo).remaining > 0.0005),
-    [catDCList, getDCUsage, selectedCategory]
+    () =>
+      catDCList.filter(
+        (d) =>
+          getDCUsage(selectedCategory, d.dcMemo).remaining >
+          qtyToleranceByGrain(getCatOrMinKernel(selectedCategory, d.ministryMemo))
+      ),
+    [catDCList, getDCUsage, selectedCategory, getCatOrMinKernel]
   );
 
   const catRate = useMemo(
     () => db.rates.find((r) => r.category === selectedCategory) || { unitPrice: 0, taxRate: 0 },
     [db.rates, selectedCategory]
+  );
+
+  const isOfficeMinKernel = offMinCat === 'কার্নেল' || offMinGrain === 'কার্নেল';
+  const isMinStepKernel = selectedCategory === 'কার্নেল' || minGrain === 'কার্নেল';
+  const isDcKernel = useMemo(
+    () =>
+      selectedCategory === 'কার্নেল' ||
+      Boolean(getCatOrMinKernel(selectedCategory, dcMinMemo)),
+    [selectedCategory, dcMinMemo, getCatOrMinKernel]
   );
 
   const subSourceGrain = useMemo<GrainType>(() => {
@@ -1267,7 +1401,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     slot: 'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf',
     ocrStage: AllocationStageOcrType,
     targetCat: AllocationCategory,
-    fileList: FileList | null
+    fileList: FileList | File[] | null
   ) => {
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList).slice(0, 6);
@@ -1354,306 +1488,292 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         ? ocrRes.memoDateIso.trim()
         : '';
 
-      if (slot === 'officeMin') {
-        const matchedCat = ocrRes.categoryHint
+      const matchedOfficeCat =
+        slot === 'officeMin' && ocrRes.categoryHint
           ? CATEGORIES.find(
               (c) =>
                 c.category === ocrRes.categoryHint ||
                 scoreNameMatch(ocrRes.categoryHint, c.category) >= 60
             )?.category
           : undefined;
-        if (matchedCat && !editingOfficeMinId) {
-          setOffMinCat(matchedCat);
-          setOffMinGrain(CATEGORY_BY_NAME[matchedCat]?.defaultGrain || 'চাল');
-        }
-        if (ocrRes.memoNo) setOffMinMemo(ocrRes.memoNo.trim());
-        if (validIso) setOffMinDate(validIso);
-        if (ocrRes.allocationQtyMt > 0) setOffMinQty(round3(ocrRes.allocationQtyMt).toFixed(3));
-        if (GRAIN_OPTIONS.includes(ocrRes.grain as GrainType)) {
-          setOffMinGrain(ocrRes.grain as GrainType);
-        }
-        if (ocrRes.phase >= 1 && ocrRes.phase <= 4) {
-          setOffMinPhase(String(Math.round(ocrRes.phase)));
-        }
-        if (ocrRes.comment) setOffMinComment(ocrRes.comment.trim());
-      } else if (slot === 'ministry') {
-        if (ocrRes.memoNo) setMinMemo(ocrRes.memoNo.trim());
-        if (validIso) setMinDate(validIso);
-        if (ocrRes.allocationQtyMt > 0) setMinQty(round3(ocrRes.allocationQtyMt).toFixed(3));
-        if (GRAIN_OPTIONS.includes(ocrRes.grain as GrainType)) {
-          setMinGrain(ocrRes.grain as GrainType);
-        }
-        if (ocrRes.phase >= 1 && ocrRes.phase <= 4) {
-          setMinPhase(String(Math.round(ocrRes.phase)));
-        }
-        if (ocrRes.comment) setMinComment(ocrRes.comment.trim());
-      } else if (slot === 'dc') {
-        if (ocrRes.sourceMemoHint) {
-          const pool = editingDcId ? catMinistryList : availableMinistryMemos;
-          const matchedMin = pool.find(
-            (m) =>
-              memosLikelyMatch(m.memoNo, ocrRes.sourceMemoHint) ||
-              normMemoNo(ocrRes.sourceMemoHint).includes(normMemoNo(m.memoNo))
-          );
-          if (matchedMin) {
-            setDcMinMemo(matchedMin.memoNo);
-            setInspectedMinMemo(matchedMin.memoNo);
-          }
-        }
-        if (ocrRes.memoNo) setDcMemo(ocrRes.memoNo.trim());
-        if (validIso) setDcDate(validIso);
-        let nextQty = round3(Number(ocrRes.allocationQtyMt) || 0);
-        if (meta.supportsProjects && !editingDcId && (ocrRes.allocations || []).length > 0) {
-          const parsedProjects: ProjectDraft[] = ocrRes.allocations.map((a, idx) => ({
-            projectNo: (a.projectNo || '').trim() || toBnDigits(String(idx + 1)),
-            projectName: (a.projectName || '').trim(),
-            presidentName: (a.recipientName || '').trim(),
-            unionName: matchKnownUnionName(a.unionName || '', a.projectName || ''),
-            allocationQty:
-              a.allocationQtyMt > 0 ? round3(a.allocationQtyMt).toFixed(3) : '',
-          }));
-          setProjectDrafts(parsedProjects);
-          const projSum = round3(
-            parsedProjects.reduce((s, p) => s + parseNum(p.allocationQty), 0)
-          );
-          if (nextQty <= 0 && projSum > 0) nextQty = projSum;
-        }
-        if (nextQty > 0) setDcQty(nextQty.toFixed(3));
-      } else if (slot === 'ucf') {
-        if (ocrRes.sourceMemoHint) {
-          const pool = meta.requiresDC ? catDCList : catMinistryList;
-          const matchedSrc = pool.find((x) => {
-            const memo = 'dcMemo' in x ? x.dcMemo : x.memoNo;
-            return (
-              memosLikelyMatch(memo, ocrRes.sourceMemoHint) ||
-              normMemoNo(ocrRes.sourceMemoHint).includes(normMemoNo(memo))
-            );
-          });
-          if (matchedSrc) {
-            const memo = 'dcMemo' in matchedSrc ? matchedSrc.dcMemo : matchedSrc.memoNo;
-            setSubSourceMemo(memo);
-            setInspectedSubSourceMemo(memo);
-          }
-        }
-        if (ocrRes.memoNo) setSubUnoMemo(ocrRes.memoNo.trim());
-        if (validIso) setSubUnoDate(validIso);
 
-        const extractedRows = ocrRes.allocations || [];
-        if (extractedRows.length > 0) {
-          if (isSubKernel) {
-            setDealerBatchState((prev) => {
-              const next = { ...prev };
-              for (const row of extractedRows) {
-                let bestId = '';
-                let bestScore = 0;
-                for (const m of db.millers) {
-                  const name = getMillerRecipientName(m, millerRoles[m.id] || m.recipientRole || 'mill');
-                  const sc = Math.max(
-                    scoreNameMatch(row.recipientName, name),
-                    scoreNameMatch(row.recipientName, m.millName || '')
-                  );
-                  if (sc > bestScore) {
-                    bestScore = sc;
-                    bestId = m.id;
-                  }
-                }
-                if (bestId && bestScore >= 25 && row.allocationQtyMt > 0) {
-                  next[bestId] = {
-                    ...(next[bestId] || { cards: 0, unused: 0 }),
-                    selected: true,
-                    qty: round3(row.allocationQtyMt).toFixed(3),
-                  };
-                }
-              }
-              return next;
-            });
-          } else if (meta.flowType === 'dealer_food') {
-            setDealerBatchState((prev) => {
-              const next = { ...prev };
-              for (const row of extractedRows) {
-                let bestId = '';
-                let bestScore = 0;
-                for (const d of db.foodDealers) {
-                  const sc =
-                    scoreNameMatch(row.recipientName, d.dealerName) +
-                    (scoreNameMatch(row.unionName, d.unionName) >= 40 ? 20 : 0);
-                  if (sc > bestScore) {
-                    bestScore = sc;
-                    bestId = d.id;
-                  }
-                }
-                if (bestId && bestScore >= 25) {
-                  const cur = next[bestId] || { selected: false, cards: 0, unused: 0, qty: '0.000' };
-                  const cards = row.cardCount > 0 ? Math.round(row.cardCount) : cur.cards;
-                  const qtyVal =
-                    row.allocationQtyMt > 0
-                      ? round3(row.allocationQtyMt)
-                      : cards > 0
-                        ? round3(Math.max(0, cards - cur.unused) * 0.03)
-                        : parseNum(cur.qty);
-                  next[bestId] = {
-                    ...cur,
-                    selected: qtyVal > 0 || cards > 0,
-                    cards,
-                    qty: qtyVal.toFixed(3),
-                  };
-                }
-              }
-              return next;
-            });
-          } else if (meta.flowType === 'dealer_oms') {
-            setDealerBatchState((prev) => {
-              const next = { ...prev };
-              for (const row of extractedRows) {
-                let bestKey = '';
-                let bestScore = 0;
-                for (const d of filteredOmsDealers) {
-                  const area = d.areaType === 'পৌরসভা' ? d.municipality : d.unionName;
-                  const sc =
-                    scoreNameMatch(row.recipientName, d.dealerName) +
-                    scoreNameMatch(row.salesCenter, d.salesCenter) * 0.4 +
-                    (scoreNameMatch(row.unionName, area) >= 40 ? 15 : 0);
-                  if (sc > bestScore) {
-                    bestScore = sc;
-                    bestKey = d.key;
-                  }
-                }
-                if (bestKey && bestScore >= 25) {
-                  const cur = next[bestKey] || { selected: false, cards: 0, unused: 0, qty: '0.000' };
-                  const cards = row.cardCount > 0 ? Math.round(row.cardCount) : cur.cards;
-                  const qtyVal =
-                    row.allocationQtyMt > 0 ? round3(row.allocationQtyMt) : parseNum(cur.qty);
-                  next[bestKey] = {
-                    ...cur,
-                    selected: qtyVal > 0,
-                    cards,
-                    qty: qtyVal.toFixed(3),
-                  };
-                }
-              }
-              return next;
-            });
-          } else if (meta.flowType === 'ep') {
-            setDealerBatchState((prev) => {
-              const next = { ...prev };
-              for (const row of extractedRows) {
-                let bestId = '';
-                let bestScore = 0;
-                for (const f of db.fireServices) {
-                  const sc = scoreNameMatch(row.recipientName, f.officeName);
-                  if (sc > bestScore) {
-                    bestScore = sc;
-                    bestId = f.id;
-                  }
-                }
-                if (bestId && bestScore >= 25 && row.allocationQtyMt > 0) {
-                  next[bestId] = {
-                    ...(next[bestId] || { cards: 0, unused: 0 }),
-                    selected: true,
-                    qty: round3(row.allocationQtyMt).toFixed(3),
-                  };
-                }
-              }
-              return next;
-            });
+      const applyScanToForm = () => {
+        if (slot === 'officeMin') {
+          if (matchedOfficeCat && !editingOfficeMinId) {
+            setOffMinCat(matchedOfficeCat);
+            setOffMinGrain(CATEGORY_BY_NAME[matchedOfficeCat]?.defaultGrain || 'চাল');
           }
-        }
-      } else if (slot === 'uno') {
-        if (ocrRes.sourceMemoHint) {
-          const pool = meta.requiresDC ? catDCList : catMinistryList;
-          const matchedSrc = pool.find((x) => {
-            const memo = 'dcMemo' in x ? x.dcMemo : x.memoNo;
-            return (
-              memosLikelyMatch(memo, ocrRes.sourceMemoHint) ||
-              normMemoNo(ocrRes.sourceMemoHint).includes(normMemoNo(memo))
-            );
-          });
-          if (matchedSrc) {
-            const memo = 'dcMemo' in matchedSrc ? matchedSrc.dcMemo : matchedSrc.memoNo;
-            setSubSourceMemo(memo);
-            setInspectedSubSourceMemo(memo);
+          if (ocrRes.memoNo) setOffMinMemo(ocrRes.memoNo.trim());
+          if (validIso) setOffMinDate(validIso);
+          const effOffKernel =
+            ocrRes.grain === 'কার্নেল' || (matchedOfficeCat || offMinCat) === 'কার্নেল'
+              ? 'কার্নেল'
+              : undefined;
+          if (ocrRes.allocationQtyMt > 0) {
+            setOffMinQty(formatEnQtyStr(ocrRes.allocationQtyMt, effOffKernel));
           }
-        }
-        if (ocrRes.memoNo) setSubUnoMemo(ocrRes.memoNo.trim());
-        if (validIso) setSubUnoDate(validIso);
-
-        const extractedRows = ocrRes.allocations || [];
-        if (extractedRows.length > 0) {
-          if (meta.supportsProjects) {
-            setUnoBatchQty((prev) => {
-              const next = { ...prev };
-              for (const row of extractedRows) {
-                let bestId = '';
-                let bestScore = 0;
-                for (const ep of enrichedPendingProjects) {
-                  const p = ep.project;
-                  const noMatch =
-                    row.projectNo &&
-                    normMemoNo(row.projectNo) === normMemoNo(p.projectNo)
-                      ? 80
-                      : 0;
-                  const sc =
-                    noMatch +
-                    scoreNameMatch(row.projectName, p.projectName) +
-                    scoreNameMatch(row.recipientName, p.presidentName) * 0.6 +
-                    (scoreNameMatch(row.unionName, p.unionName) >= 40 ? 20 : 0);
-                  if (sc > bestScore) {
-                    bestScore = sc;
-                    bestId = p.id;
-                  }
-                }
-                const matchedEp = enrichedPendingProjects.find((x) => x.project.id === bestId);
-                if (matchedEp && bestScore >= 30) {
-                  const qtyVal =
-                    row.allocationQtyMt > 0 ? round3(row.allocationQtyMt) : matchedEp.pendingQty;
-                  next[matchedEp.project.id] = {
-                    selected: true,
-                    qty: qtyVal.toFixed(3),
-                    presidentName:
-                      row.recipientName.trim() || matchedEp.project.presidentName || '',
-                  };
-                }
-              }
-              return next;
-            });
-          } else if (activeSubTab === 'manual') {
-            setUnoManualRows(
-              extractedRows.map((row, idx) => ({
-                id: `um-${Date.now()}-${idx}`,
-                unionName: matchKnownUnionName(row.unionName || '', row.recipientName || ''),
-                recipientName: (row.recipientName || '').trim(),
-                projectNo: (row.projectNo || '').trim(),
-                projectName: (row.projectName || '').trim(),
-                qty: row.allocationQtyMt > 0 ? round3(row.allocationQtyMt).toFixed(3) : '',
-              }))
+          if (GRAIN_OPTIONS.includes(ocrRes.grain as GrainType)) {
+            setOffMinGrain(ocrRes.grain as GrainType);
+          }
+          if (ocrRes.phase >= 1 && ocrRes.phase <= 4) {
+            setOffMinPhase(String(Math.round(ocrRes.phase)));
+          }
+          if (ocrRes.comment) setOffMinComment(ocrRes.comment.trim());
+        } else if (slot === 'ministry') {
+          if (ocrRes.memoNo) setMinMemo(ocrRes.memoNo.trim());
+          if (validIso) setMinDate(validIso);
+          const effMinKernel =
+            ocrRes.grain === 'কার্নেল' || selectedCategory === 'কার্নেল' ? 'কার্নেল' : undefined;
+          if (ocrRes.allocationQtyMt > 0) {
+            setMinQty(formatEnQtyStr(ocrRes.allocationQtyMt, effMinKernel));
+          }
+          if (GRAIN_OPTIONS.includes(ocrRes.grain as GrainType)) {
+            setMinGrain(ocrRes.grain as GrainType);
+          }
+          if (ocrRes.phase >= 1 && ocrRes.phase <= 4) {
+            setMinPhase(String(Math.round(ocrRes.phase)));
+          }
+          if (ocrRes.comment) setMinComment(ocrRes.comment.trim());
+        } else if (slot === 'dc') {
+          let dcGrainHint: 'কার্নেল' | undefined =
+            ocrRes.grain === 'কার্নেল' || isDcKernel ? 'কার্নেল' : undefined;
+          if (ocrRes.sourceMemoHint) {
+            const pool = editingDcId ? catMinistryList : availableMinistryMemos;
+            const matchedMin = pool.find(
+              (m) =>
+                memosLikelyMatch(m.memoNo, ocrRes.sourceMemoHint) ||
+                normMemoNo(ocrRes.sourceMemoHint).includes(normMemoNo(m.memoNo))
             );
-          } else {
-            let matchedChairmenCount = 0;
-            const updates: Record<string, { selected: boolean; qty: string }> = {};
-            for (const row of extractedRows) {
-              let bestId = '';
-              let bestScore = 0;
-              for (const ch of db.chairmen) {
-                const sc = Math.max(
-                  scoreNameMatch(row.unionName, ch.unionName),
-                  scoreNameMatch(row.recipientName, ch.chairmanName)
-                );
-                if (sc > bestScore) {
-                  bestScore = sc;
-                  bestId = ch.id;
-                }
-              }
-              if (bestId && bestScore >= 35 && row.allocationQtyMt > 0) {
-                matchedChairmenCount += 1;
-                updates[bestId] = {
-                  selected: true,
-                  qty: round3(row.allocationQtyMt).toFixed(3),
-                };
+            if (matchedMin) {
+              setDcMinMemo(matchedMin.memoNo);
+              setInspectedMinMemo(matchedMin.memoNo);
+              if (matchedMin.grain === 'কার্নেল' || selectedCategory === 'কার্নেল') {
+                dcGrainHint = 'কার্নেল';
               }
             }
-            if (matchedChairmenCount > 0) {
-              setUnoBatchQty((prev) => ({ ...prev, ...updates }));
-            } else {
+          }
+          if (ocrRes.memoNo) setDcMemo(ocrRes.memoNo.trim());
+          if (validIso) setDcDate(validIso);
+          let nextQty = roundByGrain(Number(ocrRes.allocationQtyMt) || 0, dcGrainHint);
+          if (meta.supportsProjects && !editingDcId && (ocrRes.allocations || []).length > 0) {
+            const parsedProjects: ProjectDraft[] = ocrRes.allocations.map((a, idx) => ({
+              projectNo: (a.projectNo || '').trim() || toBnDigits(String(idx + 1)),
+              projectName: (a.projectName || '').trim(),
+              presidentName: (a.recipientName || '').trim(),
+              unionName: matchKnownUnionName(a.unionName || '', a.projectName || ''),
+              allocationQty:
+                a.allocationQtyMt > 0 ? formatEnQtyStr(a.allocationQtyMt, dcGrainHint) : '',
+            }));
+            setProjectDrafts(parsedProjects);
+            const projSum = roundByGrain(
+              parsedProjects.reduce((s, p) => s + parseNum(p.allocationQty), 0),
+              dcGrainHint
+            );
+            if (nextQty <= 0 && projSum > 0) nextQty = projSum;
+          }
+          if (nextQty > 0) setDcQty(formatEnQtyStr(nextQty, dcGrainHint));
+        } else if (slot === 'ucf') {
+          if (ocrRes.sourceMemoHint) {
+            const pool = meta.requiresDC ? catDCList : catMinistryList;
+            const matchedSrc = pool.find((x) => {
+              const memo = 'dcMemo' in x ? x.dcMemo : x.memoNo;
+              return (
+                memosLikelyMatch(memo, ocrRes.sourceMemoHint) ||
+                normMemoNo(ocrRes.sourceMemoHint).includes(normMemoNo(memo))
+              );
+            });
+            if (matchedSrc) {
+              const memo = 'dcMemo' in matchedSrc ? matchedSrc.dcMemo : matchedSrc.memoNo;
+              setSubSourceMemo(memo);
+              setInspectedSubSourceMemo(memo);
+            }
+          }
+          if (ocrRes.memoNo) setSubUnoMemo(ocrRes.memoNo.trim());
+          if (validIso) setSubUnoDate(validIso);
+
+          const extractedRows = ocrRes.allocations || [];
+          if (extractedRows.length > 0) {
+            if (isSubKernel) {
+              setDealerBatchState((prev) => {
+                const next = { ...prev };
+                for (const row of extractedRows) {
+                  let bestId = '';
+                  let bestScore = 0;
+                  for (const m of db.millers) {
+                    const name = getMillerRecipientName(m, millerRoles[m.id] || m.recipientRole || 'mill');
+                    const sc = Math.max(
+                      scoreNameMatch(row.recipientName, name),
+                      scoreNameMatch(row.recipientName, m.millName || '')
+                    );
+                    if (sc > bestScore) {
+                      bestScore = sc;
+                      bestId = m.id;
+                    }
+                  }
+                  if (bestId && bestScore >= 25 && row.allocationQtyMt > 0) {
+                    next[bestId] = {
+                      ...(next[bestId] || { cards: 0, unused: 0 }),
+                      selected: true,
+                      qty: formatEnQtyStr(row.allocationQtyMt, 'কার্নেল'),
+                    };
+                  }
+                }
+                return next;
+              });
+            } else if (meta.flowType === 'dealer_food') {
+              setDealerBatchState((prev) => {
+                const next = { ...prev };
+                for (const row of extractedRows) {
+                  let bestId = '';
+                  let bestScore = 0;
+                  for (const d of db.foodDealers) {
+                    const sc =
+                      scoreNameMatch(row.recipientName, d.dealerName) +
+                      (scoreNameMatch(row.unionName, d.unionName) >= 40 ? 20 : 0);
+                    if (sc > bestScore) {
+                      bestScore = sc;
+                      bestId = d.id;
+                    }
+                  }
+                  if (bestId && bestScore >= 25) {
+                    const cur = next[bestId] || { selected: false, cards: 0, unused: 0, qty: '0.000' };
+                    const cards = row.cardCount > 0 ? Math.round(row.cardCount) : cur.cards;
+                    const kHint = isSubKernel ? 'কার্নেল' : undefined;
+                    const qtyVal =
+                      row.allocationQtyMt > 0
+                        ? roundByGrain(row.allocationQtyMt, kHint)
+                        : cards > 0
+                          ? round3(Math.max(0, cards - cur.unused) * 0.03)
+                          : parseNum(cur.qty);
+                    next[bestId] = {
+                      ...cur,
+                      selected: qtyVal > 0 || cards > 0,
+                      cards,
+                      qty: formatEnQtyStr(qtyVal, kHint),
+                    };
+                  }
+                }
+                return next;
+              });
+            } else if (meta.flowType === 'dealer_oms') {
+              setDealerBatchState((prev) => {
+                const next = { ...prev };
+                for (const row of extractedRows) {
+                  let bestKey = '';
+                  let bestScore = 0;
+                  for (const d of filteredOmsDealers) {
+                    const area = d.areaType === 'পৌরসভা' ? d.municipality : d.unionName;
+                    const sc =
+                      scoreNameMatch(row.recipientName, d.dealerName) +
+                      scoreNameMatch(row.salesCenter, d.salesCenter) * 0.4 +
+                      (scoreNameMatch(row.unionName, area) >= 40 ? 15 : 0);
+                    if (sc > bestScore) {
+                      bestScore = sc;
+                      bestKey = d.key;
+                    }
+                  }
+                  if (bestKey && bestScore >= 25) {
+                    const cur = next[bestKey] || { selected: false, cards: 0, unused: 0, qty: '0.000' };
+                    const cards = row.cardCount > 0 ? Math.round(row.cardCount) : cur.cards;
+                    const kHint = isSubKernel ? 'কার্নেল' : undefined;
+                    const qtyVal =
+                      row.allocationQtyMt > 0 ? roundByGrain(row.allocationQtyMt, kHint) : parseNum(cur.qty);
+                    next[bestKey] = {
+                      ...cur,
+                      selected: qtyVal > 0,
+                      cards,
+                      qty: formatEnQtyStr(qtyVal, kHint),
+                    };
+                  }
+                }
+                return next;
+              });
+            } else if (meta.flowType === 'ep') {
+              setDealerBatchState((prev) => {
+                const next = { ...prev };
+                for (const row of extractedRows) {
+                  let bestId = '';
+                  let bestScore = 0;
+                  for (const f of db.fireServices) {
+                    const sc = scoreNameMatch(row.recipientName, f.officeName);
+                    if (sc > bestScore) {
+                      bestScore = sc;
+                      bestId = f.id;
+                    }
+                  }
+                  if (bestId && bestScore >= 25 && row.allocationQtyMt > 0) {
+                    next[bestId] = {
+                      ...(next[bestId] || { cards: 0, unused: 0 }),
+                      selected: true,
+                      qty: formatEnQtyStr(row.allocationQtyMt, isSubKernel ? 'কার্নেল' : undefined),
+                    };
+                  }
+                }
+                return next;
+              });
+            }
+          }
+        } else if (slot === 'uno') {
+          if (ocrRes.sourceMemoHint) {
+            const pool = meta.requiresDC ? catDCList : catMinistryList;
+            const matchedSrc = pool.find((x) => {
+              const memo = 'dcMemo' in x ? x.dcMemo : x.memoNo;
+              return (
+                memosLikelyMatch(memo, ocrRes.sourceMemoHint) ||
+                normMemoNo(ocrRes.sourceMemoHint).includes(normMemoNo(memo))
+              );
+            });
+            if (matchedSrc) {
+              const memo = 'dcMemo' in matchedSrc ? matchedSrc.dcMemo : matchedSrc.memoNo;
+              setSubSourceMemo(memo);
+              setInspectedSubSourceMemo(memo);
+            }
+          }
+          if (ocrRes.memoNo) setSubUnoMemo(ocrRes.memoNo.trim());
+          if (validIso) setSubUnoDate(validIso);
+
+          const extractedRows = ocrRes.allocations || [];
+          if (extractedRows.length > 0) {
+            if (meta.supportsProjects) {
+              setUnoBatchQty((prev) => {
+                const next = { ...prev };
+                for (const row of extractedRows) {
+                  let bestId = '';
+                  let bestScore = 0;
+                  for (const ep of enrichedPendingProjects) {
+                    const p = ep.project;
+                    const noMatch =
+                      row.projectNo &&
+                      normMemoNo(row.projectNo) === normMemoNo(p.projectNo)
+                        ? 80
+                        : 0;
+                    const sc =
+                      noMatch +
+                      scoreNameMatch(row.projectName, p.projectName) +
+                      scoreNameMatch(row.recipientName, p.presidentName) * 0.6 +
+                      (scoreNameMatch(row.unionName, p.unionName) >= 40 ? 20 : 0);
+                    if (sc > bestScore) {
+                      bestScore = sc;
+                      bestId = p.id;
+                    }
+                  }
+                  const matchedEp = enrichedPendingProjects.find((x) => x.project.id === bestId);
+                  if (matchedEp && bestScore >= 30) {
+                    const kHint = isSubKernel ? 'কার্নেল' : undefined;
+                    const qtyVal =
+                      row.allocationQtyMt > 0 ? roundByGrain(row.allocationQtyMt, kHint) : matchedEp.pendingQty;
+                    next[matchedEp.project.id] = {
+                      selected: true,
+                      qty: formatEnQtyStr(qtyVal, kHint),
+                      presidentName:
+                        row.recipientName.trim() || matchedEp.project.presidentName || '',
+                    };
+                  }
+                }
+                return next;
+              });
+            } else if (activeSubTab === 'manual') {
+              const kHint = isSubKernel ? 'কার্নেল' : undefined;
               setUnoManualRows(
                 extractedRows.map((row, idx) => ({
                   id: `um-${Date.now()}-${idx}`,
@@ -1661,19 +1781,101 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                   recipientName: (row.recipientName || '').trim(),
                   projectNo: (row.projectNo || '').trim(),
                   projectName: (row.projectName || '').trim(),
-                  qty: row.allocationQtyMt > 0 ? round3(row.allocationQtyMt).toFixed(3) : '',
+                  qty: row.allocationQtyMt > 0 ? formatEnQtyStr(row.allocationQtyMt, kHint) : '',
                 }))
               );
-              scrollToSubTab('manual');
+            } else {
+              let matchedChairmenCount = 0;
+              const kHint = isSubKernel ? 'কার্নেল' : undefined;
+              const updates: Record<string, { selected: boolean; qty: string }> = {};
+              for (const row of extractedRows) {
+                let bestId = '';
+                let bestScore = 0;
+                for (const ch of db.chairmen) {
+                  const sc = Math.max(
+                    scoreNameMatch(row.unionName, ch.unionName),
+                    scoreNameMatch(row.recipientName, ch.chairmanName)
+                  );
+                  if (sc > bestScore) {
+                    bestScore = sc;
+                    bestId = ch.id;
+                  }
+                }
+                if (bestId && bestScore >= 35 && row.allocationQtyMt > 0) {
+                  matchedChairmenCount += 1;
+                  updates[bestId] = {
+                    selected: true,
+                    qty: formatEnQtyStr(row.allocationQtyMt, kHint),
+                  };
+                }
+              }
+              if (matchedChairmenCount > 0) {
+                setUnoBatchQty((prev) => ({ ...prev, ...updates }));
+              } else {
+                setUnoManualRows(
+                  extractedRows.map((row, idx) => ({
+                    id: `um-${Date.now()}-${idx}`,
+                    unionName: matchKnownUnionName(row.unionName || '', row.recipientName || ''),
+                    recipientName: (row.recipientName || '').trim(),
+                    projectNo: (row.projectNo || '').trim(),
+                    projectName: (row.projectName || '').trim(),
+                    qty: row.allocationQtyMt > 0 ? formatEnQtyStr(row.allocationQtyMt, kHint) : '',
+                  }))
+                );
+                scrollToSubTab('manual');
+              }
             }
           }
         }
+
+        setFeedback({
+          ok: true,
+          text: 'পত্রের তথ্য বসানো হয়েছে। যাচাই করে সংরক্ষণ করুন।',
+        });
+      };
+
+      const effectiveCat = slot === 'officeMin' ? matchedOfficeCat || offMinCat : targetCat;
+      const scannedMemo = (ocrRes.memoNo || '').trim();
+      const stageForDup: AllocationMemoStage = slot === 'officeMin' ? 'ministry' : slot;
+      const excludeForDup =
+        slot === 'officeMin'
+          ? editingOfficeMinId || undefined
+          : slot === 'ministry'
+            ? editingMinId || undefined
+            : slot === 'dc'
+              ? editingDcId || undefined
+              : undefined;
+      const scanDupMatch = scannedMemo
+        ? findMemoUsageInCategory(db, {
+            category: effectiveCat,
+            memoNo: scannedMemo,
+            stage: stageForDup,
+            excludeId: excludeForDup,
+          })
+        : null;
+
+      if (scanDupMatch) {
+        setDupPrompt({
+          sourceKind: 'ai',
+          match: scanDupMatch,
+          onConfirm: () => {
+            markApprovedDup(stageForDup, effectiveCat, scannedMemo);
+            setDupPrompt(null);
+            applyScanToForm();
+          },
+          onCancel: () => {
+            setDupPrompt(null);
+            setPendingScans((prev) => ({ ...prev, [slot]: undefined }));
+            setFeedback({
+              ok: false,
+              text: `স্মারক নং "${toBnDigits(scannedMemo)}" ইতিপূর্বে «${effectiveCat}» খাতে ব্যবহার করা হয়েছে — এন্ট্রি বাতিল করা হয়েছে।`,
+            });
+          },
+        });
+        return;
       }
 
-      setFeedback({
-        ok: true,
-        text: 'পত্রের তথ্য বসানো হয়েছে। যাচাই করে সংরক্ষণ করুন।',
-      });
+      applyScanToForm();
     } catch (err) {
       setFeedback({
         ok: false,
@@ -1703,6 +1905,19 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           type="file"
           accept="image/*,application/pdf"
           multiple
+          onChange={(e) => {
+            void handleQuickStageScan(slot, ocrStage, targetCat, e.target.files);
+            e.target.value = '';
+          }}
+          className="hidden"
+        />
+        <input
+          ref={(el) => {
+            stageCamInputRefs.current[slot] = el;
+          }}
+          type="file"
+          accept="image/*"
+          capture="environment"
           onChange={(e) => {
             void handleQuickStageScan(slot, ocrStage, targetCat, e.target.files);
             e.target.value = '';
@@ -1779,18 +1994,37 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           disabled={stageScanBusy !== null}
           onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            setInAppCameraSlot({ kind: 'stage', slot, ocrStage, targetCat });
+          }}
+          className="inline-flex items-center gap-1 rounded-lg border border-emerald-400 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 px-2 py-1 text-[11px] font-bold text-emerald-800 cursor-pointer shrink-0"
+          title="ক্যামেরা চালু করে সরাসরি পত্র স্ক্যান করুন"
+        >
+          <Camera className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">ক্যামেরা</span>
+        </button>
+        <button
+          type="button"
+          data-no-pager-drag="true"
+          disabled={stageScanBusy !== null}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
             stageScanInputRefs.current[slot]?.click();
           }}
           className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 px-2.5 py-1 text-[11px] font-bold text-indigo-800 cursor-pointer shrink-0"
+          title="ছবি বা PDF ফাইল দিয়ে পত্র স্ক্যান করুন"
         >
           {busy ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
             <ScanText className="h-3.5 w-3.5" />
           )}
-          <span>{busy ? 'স্ক্যান হচ্ছে...' : 'স্ক্যান'}</span>
+          <span>{busy ? 'স্ক্যান হচ্ছে...' : 'ছবি / PDF'}</span>
         </button>
       </div>
     );
@@ -1806,8 +2040,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     setMinComment('');
   };
 
-  const handleSaveMinistry = (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSaveMinistry = (allowDuplicateMemo = false) => {
     const attachedLetterId = pendingScans.ministry?.length ? makeLetterId() : undefined;
     if (editingMinId && onUpdateMinistry) {
       const res = onUpdateMinistry(editingMinId, {
@@ -1818,6 +2051,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         phase: meta.hasPhase ? parseNum(minPhase) || 1 : undefined,
         comment: minComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+        ...(allowDuplicateMemo ? { allowDuplicateMemo: true } : {}),
       });
       showResult(res);
       if (res.ok) {
@@ -1836,6 +2070,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       phase: meta.hasPhase ? parseNum(minPhase) || 1 : undefined,
       comment: minComment.trim() || undefined,
       ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+      ...(allowDuplicateMemo ? { allowDuplicateMemo: true } : {}),
     });
     showResult(res);
     if (res.ok) {
@@ -1851,6 +2086,32 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setMinQty('');
       setMinComment('');
     }
+  };
+
+  const handleSaveMinistry = (e: React.FormEvent) => {
+    e.preventDefault();
+    const memoTrim = minMemo.trim();
+    const qtyVal = parseNum(minQty);
+    if (memoTrim && qtyVal > 0 && minDupMatch) {
+      if (isApprovedDup('ministry', selectedCategory, memoTrim)) {
+        executeSaveMinistry(true);
+        return;
+      }
+      setDupPrompt({
+        sourceKind: 'manual',
+        match: minDupMatch,
+        onConfirm: () => {
+          setDupPrompt(null);
+          executeSaveMinistry(true);
+        },
+        onCancel: () => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        },
+      });
+      return;
+    }
+    executeSaveMinistry(false);
   };
 
   const handleDownloadProjectTemplate = () => {
@@ -2089,46 +2350,81 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         return;
       }
 
-      const nextList = dcOcrAppendMode
-        ? [...projectDrafts, ...scannedProjects]
-        : scannedProjects;
-      setProjectDrafts(nextList);
+      const applyDcOcrResult = () => {
+        const nextList = dcOcrAppendMode
+          ? [...projectDrafts, ...scannedProjects]
+          : scannedProjects;
+        setProjectDrafts(nextList);
 
-      if (res.dcMemo && (!dcMemo.trim() || !dcOcrAppendMode)) {
-        setDcMemo(res.dcMemo.trim());
-      }
-      if (res.dcMemoDateIso && /^\d{4}-\d{2}-\d{2}$/.test(res.dcMemoDateIso.trim())) {
-        setDcDate(res.dcMemoDateIso.trim());
-      }
-      if (!dcMinMemo && res.ministryMemoHint) {
-        const hint = res.ministryMemoHint.trim();
-        const pool = editingDcId ? catMinistryList : availableMinistryMemos;
-        const matchedMin = pool.find(
-          (m) =>
-            memosLikelyMatch(m.memoNo, hint) ||
-            normMemoNo(hint).includes(normMemoNo(m.memoNo))
-        );
-        if (matchedMin) {
-          setDcMinMemo(matchedMin.memoNo);
-          setInspectedMinMemo(matchedMin.memoNo);
+        if (res.dcMemo && (!dcMemo.trim() || !dcOcrAppendMode)) {
+          setDcMemo(res.dcMemo.trim());
         }
+        if (res.dcMemoDateIso && /^\d{4}-\d{2}-\d{2}$/.test(res.dcMemoDateIso.trim())) {
+          setDcDate(res.dcMemoDateIso.trim());
+        }
+        if (!dcMinMemo && res.ministryMemoHint) {
+          const hint = res.ministryMemoHint.trim();
+          const pool = editingDcId ? catMinistryList : availableMinistryMemos;
+          const matchedMin = pool.find(
+            (m) =>
+              memosLikelyMatch(m.memoNo, hint) ||
+              normMemoNo(hint).includes(normMemoNo(m.memoNo))
+          );
+          if (matchedMin) {
+            setDcMinMemo(matchedMin.memoNo);
+            setInspectedMinMemo(matchedMin.memoNo);
+          }
+        }
+
+        const sumQty = round3(nextList.reduce((s, p) => s + parseNum(p.allocationQty), 0));
+        const finalDcQty = sumQty > 0 ? sumQty : round3(Number(res.totalAllocationMt) || 0);
+        if (finalDcQty > 0) {
+          setDcQty(finalDcQty.toFixed(3));
+        }
+
+        setDcOcrSummary(
+          `AI স্ক্যান সম্পন্ন! ${toBnDigits(scannedProjects.length)}টি প্রকল্প (${formatBnQty(sumQty)} মে.টন)${
+            res.dcMemo ? ` · ডিসি স্মারক: ${toBnDigits(res.dcMemo)}` : ''
+          } লোড হয়েছে। নিচে যাচাই করে "${dcStageLabel} বরাদ্দ সংরক্ষণ করুন" চাপুন।`
+        );
+        setFeedback({
+          ok: true,
+          text: `AI পত্র স্ক্যান থেকে ${toBnDigits(scannedProjects.length)}টি প্রকল্প (${formatBnQty(sumQty)} মে.টন) যুক্ত হয়েছে।`,
+        });
+      };
+
+      const scannedDcMemo = (res.dcMemo || '').trim();
+      const dcScanDupMatch = scannedDcMemo
+        ? findMemoUsageInCategory(db, {
+            category: selectedCategory,
+            memoNo: scannedDcMemo,
+            stage: 'dc',
+            excludeId: editingDcId || undefined,
+          })
+        : null;
+
+      if (dcScanDupMatch) {
+        setDupPrompt({
+          sourceKind: 'ai',
+          match: dcScanDupMatch,
+          onConfirm: () => {
+            markApprovedDup('dc', selectedCategory, scannedDcMemo);
+            setDupPrompt(null);
+            applyDcOcrResult();
+          },
+          onCancel: () => {
+            setDupPrompt(null);
+            setDcOcrSummary(null);
+            setFeedback({
+              ok: false,
+              text: `ডিসি স্মারক "${toBnDigits(scannedDcMemo)}" ইতিপূর্বে «${selectedCategory}» খাতে ব্যবহার করা হয়েছে — এন্ট্রি বাতিল করা হয়েছে।`,
+            });
+          },
+        });
+        return;
       }
 
-      const sumQty = round3(nextList.reduce((s, p) => s + parseNum(p.allocationQty), 0));
-      const finalDcQty = sumQty > 0 ? sumQty : round3(Number(res.totalAllocationMt) || 0);
-      if (finalDcQty > 0) {
-        setDcQty(finalDcQty.toFixed(3));
-      }
-
-      setDcOcrSummary(
-        `AI স্ক্যান সম্পন্ন! ${toBnDigits(scannedProjects.length)}টি প্রকল্প (${formatBnQty(sumQty)} মে.টন)${
-          res.dcMemo ? ` · ডিসি স্মারক: ${toBnDigits(res.dcMemo)}` : ''
-        } লোড হয়েছে। নিচে যাচাই করে "${dcStageLabel} বরাদ্দ সংরক্ষণ করুন" চাপুন।`
-      );
-      setFeedback({
-        ok: true,
-        text: `AI পত্র স্ক্যান থেকে ${toBnDigits(scannedProjects.length)}টি প্রকল্প (${formatBnQty(sumQty)} মে.টন) যুক্ত হয়েছে।`,
-      });
+      applyDcOcrResult();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ডিসি পত্র স্ক্যান করা যায়নি।';
       setDcOcrError(msg);
@@ -2138,7 +2434,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     }
   };
 
-  const handleDcOcrFilesSelected = async (fileList: FileList | null) => {
+  const handleDcOcrFilesSelected = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
     setDcOcrError(null);
     setDcOcrSummary(null);
@@ -2206,8 +2502,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     setDcOcrError(null);
   };
 
-  const handleSaveDC = (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSaveDC = (allowDuplicateMemo = false) => {
     const attachedLetterId = pendingScans.dc?.length ? makeLetterId() : undefined;
     if (editingDcId && onUpdateDC) {
       const res = onUpdateDC(editingDcId, {
@@ -2217,6 +2512,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         allocationQty: parseNum(dcQty),
         comment: dcComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+        ...(allowDuplicateMemo ? { allowDuplicateMemo: true } : {}),
       });
       showResult(res);
       if (res.ok) {
@@ -2246,6 +2542,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         allocationQty: parseNum(dcQty),
         comment: dcComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+        ...(allowDuplicateMemo ? { allowDuplicateMemo: true } : {}),
       },
       attached
     );
@@ -2261,45 +2558,78 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setDcComment('');
       setProjectDrafts([]);
       const remainAfter = getMinistryUsage(selectedCategory, dcMinMemo).remaining - parseNum(dcQty);
-      if (remainAfter <= 0.0005) {
+      if (remainAfter <= qtyToleranceByGrain(isDcKernel ? 'কার্নেল' : undefined)) {
         setInspectedMinMemo(dcMinMemo);
         setDcMinMemo('');
       }
     }
   };
 
+  const handleSaveDC = (e: React.FormEvent) => {
+    e.preventDefault();
+    const dcTrim = dcMemo.trim();
+    const qtyVal = parseNum(dcQty);
+    if (dcMinMemo.trim() && dcTrim && dcDate && qtyVal > 0 && dcDupMatch) {
+      if (isApprovedDup('dc', selectedCategory, dcTrim)) {
+        executeSaveDC(true);
+        return;
+      }
+      setDupPrompt({
+        sourceKind: 'manual',
+        match: dcDupMatch,
+        onConfirm: () => {
+          setDupPrompt(null);
+          executeSaveDC(true);
+        },
+        onCancel: () => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        },
+      });
+      return;
+    }
+    executeSaveDC(false);
+  };
+
   const chairmanRequestTotal = useMemo(
     () =>
-      round3(
+      roundByGrain(
         db.chairmen.reduce((sum, ch) => {
           const st = unoBatchQty[ch.id];
           if (!st?.selected) return sum;
           return sum + parseNum(st.qty);
-        }, 0)
+        }, 0),
+        isSubKernel ? 'কার্নেল' : undefined
       ),
-    [db.chairmen, unoBatchQty]
+    [db.chairmen, unoBatchQty, isSubKernel]
   );
 
   const manualRequestTotal = useMemo(
-    () => round3(unoManualRows.reduce((sum, r) => sum + Math.max(0, parseNum(r.qty)), 0)),
-    [unoManualRows]
+    () =>
+      roundByGrain(
+        unoManualRows.reduce((sum, r) => sum + Math.max(0, parseNum(r.qty)), 0),
+        isSubKernel ? 'কার্নেল' : undefined
+      ),
+    [unoManualRows, isSubKernel]
   );
 
   const projectRequestTotal = useMemo(
     () =>
-      round3(
+      roundByGrain(
         enrichedPendingProjects.reduce((sum, ep) => {
           const st = unoBatchQty[ep.project.id];
           if (!st?.selected) return sum;
           return sum + parseNum(st.qty);
-        }, 0)
+        }, 0),
+        isSubKernel ? 'কার্নেল' : undefined
       ),
-    [enrichedPendingProjects, unoBatchQty]
+    [enrichedPendingProjects, unoBatchQty, isSubKernel]
   );
 
   const dealerRequestTotal = useMemo(() => {
+    const kHint = isSubKernel ? 'কার্নেল' : undefined;
     if (isDealerOrEpFlow && isSubKernel) {
-      return round3(
+      return roundKernel(
         db.millers.reduce((sum, m) => {
           const st = dealerBatchState[m.id];
           if (!st?.selected) return sum;
@@ -2308,30 +2638,33 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       );
     }
     if (meta.flowType === 'dealer_food') {
-      return round3(
+      return roundByGrain(
         db.foodDealers.reduce((sum, d) => {
           const st = dealerBatchState[d.id];
           if (!st?.selected) return sum;
           return sum + parseNum(st.qty);
-        }, 0)
+        }, 0),
+        kHint
       );
     }
     if (meta.flowType === 'dealer_oms') {
-      return round3(
+      return roundByGrain(
         filteredOmsDealers.reduce((sum, d) => {
           const st = dealerBatchState[d.key];
           if (!st?.selected) return sum;
           return sum + parseNum(st.qty);
-        }, 0)
+        }, 0),
+        kHint
       );
     }
     if (meta.flowType === 'ep') {
-      return round3(
+      return roundByGrain(
         db.fireServices.reduce((sum, f) => {
           const st = dealerBatchState[f.id];
           if (!st?.selected) return sum;
           return sum + parseNum(st.qty);
-        }, 0)
+        }, 0),
+        kHint
       );
     }
     return 0;
@@ -2572,18 +2905,23 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   }, [activeSubTab, subTabDefs, activeStep, entryMode]);
 
   const handleEqualDivideDealers = () => {
-    if (upstreamForSub.remaining <= 0.0005) return;
+    const kHint = isSubKernel ? 'কার্নেল' : undefined;
+    if (upstreamForSub.remaining <= qtyToleranceByGrain(kHint)) return;
     if (isSubKernel) {
       const selectedIds = db.millers.filter((m) => dealerBatchState[m.id]?.selected).map((m) => m.id);
       const targets = selectedIds.length > 0 ? selectedIds : db.millers.map((m) => m.id);
       if (targets.length === 0) return;
-      const each = round3(upstreamForSub.remaining / targets.length);
+      const each = roundKernel(upstreamForSub.remaining / targets.length);
       const targetSet = new Set(targets);
       setDealerBatchState((prev) => {
         const next = { ...prev };
         for (const m of db.millers) {
           if (targetSet.has(m.id)) {
-            next[m.id] = { ...(next[m.id] || { cards: 0, unused: 0 }), selected: true, qty: each.toFixed(3) };
+            next[m.id] = {
+              ...(next[m.id] || { cards: 0, unused: 0 }),
+              selected: true,
+              qty: formatEnQtyStr(each, 'কার্নেল'),
+            };
           }
         }
         return next;
@@ -2626,16 +2964,21 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   };
 
   const handleEqualDivideChairmen = () => {
-    if (upstreamForSub.remaining <= 0.0005 || db.chairmen.length === 0) return;
+    const kHint = isSubKernel ? 'কার্নেল' : undefined;
+    if (upstreamForSub.remaining <= qtyToleranceByGrain(kHint) || db.chairmen.length === 0) return;
     const selectedIds = db.chairmen.filter((ch) => unoBatchQty[ch.id]?.selected).map((ch) => ch.id);
     const targets = selectedIds.length > 0 ? selectedIds : db.chairmen.map((ch) => ch.id);
-    const each = round3(upstreamForSub.remaining / targets.length);
+    const each = roundByGrain(upstreamForSub.remaining / targets.length, kHint);
     const targetSet = new Set(targets);
     setUnoBatchQty((prev) => {
       const next = { ...prev };
       for (const ch of db.chairmen) {
         if (targetSet.has(ch.id)) {
-          next[ch.id] = { ...(next[ch.id] || {}), selected: true, qty: each.toFixed(3) };
+          next[ch.id] = {
+            ...(next[ch.id] || {}),
+            selected: true,
+            qty: formatEnQtyStr(each, kHint),
+          };
         }
       }
       return next;
@@ -2643,7 +2986,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   };
 
   const advanceSubSourceIfExhausted = (savedQty: number) => {
-    if (upstreamForSub.remaining - savedQty <= 0.0005) {
+    if (upstreamForSub.remaining - savedQty <= qtyToleranceByGrain(isSubKernel ? 'কার্নেল' : undefined)) {
       const nextAvail = meta.requiresDC
         ? availableDCMemos.find((d) => normMemoNo(d.dcMemo) !== normMemoNo(subSourceMemo))?.dcMemo
         : availableMinistryMemos.find((m) => normMemoNo(m.memoNo) !== normMemoNo(subSourceMemo))?.memoNo;
@@ -2658,161 +3001,187 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
 
   const handleSaveDealerOrEpBatch = (e: React.FormEvent) => {
     e.preventDefault();
-    const attachedLetterId = pendingScans.ucf?.length ? makeLetterId() : undefined;
-    const effectiveMemo = subUnoMemo.trim() || subSourceMemo;
-    if (isSubKernel) {
-      const rows = db.millers
-        .filter((m) => dealerBatchState[m.id]?.selected && parseNum(dealerBatchState[m.id].qty) > 0)
-        .map((m) => {
-          const qty = parseNum(dealerBatchState[m.id].qty);
-          const role = millerRoles[m.id] || m.recipientRole || 'mill';
-          return {
-            dealerName: getMillerRecipientName(m, role),
-            unionName: m.unionName || m.address || 'মিলার',
-            salesCenter: m.millName
-              ? m.address
-                ? `${m.millName} (${m.address})`
-                : m.millName
-              : m.address || '',
-            cardCount: 0,
-            unusedCards: 0,
-            allocationQty: qty,
-            totalAmount: 0,
-            taxAmount: 0,
-          };
+    const runDealerSave = () => {
+      const attachedLetterId = pendingScans.ucf?.length ? makeLetterId() : undefined;
+      const effectiveMemo = subUnoMemo.trim() || subSourceMemo;
+      if (isSubKernel) {
+        const rows = db.millers
+          .filter((m) => dealerBatchState[m.id]?.selected && parseNum(dealerBatchState[m.id].qty) > 0)
+          .map((m) => {
+            const qty = parseNum(dealerBatchState[m.id].qty);
+            const role = millerRoles[m.id] || m.recipientRole || 'mill';
+            return {
+              dealerName: getMillerRecipientName(m, role),
+              unionName: m.unionName || m.address || 'মিলার',
+              salesCenter: m.millName
+                ? m.address
+                  ? `${m.millName} (${m.address})`
+                  : m.millName
+                : m.address || '',
+              cardCount: 0,
+              unusedCards: 0,
+              allocationQty: qty,
+              totalAmount: 0,
+              taxAmount: 0,
+            };
+          });
+        const res = onSaveDealerBatch({
+          category: selectedCategory,
+          sourceMemo: subSourceMemo,
+          unoMemo: subUnoMemo,
+          unoDate: subUnoDate,
+          comment: subComment.trim() || undefined,
+          ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+          rows,
         });
-      const res = onSaveDealerBatch({
-        category: selectedCategory,
-        sourceMemo: subSourceMemo,
-        unoMemo: subUnoMemo,
-        unoDate: subUnoDate,
-        comment: subComment.trim() || undefined,
-        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
-        rows,
-      });
-      showResult(res);
-      if (res.ok) {
-        persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
-        setSubComment('');
-        advanceSubSourceIfExhausted(dealerRequestTotal);
+        showResult(res);
+        if (res.ok) {
+          persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+          setSubComment('');
+          advanceSubSourceIfExhausted(dealerRequestTotal);
+        }
+        return;
       }
-      return;
-    }
-    if (meta.flowType === 'dealer_food') {
-      const rows = db.foodDealers
-        .filter((d) => dealerBatchState[d.id]?.selected && parseNum(dealerBatchState[d.id].qty) > 0)
-        .map((d) => {
-          const st = dealerBatchState[d.id];
-          const qty = parseNum(st.qty);
-          const openMt = st.unused > 0 ? round3(st.unused * 0.03) : 0;
-          return {
-            dealerName: d.dealerName,
-            unionName: d.unionName,
-            salesCenter: d.salesCenter,
-            cardCount: st.cards,
-            unusedCards: st.unused,
-            openingStock: openMt,
-            allocationQty: qty,
-            totalAmount: isSubKernel ? 0 : round2(qty * catRate.unitPrice),
-            taxAmount: isSubKernel ? 0 : round2(qty * catRate.taxRate),
-          };
+      if (meta.flowType === 'dealer_food') {
+        const rows = db.foodDealers
+          .filter((d) => dealerBatchState[d.id]?.selected && parseNum(dealerBatchState[d.id].qty) > 0)
+          .map((d) => {
+            const st = dealerBatchState[d.id];
+            const qty = parseNum(st.qty);
+            const openMt = st.unused > 0 ? round3(st.unused * 0.03) : 0;
+            return {
+              dealerName: d.dealerName,
+              unionName: d.unionName,
+              salesCenter: d.salesCenter,
+              cardCount: st.cards,
+              unusedCards: st.unused,
+              openingStock: openMt,
+              allocationQty: qty,
+              totalAmount: isSubKernel ? 0 : round2(qty * catRate.unitPrice),
+              taxAmount: isSubKernel ? 0 : round2(qty * catRate.taxRate),
+            };
+          });
+        const res = onSaveDealerBatch({
+          category: selectedCategory,
+          sourceMemo: subSourceMemo,
+          unoMemo: subUnoMemo,
+          unoDate: subUnoDate,
+          comment: subComment.trim() || undefined,
+          ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+          rows,
         });
-      const res = onSaveDealerBatch({
-        category: selectedCategory,
-        sourceMemo: subSourceMemo,
-        unoMemo: subUnoMemo,
-        unoDate: subUnoDate,
-        comment: subComment.trim() || undefined,
-        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
-        rows,
-      });
-      showResult(res);
-      if (res.ok) {
-        persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
-        setSubComment('');
-        advanceSubSourceIfExhausted(dealerRequestTotal);
+        showResult(res);
+        if (res.ok) {
+          persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+          setSubComment('');
+          advanceSubSourceIfExhausted(dealerRequestTotal);
+        }
+        return;
       }
-      return;
-    }
 
-    if (meta.flowType === 'dealer_oms') {
-      const rows = filteredOmsDealers
-        .filter((d) => dealerBatchState[d.key]?.selected && parseNum(dealerBatchState[d.key].qty) > 0)
-        .map((d) => {
-          const st = dealerBatchState[d.key];
-          const qty = parseNum(st.qty);
-          const openMt =
-            st.openingStockMt !== undefined && st.openingStockMt !== ''
-              ? Math.max(0, round3(parseNum(st.openingStockMt)))
-              : st.unused > 0
-                ? round3(st.unused * 0.005)
-                : 0;
-          return {
-            dealerName: d.dealerName,
-            unionName: d.areaType === 'পৌরসভা' ? d.municipality : d.unionName,
-            salesCenter: d.salesCenter,
-            cardCount: Math.max(0, st.cards),
-            unusedCards: Math.max(0, st.unused),
-            openingStock: openMt,
-            allocationQty: qty,
-            totalAmount: isSubKernel ? 0 : round2(qty * catRate.unitPrice),
-            taxAmount: isSubKernel ? 0 : round2(qty * catRate.taxRate),
-          };
+      if (meta.flowType === 'dealer_oms') {
+        const rows = filteredOmsDealers
+          .filter((d) => dealerBatchState[d.key]?.selected && parseNum(dealerBatchState[d.key].qty) > 0)
+          .map((d) => {
+            const st = dealerBatchState[d.key];
+            const qty = parseNum(st.qty);
+            const openMt =
+              st.openingStockMt !== undefined && st.openingStockMt !== ''
+                ? Math.max(0, round3(parseNum(st.openingStockMt)))
+                : st.unused > 0
+                  ? round3(st.unused * 0.005)
+                  : 0;
+            return {
+              dealerName: d.dealerName,
+              unionName: d.areaType === 'পৌরসভা' ? d.municipality : d.unionName,
+              salesCenter: d.salesCenter,
+              cardCount: Math.max(0, st.cards),
+              unusedCards: Math.max(0, st.unused),
+              openingStock: openMt,
+              allocationQty: qty,
+              totalAmount: isSubKernel ? 0 : round2(qty * catRate.unitPrice),
+              taxAmount: isSubKernel ? 0 : round2(qty * catRate.taxRate),
+            };
+          });
+        const res = onSaveDealerBatch({
+          category: selectedCategory,
+          sourceMemo: subSourceMemo,
+          unoMemo: subUnoMemo,
+          unoDate: subUnoDate,
+          comment: subComment.trim() || undefined,
+          ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+          rows,
         });
-      const res = onSaveDealerBatch({
-        category: selectedCategory,
-        sourceMemo: subSourceMemo,
-        unoMemo: subUnoMemo,
-        unoDate: subUnoDate,
-        comment: subComment.trim() || undefined,
-        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
-        rows,
-      });
-      showResult(res);
-      if (res.ok) {
-        persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
-        setSubComment('');
-        advanceSubSourceIfExhausted(dealerRequestTotal);
+        showResult(res);
+        if (res.ok) {
+          persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+          setSubComment('');
+          advanceSubSourceIfExhausted(dealerRequestTotal);
+        }
+        return;
       }
+
+      if (meta.flowType === 'ep') {
+        const rows = db.fireServices
+          .filter((f) => dealerBatchState[f.id]?.selected && parseNum(dealerBatchState[f.id].qty) > 0)
+          .map((f) => {
+            const qty = parseNum(dealerBatchState[f.id].qty);
+            const rate =
+              selectedCategory === 'ইপি গম'
+                ? f.wheatRate || catRate.unitPrice
+                : f.riceRate || catRate.unitPrice;
+            return {
+              dealerName: f.officeName,
+              unionName: f.divisionName || 'ফায়ার সার্ভিস',
+              salesCenter: f.divisionName || '',
+              cardCount: 0,
+              unusedCards: 0,
+              allocationQty: qty,
+              totalAmount: isSubKernel ? 0 : round2(qty * rate),
+              taxAmount: isSubKernel ? 0 : round2(qty * catRate.taxRate),
+            };
+          });
+        const res = onSaveDealerBatch({
+          category: selectedCategory,
+          sourceMemo: subSourceMemo,
+          unoMemo: subUnoMemo,
+          unoDate: subUnoDate,
+          comment: subComment.trim() || undefined,
+          ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+          rows,
+        });
+        showResult(res);
+        if (res.ok) {
+          persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+          setSubComment('');
+          advanceSubSourceIfExhausted(dealerRequestTotal);
+        }
+      }
+    };
+
+    const uMemoTrim = subUnoMemo.trim();
+    if (
+      uMemoTrim &&
+      subSourceMemo.trim() &&
+      dealerRequestTotal > 0 &&
+      subUnoDupMatch &&
+      !isApprovedDup('ucf', selectedCategory, uMemoTrim)
+    ) {
+      setDupPrompt({
+        sourceKind: 'manual',
+        match: subUnoDupMatch,
+        onConfirm: () => {
+          setDupPrompt(null);
+          runDealerSave();
+        },
+        onCancel: () => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        },
+      });
       return;
     }
-
-    if (meta.flowType === 'ep') {
-      const rows = db.fireServices
-        .filter((f) => dealerBatchState[f.id]?.selected && parseNum(dealerBatchState[f.id].qty) > 0)
-        .map((f) => {
-          const qty = parseNum(dealerBatchState[f.id].qty);
-          const rate =
-            selectedCategory === 'ইপি গম'
-              ? f.wheatRate || catRate.unitPrice
-              : f.riceRate || catRate.unitPrice;
-          return {
-            dealerName: f.officeName,
-            unionName: f.divisionName || 'ফায়ার সার্ভিস',
-            salesCenter: f.divisionName || '',
-            cardCount: 0,
-            unusedCards: 0,
-            allocationQty: qty,
-            totalAmount: isSubKernel ? 0 : round2(qty * rate),
-            taxAmount: isSubKernel ? 0 : round2(qty * catRate.taxRate),
-          };
-        });
-      const res = onSaveDealerBatch({
-        category: selectedCategory,
-        sourceMemo: subSourceMemo,
-        unoMemo: subUnoMemo,
-        unoDate: subUnoDate,
-        comment: subComment.trim() || undefined,
-        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
-        rows,
-      });
-      showResult(res);
-      if (res.ok) {
-        persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
-        setSubComment('');
-        advanceSubSourceIfExhausted(dealerRequestTotal);
-      }
-    }
+    runDealerSave();
   };
 
   const handleSaveSingleChairman = (ch: AllocationDatabase['chairmen'][number]) => {
@@ -2821,36 +3190,60 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setFeedback({ ok: false, text: `${ch.chairmanName} এর বরাদ্দের পরিমাণ (মে.টন) লিখুন।` });
       return;
     }
-    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
-    const res = onSaveUNOBatch({
-      category: selectedCategory,
-      sourceMemo: subSourceMemo,
-      unoMemo: subUnoMemo,
-      unoDate: subUnoDate,
-      comment: subComment.trim() || undefined,
-      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
-      rows: [
-        {
-          unionName: ch.unionName,
-          recipientName: ch.chairmanName,
-          allocationQty: qty,
+    const runSave = () => {
+      const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
+      const res = onSaveUNOBatch({
+        category: selectedCategory,
+        sourceMemo: subSourceMemo,
+        unoMemo: subUnoMemo,
+        unoDate: subUnoDate,
+        comment: subComment.trim() || undefined,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+        rows: [
+          {
+            unionName: ch.unionName,
+            recipientName: ch.chairmanName,
+            allocationQty: qty,
+          },
+        ],
+      });
+      showResult(res);
+      if (res.ok) {
+        persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
+        setUnoBatchQty((prev) => ({
+          ...prev,
+          [ch.id]: { selected: false, qty: '' },
+        }));
+        advanceSubSourceIfExhausted(qty);
+      }
+    };
+
+    const uMemoTrim = subUnoMemo.trim();
+    if (
+      uMemoTrim &&
+      subSourceMemo.trim() &&
+      subUnoDupMatch &&
+      !isApprovedDup('uno', selectedCategory, uMemoTrim)
+    ) {
+      setDupPrompt({
+        sourceKind: 'manual',
+        match: subUnoDupMatch,
+        onConfirm: () => {
+          setDupPrompt(null);
+          runSave();
         },
-      ],
-    });
-    showResult(res);
-    if (res.ok) {
-      persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
-      setUnoBatchQty((prev) => ({
-        ...prev,
-        [ch.id]: { selected: false, qty: '' },
-      }));
-      advanceSubSourceIfExhausted(qty);
+        onCancel: () => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        },
+      });
+      return;
     }
+    runSave();
   };
 
   const handleSaveChairmanBatch = (e: React.FormEvent) => {
     e.preventDefault();
-    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
     const checkedWithQty = db.chairmen.filter(
       (ch) => unoBatchQty[ch.id]?.selected && parseNum(unoBatchQty[ch.id].qty) > 0
     );
@@ -2859,29 +3252,56 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       recipientName: ch.chairmanName,
       allocationQty: parseNum(unoBatchQty[ch.id].qty),
     }));
-    const res = onSaveUNOBatch({
-      category: selectedCategory,
-      sourceMemo: subSourceMemo,
-      unoMemo: subUnoMemo,
-      unoDate: subUnoDate,
-      comment: subComment.trim() || undefined,
-      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
-      rows,
-    });
-    showResult(res);
-    if (res.ok) {
-      persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
-      const savedTotal = round3(rows.reduce((s, r) => s + r.allocationQty, 0));
-      setSubComment('');
-      setUnoBatchQty((prev) => {
-        const next = { ...prev };
-        for (const ch of checkedWithQty) {
-          next[ch.id] = { selected: false, qty: '' };
-        }
-        return next;
+    const runSave = () => {
+      const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
+      const res = onSaveUNOBatch({
+        category: selectedCategory,
+        sourceMemo: subSourceMemo,
+        unoMemo: subUnoMemo,
+        unoDate: subUnoDate,
+        comment: subComment.trim() || undefined,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+        rows,
       });
-      advanceSubSourceIfExhausted(savedTotal);
+      showResult(res);
+      if (res.ok) {
+        persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
+        const savedTotal = round3(rows.reduce((s, r) => s + r.allocationQty, 0));
+        setSubComment('');
+        setUnoBatchQty((prev) => {
+          const next = { ...prev };
+          for (const ch of checkedWithQty) {
+            next[ch.id] = { selected: false, qty: '' };
+          }
+          return next;
+        });
+        advanceSubSourceIfExhausted(savedTotal);
+      }
+    };
+
+    const uMemoTrim = subUnoMemo.trim();
+    if (
+      rows.length > 0 &&
+      uMemoTrim &&
+      subSourceMemo.trim() &&
+      subUnoDupMatch &&
+      !isApprovedDup('uno', selectedCategory, uMemoTrim)
+    ) {
+      setDupPrompt({
+        sourceKind: 'manual',
+        match: subUnoDupMatch,
+        onConfirm: () => {
+          setDupPrompt(null);
+          runSave();
+        },
+        onCancel: () => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        },
+      });
+      return;
     }
+    runSave();
   };
 
   const handleSaveManualBatch = (e: React.FormEvent) => {
@@ -2894,40 +3314,65 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       });
       return;
     }
-    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
-    const rows = validManual.map((r) => ({
-      unionName: r.unionName.trim() || db.officer.unions[0] || '',
-      recipientName: r.recipientName.trim(),
-      projectNo: r.projectNo.trim() || undefined,
-      projectName: r.projectName.trim() || undefined,
-      allocationQty: parseNum(r.qty),
-    }));
-    const res = onSaveUNOBatch({
-      category: selectedCategory,
-      sourceMemo: subSourceMemo,
-      unoMemo: subUnoMemo,
-      unoDate: subUnoDate,
-      comment: subComment.trim() || undefined,
-      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
-      rows,
-    });
-    showResult(res);
-    if (res.ok) {
-      persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
-      const savedTotal = round3(rows.reduce((s, r) => s + r.allocationQty, 0));
-      setSubComment('');
-      setUnoManualRows([
-        {
-          id: `um-${Date.now()}`,
-          unionName: db.officer.unions[0] || '',
-          recipientName: '',
-          projectNo: '',
-          projectName: '',
-          qty: '',
+    const runSave = () => {
+      const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
+      const rows = validManual.map((r) => ({
+        unionName: r.unionName.trim() || db.officer.unions[0] || '',
+        recipientName: r.recipientName.trim(),
+        projectNo: r.projectNo.trim() || undefined,
+        projectName: r.projectName.trim() || undefined,
+        allocationQty: parseNum(r.qty),
+      }));
+      const res = onSaveUNOBatch({
+        category: selectedCategory,
+        sourceMemo: subSourceMemo,
+        unoMemo: subUnoMemo,
+        unoDate: subUnoDate,
+        comment: subComment.trim() || undefined,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+        rows,
+      });
+      showResult(res);
+      if (res.ok) {
+        persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
+        const savedTotal = round3(rows.reduce((s, r) => s + r.allocationQty, 0));
+        setSubComment('');
+        setUnoManualRows([
+          {
+            id: `um-${Date.now()}`,
+            unionName: db.officer.unions[0] || '',
+            recipientName: '',
+            projectNo: '',
+            projectName: '',
+            qty: '',
+          },
+        ]);
+        advanceSubSourceIfExhausted(savedTotal);
+      }
+    };
+
+    const uMemoTrim = subUnoMemo.trim();
+    if (
+      uMemoTrim &&
+      subSourceMemo.trim() &&
+      subUnoDupMatch &&
+      !isApprovedDup('uno', selectedCategory, uMemoTrim)
+    ) {
+      setDupPrompt({
+        sourceKind: 'manual',
+        match: subUnoDupMatch,
+        onConfirm: () => {
+          setDupPrompt(null);
+          runSave();
         },
-      ]);
-      advanceSubSourceIfExhausted(savedTotal);
+        onCancel: () => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        },
+      });
+      return;
     }
+    runSave();
   };
 
   const handleSaveSinglePendingProject = (ep: EnrichedPendingProject) => {
@@ -2944,36 +3389,64 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setFeedback({ ok: false, text: 'বরাদ্দের পরিমাণ ০-এর বেশি হতে হবে।' });
       return;
     }
-    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
-    const res = onSaveUNOBatch({
-      category: p.category,
-      sourceMemo: p.dcMemo,
-      unoMemo: subUnoMemo,
-      unoDate: subUnoDate,
-      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
-      rows: [
-        {
-          unionName: p.unionName,
-          recipientName: assignedPresident || p.projectName,
-          projectNo: p.projectNo,
-          projectName: p.projectName,
-          allocationQty: qty,
-          comment: rowComment,
-        },
-      ],
-    });
-    showResult(res);
-    if (res.ok) {
-      persistSlotLetter('uno', 'uno', p.category, subUnoMemo, subUnoDate, attachedLetterId);
-      setExpandedPendingProjId(null);
-      setUnoBatchQty((prev) => ({
-        ...prev,
-        [p.id]: { selected: false, qty: '', presidentName: assignedPresident, comment: '' },
-      }));
-      if (p.category === selectedCategory && normMemoNo(p.dcMemo) === normMemoNo(subSourceMemo)) {
-        advanceSubSourceIfExhausted(qty);
+    const runSave = () => {
+      const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
+      const res = onSaveUNOBatch({
+        category: p.category,
+        sourceMemo: p.dcMemo,
+        unoMemo: subUnoMemo,
+        unoDate: subUnoDate,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+        rows: [
+          {
+            unionName: p.unionName,
+            recipientName: assignedPresident || p.projectName,
+            projectNo: p.projectNo,
+            projectName: p.projectName,
+            allocationQty: qty,
+            comment: rowComment,
+          },
+        ],
+      });
+      showResult(res);
+      if (res.ok) {
+        persistSlotLetter('uno', 'uno', p.category, subUnoMemo, subUnoDate, attachedLetterId);
+        setExpandedPendingProjId(null);
+        setUnoBatchQty((prev) => ({
+          ...prev,
+          [p.id]: { selected: false, qty: '', presidentName: assignedPresident, comment: '' },
+        }));
+        if (p.category === selectedCategory && normMemoNo(p.dcMemo) === normMemoNo(subSourceMemo)) {
+          advanceSubSourceIfExhausted(qty);
+        }
       }
+    };
+
+    const uMemoTrim = subUnoMemo.trim();
+    const projDup = uMemoTrim
+      ? findMemoUsageInCategory(db, {
+          category: p.category,
+          memoNo: uMemoTrim,
+          stage: 'uno',
+          ignoreSourceMemoMatch: p.dcMemo,
+        })
+      : null;
+    if (projDup && !isApprovedDup('uno', p.category, uMemoTrim)) {
+      setDupPrompt({
+        sourceKind: 'manual',
+        match: projDup,
+        onConfirm: () => {
+          setDupPrompt(null);
+          runSave();
+        },
+        onCancel: () => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        },
+      });
+      return;
     }
+    runSave();
   };
 
   const handleSaveProjectBatch = (e: React.FormEvent) => {
@@ -2989,81 +3462,120 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setFeedback({ ok: false, text: 'সেভ করতে কমপক্ষে ১টি প্রকল্প নির্বাচন করুন।' });
       return;
     }
-    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
-    // Group by category + dcMemo when in all-year mode
-    const groups = new Map<string, EnrichedPendingProject[]>();
-    for (const ep of selectedItems) {
-      const key = `${ep.project.category}::${ep.project.dcMemo}`;
-      const arr = groups.get(key) || [];
-      arr.push(ep);
-      groups.set(key, arr);
+    const runSave = () => {
+      const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
+      // Group by category + dcMemo when in all-year mode
+      const groups = new Map<string, EnrichedPendingProject[]>();
+      for (const ep of selectedItems) {
+        const key = `${ep.project.category}::${ep.project.dcMemo}`;
+        const arr = groups.get(key) || [];
+        arr.push(ep);
+        groups.set(key, arr);
+      }
+      let savedTotal = 0;
+      let lastRes: ActionResult = { ok: true, message: 'সংরক্ষিত হয়েছে।' };
+      let firstSavedCategory: AllocationCategory = selectedCategory;
+      for (const groupItems of groups.values()) {
+        const first = groupItems[0].project;
+        firstSavedCategory = first.category;
+        const rows = groupItems.map((ep) => {
+          const p = ep.project;
+          const st = unoBatchQty[p.id];
+          const assignedPresident = (st?.presidentName ?? p.presidentName ?? '').trim();
+          const rowComment = (st?.comment ?? subComment).trim() || undefined;
+          return {
+            unionName: p.unionName,
+            recipientName: assignedPresident || p.projectName,
+            projectNo: p.projectNo,
+            projectName: p.projectName,
+            allocationQty: parseNum(st.qty),
+            comment: rowComment,
+          };
+        });
+        const res = onSaveUNOBatch({
+          category: first.category,
+          sourceMemo: first.dcMemo,
+          unoMemo: subUnoMemo,
+          unoDate: subUnoDate,
+          comment: subComment.trim() || undefined,
+          ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+          rows,
+        });
+        lastRes = res;
+        if (!res.ok) break;
+        savedTotal = roundByGrain(
+          savedTotal + rows.reduce((s, r) => s + r.allocationQty, 0),
+          isSubKernel ? 'কার্নেল' : undefined
+        );
+      }
+      showResult(lastRes);
+      if (lastRes.ok) {
+        persistSlotLetter('uno', 'uno', firstSavedCategory, subUnoMemo, subUnoDate, attachedLetterId);
+        setSubComment('');
+        setExpandedPendingProjId(null);
+        advanceSubSourceIfExhausted(savedTotal);
+      }
+    };
+
+    const uMemoTrim = subUnoMemo.trim();
+    if (uMemoTrim) {
+      const checkedCats = new Set<AllocationCategory>();
+      for (const ep of selectedItems) {
+        if (checkedCats.has(ep.project.category)) continue;
+        checkedCats.add(ep.project.category);
+        if (isApprovedDup('uno', ep.project.category, uMemoTrim)) continue;
+        const match = findMemoUsageInCategory(db, {
+          category: ep.project.category,
+          memoNo: uMemoTrim,
+          stage: 'uno',
+          ignoreSourceMemoMatch: ep.project.dcMemo,
+        });
+        if (match) {
+          setDupPrompt({
+            sourceKind: 'manual',
+            match,
+            onConfirm: () => {
+              setDupPrompt(null);
+              runSave();
+            },
+            onCancel: () => {
+              setDupPrompt(null);
+              setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+            },
+          });
+          return;
+        }
+      }
     }
-    let savedTotal = 0;
-    let lastRes: ActionResult = { ok: true, message: 'সংরক্ষিত হয়েছে।' };
-    let firstSavedCategory: AllocationCategory = selectedCategory;
-    for (const groupItems of groups.values()) {
-      const first = groupItems[0].project;
-      firstSavedCategory = first.category;
-      const rows = groupItems.map((ep) => {
-        const p = ep.project;
-        const st = unoBatchQty[p.id];
-        const assignedPresident = (st?.presidentName ?? p.presidentName ?? '').trim();
-        const rowComment = (st?.comment ?? subComment).trim() || undefined;
-        return {
-          unionName: p.unionName,
-          recipientName: assignedPresident || p.projectName,
-          projectNo: p.projectNo,
-          projectName: p.projectName,
-          allocationQty: parseNum(st.qty),
-          comment: rowComment,
-        };
-      });
-      const res = onSaveUNOBatch({
-        category: first.category,
-        sourceMemo: first.dcMemo,
-        unoMemo: subUnoMemo,
-        unoDate: subUnoDate,
-        comment: subComment.trim() || undefined,
-        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
-        rows,
-      });
-      lastRes = res;
-      if (!res.ok) break;
-      savedTotal = round3(savedTotal + rows.reduce((s, r) => s + r.allocationQty, 0));
-    }
-    showResult(lastRes);
-    if (lastRes.ok) {
-      persistSlotLetter('uno', 'uno', firstSavedCategory, subUnoMemo, subUnoDate, attachedLetterId);
-      setSubComment('');
-      setExpandedPendingProjId(null);
-      advanceSubSourceIfExhausted(savedTotal);
-    }
+    runSave();
   };
 
   const dealerAlreadyAllocatedOnMemo = useMemo(() => {
     const map = new Map<string, number>();
     if (!subSourceMemo) return map;
     const nk = normMemoNo(subSourceMemo);
+    const kHint = isSubKernel ? 'কার্নেল' : undefined;
     for (const s of catDealerSubs) {
       if (normMemoNo(s.sourceMemo) !== nk) continue;
       const dKey = s.dealerName.trim().toLowerCase();
-      map.set(dKey, round3((map.get(dKey) || 0) + s.allocationQty));
+      map.set(dKey, roundByGrain((map.get(dKey) || 0) + s.allocationQty, kHint));
     }
     return map;
-  }, [catDealerSubs, subSourceMemo]);
+  }, [catDealerSubs, subSourceMemo, isSubKernel]);
 
   const unoAlreadyAllocatedOnMemo = useMemo(() => {
     const map = new Map<string, number>();
     if (!subSourceMemo) return map;
     const nk = normMemoNo(subSourceMemo);
+    const kHint = isSubKernel ? 'কার্নেল' : undefined;
     for (const u of catUnoSubs) {
       const srcMemo = meta.requiresDC ? u.dcMemo : u.ministryMemo;
       if (normMemoNo(srcMemo) !== nk) continue;
       const rKey = `${u.unionName.trim().toLowerCase()}::${u.recipientName.trim().toLowerCase()}`;
-      map.set(rKey, round3((map.get(rKey) || 0) + u.allocationQty));
+      map.set(rKey, roundByGrain((map.get(rKey) || 0) + u.allocationQty, kHint));
     }
     return map;
-  }, [catUnoSubs, subSourceMemo, meta.requiresDC]);
+  }, [catUnoSubs, subSourceMemo, meta.requiresDC, isSubKernel]);
 
   const jumpToCategoryStep = (
     targetCat: AllocationCategory,
@@ -3171,8 +3683,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     setOffMinComment('');
   };
 
-  const handleSaveOfficeMinistry = (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSaveOfficeMinistry = (allowDuplicateMemo = false) => {
     const cMeta = CATEGORY_BY_NAME[offMinCat];
     const attachedLetterId = pendingScans.officeMin?.length ? makeLetterId() : undefined;
     if (editingOfficeMinId && onUpdateMinistry) {
@@ -3184,6 +3695,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         phase: cMeta.hasPhase ? parseNum(offMinPhase) || 1 : undefined,
         comment: offMinComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+        ...(allowDuplicateMemo ? { allowDuplicateMemo: true } : {}),
       });
       showResult(res);
       if (res.ok) {
@@ -3202,6 +3714,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       phase: cMeta.hasPhase ? parseNum(offMinPhase) || 1 : undefined,
       comment: offMinComment.trim() || undefined,
       ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
+      ...(allowDuplicateMemo ? { allowDuplicateMemo: true } : {}),
     });
     showResult(res);
     if (res.ok) {
@@ -3210,6 +3723,32 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setOffMinQty('');
       setOffMinComment('');
     }
+  };
+
+  const handleSaveOfficeMinistry = (e: React.FormEvent) => {
+    e.preventDefault();
+    const memoTrim = offMinMemo.trim();
+    const qtyVal = parseNum(offMinQty);
+    if (memoTrim && qtyVal > 0 && officeMinDupMatch) {
+      if (isApprovedDup('ministry', offMinCat, memoTrim)) {
+        executeSaveOfficeMinistry(true);
+        return;
+      }
+      setDupPrompt({
+        sourceKind: 'manual',
+        match: officeMinDupMatch,
+        onConfirm: () => {
+          setDupPrompt(null);
+          executeSaveOfficeMinistry(true);
+        },
+        onCancel: () => {
+          setDupPrompt(null);
+          setFeedback({ ok: false, text: 'পুনরায় এন্ট্রি বাতিল করা হয়েছে।' });
+        },
+      });
+      return;
+    }
+    executeSaveOfficeMinistry(false);
   };
 
   const allMinistryWithUsage = useMemo(
@@ -3227,7 +3766,12 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   const pendingDCMinistrySources = useMemo(
     () =>
       allMinistryWithUsage.filter(
-        (x) => x.meta?.requiresDC && x.usage.remaining > 0.0005
+        (x) =>
+          x.meta?.requiresDC &&
+          x.usage.remaining >
+            qtyToleranceByGrain(
+              x.item.grain === 'কার্নেল' || x.item.category === 'কার্নেল' ? 'কার্নেল' : undefined
+            )
       ),
     [allMinistryWithUsage]
   );
@@ -3253,13 +3797,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       sourceLabel: string;
       total: number;
       remaining: number;
+      grainHint?: 'কার্নেল';
     }> = [];
     for (const d of allDCWithUsage) {
+      const gHint = getCatOrMinKernel(d.item.category, d.item.ministryMemo);
       if (
         d.meta &&
         d.meta.requiresDC &&
         (d.meta.flowType === 'relief' || d.meta.flowType === 'kabikha') &&
-        d.usage.remaining > 0.0005
+        d.usage.remaining > qtyToleranceByGrain(gHint)
       ) {
         out.push({
           key: `dc-${d.item.id}`,
@@ -3269,17 +3815,19 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           sourceLabel: `ডিসি স্মারক (মন্ত্রণালয়: ${toBnDigits(d.item.ministryMemo)})`,
           total: d.usage.total,
           remaining: d.usage.remaining,
+          grainHint: gHint,
         });
       }
     }
     for (const m of allMinistryWithUsage) {
+      const gHint = m.item.grain === 'কার্নেল' || m.item.category === 'কার্নেল' ? 'কার্নেল' : undefined;
       if (
         m.meta &&
         !m.meta.requiresDC &&
         (m.meta.flowType === 'relief' ||
           m.meta.flowType === 'kabikha' ||
           m.meta.flowType === 'vwb') &&
-        m.usage.remaining > 0.0005
+        m.usage.remaining > qtyToleranceByGrain(gHint)
       ) {
         out.push({
           key: `min-${m.item.id}`,
@@ -3289,11 +3837,12 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           sourceLabel: 'মন্ত্রণালয় বরাদ্দ',
           total: m.usage.total,
           remaining: m.usage.remaining,
+          grainHint: gHint,
         });
       }
     }
     return out;
-  }, [allDCWithUsage, allMinistryWithUsage]);
+  }, [allDCWithUsage, allMinistryWithUsage, getCatOrMinKernel]);
 
   const officeUcfSources = useMemo(() => {
     const out: Array<{
@@ -3304,14 +3853,16 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       sourceLabel: string;
       total: number;
       remaining: number;
+      grainHint?: 'কার্নেল';
     }> = [];
     for (const d of allDCWithUsage) {
+      const gHint = getCatOrMinKernel(d.item.category, d.item.ministryMemo);
       if (
         d.meta &&
         (d.meta.flowType === 'dealer_food' ||
           d.meta.flowType === 'dealer_oms' ||
           d.meta.flowType === 'ep') &&
-        d.usage.remaining > 0.0005
+        d.usage.remaining > qtyToleranceByGrain(gHint)
       ) {
         out.push({
           key: `dc-${d.item.id}`,
@@ -3321,17 +3872,19 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           sourceLabel: `ডিসি স্মারক (মন্ত্রণালয়: ${toBnDigits(d.item.ministryMemo)})`,
           total: d.usage.total,
           remaining: d.usage.remaining,
+          grainHint: gHint,
         });
       }
     }
     for (const m of allMinistryWithUsage) {
+      const gHint = m.item.grain === 'কার্নেল' || m.item.category === 'কার্নেল' ? 'কার্নেল' : undefined;
       if (
         m.meta &&
         !m.meta.requiresDC &&
         (m.meta.flowType === 'dealer_food' ||
           m.meta.flowType === 'dealer_oms' ||
           m.meta.flowType === 'ep') &&
-        m.usage.remaining > 0.0005
+        m.usage.remaining > qtyToleranceByGrain(gHint)
       ) {
         out.push({
           key: `min-${m.item.id}`,
@@ -3341,11 +3894,12 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           sourceLabel: m.meta.flowType === 'ep' ? 'বিভাগীয় / মন্ত্রণালয় বরাদ্দ' : 'মন্ত্রণালয় বরাদ্দ',
           total: m.usage.total,
           remaining: m.usage.remaining,
+          grainHint: gHint,
         });
       }
     }
     return out;
-  }, [allDCWithUsage, allMinistryWithUsage]);
+  }, [allDCWithUsage, allMinistryWithUsage, getCatOrMinKernel]);
 
   return (
     <div className="space-y-3.5 font-nikosh">
@@ -3584,7 +4138,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                       value={offMinMemo}
                       onChange={(e) => setOffMinMemo(e.target.value)}
                       placeholder="যেমন: ৩২০ বা ১৩.০১.০০০০.০০১.০১"
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                      className={`w-full rounded-lg border px-3 py-2 focus:outline-none ${
+                        officeMinDupMatch
+                          ? 'border-rose-500 bg-rose-50/40 text-rose-800 focus:border-rose-600'
+                          : 'border-slate-300 focus:border-[#E2136E]'
+                      }`}
+                    />
+                    <DuplicateMemoInlineBanner
+                      match={officeMinDupMatch}
+                      approved={isApprovedDup('ministry', offMinCat, offMinMemo)}
                     />
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
@@ -3602,7 +4164,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                       <label className="block font-bold text-slate-700 mb-1">পরিমাণ (মে.টন) *</label>
                       <input
                         type="number"
-                        step="0.001"
+                        step={isOfficeMinKernel ? '0.000001' : '0.001'}
                         required
                         value={offMinQty}
                         onChange={(e) => setOffMinQty(e.target.value)}
@@ -3696,7 +4258,8 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                         </tr>
                       ) : (
                         allMinistryWithUsage.map(({ item: m, meta: mMeta, usage }) => {
-                          const hasRem = usage.remaining > 0.0005;
+                          const mKernel = m.grain === 'কার্নেল' || m.category === 'কার্নেল' ? 'কার্নেল' : undefined;
+                          const hasRem = usage.remaining > qtyToleranceByGrain(mKernel);
                           return (
                             <tr
                               key={m.id}
@@ -3719,9 +4282,9 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   m.grain
                                 )}
                               </td>
-                              <td className="py-2 px-3 text-right font-semibold">{formatBnQty(usage.total)}</td>
+                              <td className="py-2 px-3 text-right font-semibold">{formatBnQty(usage.total, mKernel)}</td>
                               <td className={`py-2 px-3 text-right font-bold ${hasRem ? 'text-[#E2136E]' : 'text-slate-400'}`}>
-                                {hasRem ? formatBnQty(usage.remaining) : '০.০০০'}
+                                {hasRem ? formatBnQty(usage.remaining, mKernel) : '০.০০০'}
                               </td>
                               <td className="py-2 px-3 text-center whitespace-nowrap">
                                 <div className="inline-flex items-center gap-1">
@@ -3829,29 +4392,32 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                               </td>
                             </tr>
                           ) : (
-                            pendingDCMinistrySources.map(({ item: m, usage }) => (
-                              <tr key={m.id} className="hover:bg-slate-50">
-                                <td className="py-2 px-3">
-                                  <div className="font-bold text-slate-900">{m.category}</div>
-                                  <div className="text-[11px] text-slate-600">
-                                    স্মারক: {toBnDigits(m.memoNo)} · {formatBnDate(m.memoDate)}
-                                  </div>
-                                </td>
-                                <td className="py-2 px-3 text-right">{formatBnQty(usage.total)}</td>
-                                <td className="py-2 px-3 text-right font-bold text-[#E2136E]">
-                                  {formatBnQty(usage.remaining)} মে.টন
-                                </td>
-                                <td className="py-2 px-3 text-center whitespace-nowrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => jumpToCategoryStep(m.category, 'dc', m.memoNo)}
-                                    className="rounded bg-[#E2136E] hover:bg-[#B80D58] px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
-                                  >
-                                    ডিসি বরাদ্দ দিন
-                                  </button>
-                                </td>
-                              </tr>
-                            ))
+                            pendingDCMinistrySources.map(({ item: m, usage }) => {
+                              const mKernel = m.grain === 'কার্নেল' || m.category === 'কার্নেল' ? 'কার্নেল' : undefined;
+                              return (
+                                <tr key={m.id} className="hover:bg-slate-50">
+                                  <td className="py-2 px-3">
+                                    <div className="font-bold text-slate-900">{m.category}</div>
+                                    <div className="text-[11px] text-slate-600">
+                                      স্মারক: {toBnDigits(m.memoNo)} · {formatBnDate(m.memoDate)}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3 text-right">{formatBnQty(usage.total, mKernel)}</td>
+                                  <td className="py-2 px-3 text-right font-bold text-[#E2136E]">
+                                    {formatBnQty(usage.remaining, mKernel)} মে.টন
+                                  </td>
+                                  <td className="py-2 px-3 text-center whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      onClick={() => jumpToCategoryStep(m.category, 'dc', m.memoNo)}
+                                      className="rounded bg-[#E2136E] hover:bg-[#B80D58] px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+                                    >
+                                      ডিসি বরাদ্দ দিন
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })
                           )}
                         </tbody>
                       </table>
@@ -3886,7 +4452,8 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                           </tr>
                         ) : (
                           allDCWithUsage.map(({ item: d, usage }) => {
-                            const hasRem = usage.remaining > 0.0005;
+                            const dKernel = getCatOrMinKernel(d.category, d.ministryMemo);
+                            const hasRem = usage.remaining > qtyToleranceByGrain(dKernel);
                             return (
                               <tr key={d.id} className="hover:bg-slate-50">
                                 <td className="py-2 px-3">
@@ -3901,9 +4468,9 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                     মন্ত্রণালয়: {toBnDigits(d.ministryMemo)}
                                   </div>
                                 </td>
-                                <td className="py-2 px-3 text-right">{formatBnQty(usage.total)}</td>
+                                <td className="py-2 px-3 text-right">{formatBnQty(usage.total, dKernel)}</td>
                                 <td className={`py-2 px-3 text-right font-bold ${hasRem ? 'text-[#E2136E]' : 'text-slate-400'}`}>
-                                  {hasRem ? `${formatBnQty(usage.remaining)} মে.টন` : '০.০০০'}
+                                  {hasRem ? `${formatBnQty(usage.remaining, dKernel)} মে.টন` : '০.০০০'}
                                 </td>
                                 <td className="py-2 px-3 text-center whitespace-nowrap">
                                   <div className="inline-flex items-center gap-1">
@@ -3993,7 +4560,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                               <div className="text-[11px] text-slate-500">{src.sourceLabel}</div>
                             </td>
                             <td className="py-2 px-3 text-right font-bold text-[#E2136E]">
-                              {formatBnQty(src.remaining)} মে.টন
+                              {formatBnQty(src.remaining, src.grainHint)} মে.টন
                             </td>
                             <td className="py-2 px-3 text-center whitespace-nowrap">
                               <button
@@ -4052,7 +4619,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                 {u.projectNo ? ` · প্রকল্প ${toBnDigits(u.projectNo)}` : ''}
                               </div>
                             </td>
-                            <td className="py-2 px-3 text-right font-bold">{formatBnQty(u.allocationQty)}</td>
+                            <td className="py-2 px-3 text-right font-bold">{formatBnQty(u.allocationQty, getCatOrMinKernel(u.category, u.ministryMemo))}</td>
                             <td className="py-2 px-3 text-center whitespace-nowrap">
                               <div className="inline-flex items-center gap-1">
                                 {onUpdateUNOSub && (
@@ -4136,7 +4703,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                               <div className="text-[11px] text-slate-500">{src.sourceLabel}</div>
                             </td>
                             <td className="py-2 px-3 text-right font-bold text-[#E2136E]">
-                              {formatBnQty(src.remaining)} মে.টন
+                              {formatBnQty(src.remaining, src.grainHint)} মে.টন
                             </td>
                             <td className="py-2 px-3 text-center whitespace-nowrap">
                               <button
@@ -4192,7 +4759,21 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                               <div className="font-semibold text-slate-900">{s.dealerName}</div>
                               <div className="text-[11px] text-slate-500">{s.unionName}</div>
                             </td>
-                            <td className="py-2 px-3 text-right font-bold">{formatBnQty(s.allocationQty)}</td>
+                            <td className="py-2 px-3 text-right font-bold">
+                              {formatBnQty(
+                                s.allocationQty,
+                                getCatOrMinKernel(
+                                  s.category,
+                                  CATEGORY_BY_NAME[s.category]?.requiresDC
+                                    ? db.dcAllocations.find(
+                                        (d) =>
+                                          d.category === s.category &&
+                                          memosLikelyMatch(d.dcMemo, s.sourceMemo)
+                                      )?.ministryMemo
+                                    : s.sourceMemo
+                                )
+                              )}
+                            </td>
                             <td className="py-2 px-3 text-center whitespace-nowrap">
                               <div className="inline-flex items-center gap-1">
                                 {onUpdateDealerSub && (
@@ -4372,7 +4953,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                       value={minMemo}
                       onChange={(e) => setMinMemo(e.target.value)}
                       placeholder="যেমন: ৩২০ বা ১৩.০১.০০০০.০০১.০১"
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                      className={`w-full rounded-lg border px-3 py-2 focus:outline-none ${
+                        minDupMatch
+                          ? 'border-rose-500 bg-rose-50/40 text-rose-800 focus:border-rose-600'
+                          : 'border-slate-300 focus:border-[#E2136E]'
+                      }`}
+                    />
+                    <DuplicateMemoInlineBanner
+                      match={minDupMatch}
+                      approved={isApprovedDup('ministry', selectedCategory, minMemo)}
                     />
                   </div>
 
@@ -4391,7 +4980,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                       <label className="block font-bold text-slate-700 mb-1">পরিমাণ (মে.টন) *</label>
                       <input
                         type="number"
-                        step="0.001"
+                        step={isMinStepKernel ? '0.000001' : '0.001'}
                         required
                         value={minQty}
                         onChange={(e) => setMinQty(e.target.value)}
@@ -4479,7 +5068,8 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                       ) : (
                         catMinistryList.map((m) => {
                           const usage = getMinistryUsage(selectedCategory, m.memoNo);
-                          const hasRem = usage.remaining > 0.0005;
+                          const mKernel = m.grain === 'কার্নেল' || selectedCategory === 'কার্নেল' ? 'কার্নেল' : undefined;
+                          const hasRem = usage.remaining > qtyToleranceByGrain(mKernel);
                           return (
                             <tr
                               key={m.id}
@@ -4505,14 +5095,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   m.grain
                                 )}
                               </td>
-                              <td className="py-2 px-3 text-right font-semibold">{formatBnQty(usage.total)}</td>
-                              <td className="py-2 px-3 text-right text-slate-600">{formatBnQty(usage.used)}</td>
+                              <td className="py-2 px-3 text-right font-semibold">{formatBnQty(usage.total, mKernel)}</td>
+                              <td className="py-2 px-3 text-right text-slate-600">{formatBnQty(usage.used, mKernel)}</td>
                               <td
                                 className={`py-2 px-3 text-right font-bold ${
                                   hasRem ? 'text-[#E2136E]' : 'text-slate-400'
                                 }`}
                               >
-                                {hasRem ? formatBnQty(usage.remaining) : '০.০০০ (শেষ)'}
+                                {hasRem ? formatBnQty(usage.remaining, mKernel) : '০.০০০ (শেষ)'}
                               </td>
                               <td className="py-2 px-3 text-center whitespace-nowrap">
                                 <div className="inline-flex items-center gap-1">
@@ -4634,7 +5224,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                           const u = getMinistryUsage(selectedCategory, m.memoNo);
                           return (
                             <option key={m.id} value={m.memoNo}>
-                              {toBnDigits(m.memoNo)} [{m.grain}] (অবশিষ্ট: {formatBnQty(u.remaining)} মে.টন)
+                              {toBnDigits(m.memoNo)} [{m.grain}] (অবশিষ্ট: {formatBnQty(u.remaining, m.grain === 'কার্নেল' || selectedCategory === 'কার্নেল' ? 'কার্নেল' : undefined)} মে.টন)
                             </option>
                           );
                         })}
@@ -4653,7 +5243,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                         value={dcMemo}
                         onChange={(e) => setDcMemo(e.target.value)}
                         placeholder="যেমন: ৩১.১০.০৬০০.৫০"
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                        className={`w-full rounded-lg border px-3 py-2 focus:outline-none ${
+                          dcDupMatch
+                            ? 'border-rose-500 bg-rose-50/40 text-rose-800 focus:border-rose-600'
+                            : 'border-slate-300 focus:border-[#E2136E]'
+                        }`}
+                      />
+                      <DuplicateMemoInlineBanner
+                        match={dcDupMatch}
+                        approved={isApprovedDup('dc', selectedCategory, dcMemo)}
                       />
                     </div>
 
@@ -4674,7 +5272,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                         <label className="block font-bold text-slate-700 mb-1">পরিমাণ (মে.টন) *</label>
                         <input
                           type="number"
-                          step="0.001"
+                          step={isDcKernel ? '0.000001' : '0.001'}
                           required
                           value={dcQty}
                           onChange={(e) => setDcQty(e.target.value)}
@@ -4821,10 +5419,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => dcOcrCamInputRef.current?.click()}
-                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-100/70 px-2.5 py-1.5 text-[11px] font-bold text-indigo-900 cursor-pointer"
+                                onClick={() => setInAppCameraSlot({ kind: 'dcOcr' })}
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-400 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 text-[11px] font-bold text-emerald-900 cursor-pointer"
                               >
-                                <Camera className="h-3.5 w-3.5 text-indigo-600" />
+                                <Camera className="h-3.5 w-3.5 text-emerald-700" />
                                 <span>ক্যামেরা</span>
                               </button>
                               <label className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[10.5px] font-semibold text-slate-700 cursor-pointer">
@@ -5145,7 +5743,8 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                           ) : (
                             filteredDCList.map((d) => {
                               const u = getDCUsage(selectedCategory, d.dcMemo);
-                              const hasRem = u.remaining > 0.0005;
+                              const dKernel = getCatOrMinKernel(selectedCategory, d.ministryMemo);
+                              const hasRem = u.remaining > qtyToleranceByGrain(dKernel);
                               return (
                                 <tr
                                   key={d.id}
@@ -5159,14 +5758,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                     <div className="text-[11px] text-slate-500">{formatBnDate(d.dcMemoDate)}</div>
                                   </td>
                                   <td className="py-2 px-3 text-slate-600">{toBnDigits(d.ministryMemo)}</td>
-                                  <td className="py-2 px-3 text-right font-semibold">{formatBnQty(u.total)}</td>
-                                  <td className="py-2 px-3 text-right">{formatBnQty(u.used)}</td>
+                                  <td className="py-2 px-3 text-right font-semibold">{formatBnQty(u.total, dKernel)}</td>
+                                  <td className="py-2 px-3 text-right">{formatBnQty(u.used, dKernel)}</td>
                                   <td
                                     className={`py-2 px-3 text-right font-bold ${
                                       hasRem ? 'text-[#E2136E]' : 'text-slate-400'
                                     }`}
                                   >
-                                    {hasRem ? formatBnQty(u.remaining) : '০.০০০ (শেষ)'}
+                                    {hasRem ? formatBnQty(u.remaining, dKernel) : '০.০০০ (শেষ)'}
                                   </td>
                                   <td className="py-2 px-3 text-center whitespace-nowrap">
                                     <div className="inline-flex items-center gap-1">
@@ -5534,6 +6133,17 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                 const isEditing =
                                   editingSubRow?.id === s.id && editingSubRow.kind === 'dealer';
                                 const remDo = remainingBySubKey.get(`ds:${s.id}`) ?? s.allocationQty;
+                                const sKernel =
+                                  getCatOrMinKernel(
+                                    s.category,
+                                    CATEGORY_BY_NAME[s.category]?.requiresDC
+                                      ? db.dcAllocations.find(
+                                          (d) =>
+                                            d.category === s.category &&
+                                            memosLikelyMatch(d.dcMemo, s.sourceMemo)
+                                        )?.ministryMemo
+                                      : s.sourceMemo
+                                  ) || (isSubKernel ? 'কার্নেল' : undefined);
                                 return (
                                   <tr key={s.id} className={isEditing ? 'bg-rose-50/50' : ''}>
                                     <td className="py-2 px-2.5">
@@ -5635,7 +6245,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                         {isEditing ? (
                                           <input
                                             type="number"
-                                            step="0.001"
+                                            step={sKernel ? '0.000001' : '0.001'}
                                             value={editingSubRow.qty}
                                             onChange={(e) =>
                                               setEditingSubRow((prev) =>
@@ -5645,15 +6255,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                             className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-bold"
                                           />
                                         ) : (
-                                          formatBnQty(s.allocationQty)
+                                          formatBnQty(s.allocationQty, sKernel)
                                         )}
                                       </td>
                                       <td
                                         className={`py-2 px-2.5 text-right font-bold ${
-                                          remDo > 0.0005 ? 'text-[#E2136E]' : 'text-emerald-700'
+                                          remDo > qtyToleranceByGrain(sKernel) ? 'text-[#E2136E]' : 'text-emerald-700'
                                         }`}
                                       >
-                                        {formatBnQty(remDo)}
+                                        {formatBnQty(remDo, sKernel)}
                                       </td>
                                       <td className="py-2 px-2.5 text-center whitespace-nowrap">
                                         {isEditing ? (
@@ -5743,6 +6353,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                 const isEditing =
                                   editingSubRow?.id === u.id && editingSubRow.kind === 'uno';
                                 const remDo = remainingBySubKey.get(`uno:${u.id}`) ?? u.allocationQty;
+                                const uKernel = getCatOrMinKernel(u.category, u.ministryMemo) || (isSubKernel ? 'কার্নেল' : undefined);
                                 return (
                                   <tr key={u.id} className={isEditing ? 'bg-rose-50/50' : ''}>
                                     <td className="py-2 px-2.5">
@@ -5826,10 +6437,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                           </div>
                                         ) : (
                                           <div>
+                                            {u.projectName && (
+                                              <div className="font-bold text-slate-900">
+                                                {u.projectName}
+                                              </div>
+                                            )}
                                             <div>
                                               <span className="font-semibold">{u.recipientName}</span> ·{' '}
                                               {u.unionName}
-                                              {u.projectNo ? ` (${toBnDigits(u.projectNo)})` : ''}
+                                              {u.projectNo ? ` (প্র: নং- ${toBnDigits(u.projectNo)})` : ''}
                                             </div>
                                             {u.comment && (
                                               <div className="text-[11px] text-slate-500">
@@ -5843,7 +6459,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                         {isEditing ? (
                                           <input
                                             type="number"
-                                            step="0.001"
+                                            step={uKernel ? '0.000001' : '0.001'}
                                             value={editingSubRow.qty}
                                             onChange={(e) =>
                                               setEditingSubRow((prev) =>
@@ -5853,15 +6469,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                             className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-bold"
                                           />
                                         ) : (
-                                          formatBnQty(u.allocationQty)
+                                          formatBnQty(u.allocationQty, uKernel)
                                         )}
                                       </td>
                                       <td
                                         className={`py-2 px-2.5 text-right font-bold ${
-                                          remDo > 0.0005 ? 'text-[#E2136E]' : 'text-emerald-700'
+                                          remDo > qtyToleranceByGrain(uKernel) ? 'text-[#E2136E]' : 'text-emerald-700'
                                         }`}
                                       >
-                                        {formatBnQty(remDo)}
+                                        {formatBnQty(remDo, uKernel)}
                                       </td>
                                       <td className="py-2 px-2.5 text-center whitespace-nowrap">
                                         {isEditing ? (
@@ -5985,7 +6601,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   return (
                                     <option key={d.id} value={d.dcMemo}>
                                       মন্ত্রণালয়: {toBnDigits(d.ministryMemo)}
-                                      {minRec?.grain ? ` [${minRec.grain}]` : ''} · {dcStageLabel}: {toBnDigits(d.dcMemo)} (অবশিষ্ট: {formatBnQty(u.remaining)} মে.টন
+                                      {minRec?.grain ? ` [${minRec.grain}]` : ''} · {dcStageLabel}: {toBnDigits(d.dcMemo)} (অবশিষ্ট: {formatBnQty(u.remaining, minRec?.grain === 'কার্নেল' || selectedCategory === 'কার্নেল' ? 'কার্নেল' : undefined)} মে.টন
                                       {meta.supportsProjects ? ` · ${toBnDigits(pendingCnt)}টি পেন্ডিং` : ''})
                                     </option>
                                   );
@@ -5994,7 +6610,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   const u = getMinistryUsage(selectedCategory, m.memoNo);
                                   return (
                                     <option key={m.id} value={m.memoNo}>
-                                      স্মারক: {toBnDigits(m.memoNo)} · [{m.grain}] · {formatBnDate(m.memoDate)} (অবশিষ্ট: {formatBnQty(u.remaining)} মে.টন)
+                                      স্মারক: {toBnDigits(m.memoNo)} · [{m.grain}] · {formatBnDate(m.memoDate)} (অবশিষ্ট: {formatBnQty(u.remaining, m.grain === 'কার্নেল' || selectedCategory === 'কার্নেল' ? 'কার্নেল' : undefined)} মে.টন)
                                     </option>
                                   );
                                 })}
@@ -6005,19 +6621,19 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                           <div className="rounded-xl border border-slate-200 bg-white px-3 py-2">
                             <div className="text-[11px] font-bold text-slate-500">মোট বরাদ্দ</div>
                             <div className="text-sm font-extrabold text-slate-900 mt-0.5">
-                              {formatBnQty(upstreamForSub.total)} মে.টন
+                              {formatBnQty(upstreamForSub.total, isSubKernel ? 'কার্নেল' : undefined)} মে.টন
                             </div>
                           </div>
                           <div className="rounded-xl border border-rose-200 bg-white px-3 py-2">
                             <div className="text-[11px] font-bold text-slate-500">বর্তমান অবশিষ্ট</div>
                             <div
                               className={`text-sm font-extrabold mt-0.5 ${
-                                upstreamForSub.remaining > 0.0005
+                                upstreamForSub.remaining > qtyToleranceByGrain(isSubKernel ? 'কার্নেল' : undefined)
                                   ? 'text-[#E2136E]'
                                   : 'text-slate-400'
                               }`}
                             >
-                              {formatBnQty(upstreamForSub.remaining)} মে.টন
+                              {formatBnQty(upstreamForSub.remaining, isSubKernel ? 'কার্নেল' : undefined)} মে.টন
                             </div>
                           </div>
                         </div>
@@ -6220,7 +6836,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   value={subUnoMemo}
                                   onChange={(e) => setSubUnoMemo(e.target.value)}
                                   placeholder="যেমন: ১৩.০১.০৬৯৪..."
-                                  className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                                  className={`w-full min-h-[42px] rounded-xl border px-3 py-2 focus:outline-none ${
+                                    subUnoDupMatch
+                                      ? 'border-rose-500 bg-rose-50/40 text-rose-800 focus:border-rose-600'
+                                      : 'border-slate-300 focus:border-[#E2136E]'
+                                  }`}
+                                />
+                                <DuplicateMemoInlineBanner
+                                  match={subUnoDupMatch}
+                                  approved={isApprovedDup('ucf', selectedCategory, subUnoMemo)}
                                 />
                               </div>
                               <div>
@@ -6254,12 +6878,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                 বর্তমান ব্যাচে চাহিদা:{' '}
                                 <strong
                                   className={`tabular-nums ${
-                                    dealerRequestTotal > upstreamForSub.remaining + 0.0005
+                                    dealerRequestTotal >
+                                    upstreamForSub.remaining +
+                                      qtyToleranceByGrain(isSubKernel ? 'কার্নেল' : undefined)
                                       ? 'text-rose-700'
                                       : 'text-slate-900'
                                   }`}
                                 >
-                                  {formatBnQty(dealerRequestTotal)} মে.টন
+                                  {formatBnQty(dealerRequestTotal, isSubKernel ? 'কার্নেল' : undefined)} মে.টন
                                 </strong>
                               </span>
 
@@ -6305,7 +6931,8 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   </>
                                 )}
                                 {(isSubKernel || meta.flowType === 'dealer_oms' || meta.flowType === 'ep') &&
-                                  upstreamForSub.remaining > 0.0005 && (
+                                  upstreamForSub.remaining >
+                                    qtyToleranceByGrain(isSubKernel ? 'কার্নেল' : undefined) && (
                                     <button
                                       type="button"
                                       onClick={handleEqualDivideDealers}
@@ -6409,7 +7036,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                                     </div>
                                                     {prevAlloc > 0 && (
                                                       <div className="text-[10.5px] font-semibold text-emerald-700">
-                                                        এই স্মারকে পূর্বে বরাদ্দ: {formatBnQty(prevAlloc)} মে.টন
+                                                        এই স্মারকে পূর্বে বরাদ্দ: {formatBnQty(prevAlloc, 'কার্নেল')} মে.টন
                                                       </div>
                                                     )}
                                                   </div>
@@ -6448,7 +7075,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                                 </label>
                                                 <input
                                                   type="number"
-                                                  step="0.001"
+                                                  step="0.000001"
                                                   value={st.qty}
                                                   onFocus={() =>
                                                     setActiveDealerCell({ rowId: m.id, field: 'qty' })
@@ -7179,7 +7806,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                                 </div>
                                                 {prevAlloc > 0 && (
                                                   <div className="text-[10.5px] font-semibold text-emerald-700">
-                                                    এই স্মারকে পূর্বে বরাদ্দ: {formatBnQty(prevAlloc)} মে.টন
+                                                    এই স্মারকে পূর্বে বরাদ্দ: {formatBnQty(prevAlloc, 'কার্নেল')} মে.টন
                                                   </div>
                                                 )}
                                               </td>
@@ -7205,7 +7832,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                               <td className="py-2 px-2">
                                                 <input
                                                   type="number"
-                                                  step="0.001"
+                                                  step="0.000001"
                                                   value={st.qty}
                                                   onFocus={() =>
                                                     setActiveDealerCell({ rowId: m.id, field: 'qty' })
@@ -7856,7 +8483,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   value={subUnoMemo}
                                   onChange={(e) => setSubUnoMemo(e.target.value)}
                                   placeholder="যেমন: ০৫.১০.০৬৯৪..."
-                                  className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                                  className={`w-full min-h-[42px] rounded-xl border px-3 py-2 focus:outline-none ${
+                                    subUnoDupMatch
+                                      ? 'border-rose-500 bg-rose-50/40 text-rose-800 focus:border-rose-600'
+                                      : 'border-slate-300 focus:border-[#E2136E]'
+                                  }`}
+                                />
+                                <DuplicateMemoInlineBanner
+                                  match={subUnoDupMatch}
+                                  approved={isApprovedDup('uno', selectedCategory, subUnoMemo)}
                                 />
                               </div>
                               <div>
@@ -7896,12 +8531,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   নির্বাচিত চাহিদা:{' '}
                                   <strong
                                     className={`tabular-nums ${
-                                      chairmanRequestTotal > upstreamForSub.remaining + 0.0005
+                                      chairmanRequestTotal >
+                                      upstreamForSub.remaining +
+                                        qtyToleranceByGrain(isSubKernel ? 'কার্নেল' : undefined)
                                         ? 'text-rose-700'
                                         : 'text-slate-900'
                                     }`}
                                   >
-                                    {formatBnQty(chairmanRequestTotal)} মে.টন
+                                    {formatBnQty(chairmanRequestTotal, isSubKernel ? 'কার্নেল' : undefined)} মে.টন
                                   </strong>
                                 </span>
                               </div>
@@ -7927,7 +8564,9 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   />
                                   <span>সব বাছাই</span>
                                 </label>
-                                {upstreamForSub.remaining > 0.0005 && db.chairmen.length > 0 && (
+                                {upstreamForSub.remaining >
+                                  qtyToleranceByGrain(isSubKernel ? 'কার্নেল' : undefined) &&
+                                  db.chairmen.length > 0 && (
                                   <button
                                     type="button"
                                     onClick={handleEqualDivideChairmen}
@@ -7978,7 +8617,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                             {ch.mobile && <span>{toBnDigits(ch.mobile)}</span>}
                                             {prevAlloc > 0 && (
                                               <span className="font-bold text-emerald-700">
-                                                · পূর্বে বরাদ্দ: {formatBnQty(prevAlloc)} মে.টন
+                                                · পূর্বে বরাদ্দ: {formatBnQty(prevAlloc, isSubKernel ? 'কার্নেল' : undefined)} মে.টন
                                               </span>
                                             )}
                                           </div>
@@ -7988,7 +8627,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                       <div className="flex items-center gap-2 pl-6 sm:pl-0 shrink-0">
                                         <input
                                           type="number"
-                                          step="0.001"
+                                          step={isSubKernel ? '0.000001' : '0.001'}
                                           value={st.qty}
                                           placeholder="০.০০০ মে.টন"
                                           onChange={(e) =>
@@ -8077,7 +8716,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   value={subUnoMemo}
                                   onChange={(e) => setSubUnoMemo(e.target.value)}
                                   placeholder="যেমন: ০৫.১০.০৬৯৪..."
-                                  className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                                  className={`w-full min-h-[42px] rounded-xl border px-3 py-2 focus:outline-none ${
+                                    subUnoDupMatch
+                                      ? 'border-rose-500 bg-rose-50/40 text-rose-800 focus:border-rose-600'
+                                      : 'border-slate-300 focus:border-[#E2136E]'
+                                  }`}
+                                />
+                                <DuplicateMemoInlineBanner
+                                  match={subUnoDupMatch}
+                                  approved={isApprovedDup('uno', selectedCategory, subUnoMemo)}
                                 />
                               </div>
                               <div>
@@ -8114,12 +8761,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                 মোট পরিমাণ:{' '}
                                 <strong
                                   className={`tabular-nums ${
-                                    manualRequestTotal > upstreamForSub.remaining + 0.0005
+                                    manualRequestTotal >
+                                    upstreamForSub.remaining +
+                                      qtyToleranceByGrain(isSubKernel ? 'কার্নেল' : undefined)
                                       ? 'text-rose-700'
                                       : 'text-[#E2136E]'
                                   }`}
                                 >
-                                  {formatBnQty(manualRequestTotal)} মে.টন
+                                  {formatBnQty(manualRequestTotal, isSubKernel ? 'কার্নেল' : undefined)} মে.টন
                                 </strong>
                               </span>
                             </div>
@@ -8175,7 +8824,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
 
                                     <input
                                       type="number"
-                                      step="0.001"
+                                      step={isSubKernel ? '0.000001' : '0.001'}
                                       value={row.qty}
                                       placeholder="পরিমাণ"
                                       onChange={(e) =>
@@ -8327,7 +8976,15 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                       value={subUnoMemo}
                                       onChange={(e) => setSubUnoMemo(e.target.value)}
                                       placeholder="যেমন: ০৫.১০.০৬৯৪..."
-                                      className="w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:outline-none focus:border-[#E2136E]"
+                                      className={`w-full min-h-[46px] rounded-xl border px-3.5 py-2 text-sm focus:outline-none ${
+                                        subUnoDupMatch
+                                          ? 'border-rose-500 bg-rose-50/40 text-rose-800 focus:border-rose-600'
+                                          : 'border-slate-300 focus:border-[#E2136E]'
+                                      }`}
+                                    />
+                                    <DuplicateMemoInlineBanner
+                                      match={subUnoDupMatch}
+                                      approved={isApprovedDup('uno', selectedCategory, subUnoMemo)}
                                     />
                                   </div>
                                   <div>
@@ -8955,6 +9612,62 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       <ScannedLetterViewerModal
         letter={viewingLetter}
         onClose={() => setViewingLetter(null)}
+      />
+
+      <DuplicateMemoAlertModal
+        open={Boolean(dupPrompt)}
+        sourceKind={dupPrompt?.sourceKind || 'manual'}
+        match={dupPrompt?.match || null}
+        onConfirm={() => dupPrompt?.onConfirm()}
+        onCancel={() => {
+          if (dupPrompt?.onCancel) {
+            dupPrompt.onCancel();
+          } else {
+            setDupPrompt(null);
+          }
+        }}
+      />
+      <InAppCameraModal
+        open={Boolean(inAppCameraSlot)}
+        title={
+          inAppCameraSlot?.kind === 'dcOcr'
+            ? `ডিসি প্রকল্প পত্র ক্যামেরা স্ক্যান (${selectedCategory})`
+            : 'বরাদ্দপত্র ক্যামেরা স্ক্যান'
+        }
+        subtitle="পত্রের পাতা ক্যামেরায় ধরে ছবি তুলুন — স্বয়ংক্রিয়ভাবে তথ্য ফরমে বসবে"
+        maxPages={6}
+        onClose={() => setInAppCameraSlot(null)}
+        onConfirmFiles={(capturedFiles) => {
+          const target = inAppCameraSlot;
+          setInAppCameraSlot(null);
+          if (!target) return;
+          if (target.kind === 'dcOcr') {
+            void handleDcOcrFilesSelected(capturedFiles);
+          } else {
+            void handleQuickStageScan(
+              target.slot,
+              target.ocrStage,
+              target.targetCat,
+              capturedFiles
+            );
+          }
+        }}
+        onFallbackNativeCamera={() => {
+          if (!inAppCameraSlot) return;
+          if (inAppCameraSlot.kind === 'dcOcr') {
+            dcOcrCamInputRef.current?.click();
+          } else {
+            stageCamInputRefs.current[inAppCameraSlot.slot]?.click();
+          }
+        }}
+        onFallbackGallery={() => {
+          if (!inAppCameraSlot) return;
+          if (inAppCameraSlot.kind === 'dcOcr') {
+            dcOcrFileInputRef.current?.click();
+          } else {
+            stageScanInputRefs.current[inAppCameraSlot.slot]?.click();
+          }
+        }}
       />
     </div>
   );

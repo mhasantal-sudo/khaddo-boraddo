@@ -136,7 +136,7 @@ async function generateWithFallback(params: {
   timeoutMs?: number;
 }) {
   const ai = getAiClient();
-  const timeoutMs = params.timeoutMs || 28000;
+  const timeoutMs = params.timeoutMs || 45000;
 
   try {
     return await withTimeout(
@@ -174,7 +174,7 @@ async function generateWithFallback(params: {
             : never,
         },
       }),
-      25000
+      40000
     );
   }
 }
@@ -1127,6 +1127,287 @@ export async function runAllocationLetterOcr(
     return safeJsonParse<AllocationStageOcrResultPayload>(
       response.text,
       'বরাদ্দপত্র থেকে তথ্য উদ্ধার করা যায়নি। অনুগ্রহ করে আরও স্পষ্ট ছবি দিন।'
+    );
+  } catch (err) {
+    throwFormattedGeminiError(err);
+  }
+}
+
+export interface UniversalSmartScanRequestInput {
+  images: OcrImageInput[];
+  allowedBranches?: Array<'upazila' | 'lsd' | 'accounts'>;
+  allowedPermissions?: string[];
+  availableCategories?: string[];
+  unionsList?: string[];
+  officePlaceHint?: string;
+  accountsSectors?: Array<{ code: string; name: string }>;
+  recipientsList?: Array<{ name: string; unionName?: string; salesCenter?: string }>;
+  precision?: 'fast' | 'high';
+}
+
+export interface UniversalSmartScanPayload {
+  branch: 'upazila' | 'lsd' | 'accounts';
+  entryKind:
+    | 'ministry'
+    | 'dc'
+    | 'uno'
+    | 'ucf'
+    | 'challan'
+    | 'do'
+    | 'lsd_khamar'
+    | 'lsd_delivery'
+    | 'lsd_empty_bag'
+    | 'lsd_shortfall'
+    | 'acc_allot'
+    | 'acc_bill'
+    | 'acc_salary';
+  categoryHint: string;
+  confidence: 'high' | 'medium' | 'low';
+  detectionReasonBn: string;
+  memoNo: string;
+  memoDateIso: string;
+  sourceMemoHint: string;
+  allocationQtyMt: number;
+  grain: string;
+  phase: number;
+  comment: string;
+  allocations: Array<{
+    unionName: string;
+    recipientName: string;
+    salesCenter: string;
+    projectNo: string;
+    projectName: string;
+    cardCount: number;
+    allocationQtyMt: number;
+  }>;
+  challan?: {
+    challanNo: string;
+    challanDateIso: string;
+    challanType: 'মূল চালান' | 'আয়কর চালান';
+    depositorName: string;
+    bankName: string;
+    amountTaka: number;
+  };
+  accountsBill?: {
+    voucherNo: string;
+    voucherDateText: string;
+    payeeName: string;
+    sectorCodeHint: string;
+    tin: string;
+    bin: string;
+    billTitle: string;
+    totalBillAmount: number;
+    vatAmount: number;
+    taxAmount: number;
+    items: Array<{ desc: string; amt: number }>;
+  };
+  accountsAllot?: {
+    sectorCodeHint: string;
+    allotNo: string;
+    allotDateText: string;
+    allotAmount: number;
+  };
+  lsdKhamar?: {
+    commodity: 'চাল' | 'ধান' | 'গম';
+    sectorHint: string;
+    godownNo: string;
+    khamarNo: string;
+    bagType: '৫০ কেজি' | '৩০ কেজি';
+    bags: number;
+    qtyMt: number;
+    receiptDateIso: string;
+  };
+}
+
+export async function runUniversalSmartAllocationOcr(
+  input: UniversalSmartScanRequestInput
+): Promise<UniversalSmartScanPayload> {
+  const imageParts = (input.images || []).slice(0, 8).map((img) => ({
+    inlineData: {
+      mimeType: img.mimeType || 'image/jpeg',
+      data: img.base64.replace(/^data:[^;]+;base64,/, ''),
+    },
+  }));
+
+  if (imageParts.length === 0) {
+    throw new Error('স্ক্যান করার জন্য অন্তত একটি ছবি বা PDF দিন।');
+  }
+
+  const allowedBranches =
+    Array.isArray(input.allowedBranches) && input.allowedBranches.length > 0
+      ? input.allowedBranches
+      : ['upazila', 'lsd', 'accounts'];
+
+  const catsHint =
+    Array.isArray(input.availableCategories) && input.availableCategories.length > 0
+      ? `উপজেলা শাখার খাতসমূহ (এগুলোর মধ্য থেকে সঠিক নাম categoryHint-এ দিন): ${input.availableCategories.join(', ')}`
+      : '';
+  const unionsHint =
+    Array.isArray(input.unionsList) && input.unionsList.length > 0
+      ? `উপজেলার ইউনিয়ন/পৌরসভা: ${input.unionsList.join(', ')}`
+      : '';
+  const sectorsHint =
+    Array.isArray(input.accountsSectors) && input.accountsSectors.length > 0
+      ? `অর্থ শাখার অর্থনৈতিক কোড ও খাত: ${input.accountsSectors.map((s) => `${s.code} (${s.name})`).join(', ')}`
+      : '';
+  const recipientsHint =
+    Array.isArray(input.recipientsList) && input.recipientsList.length > 0
+      ? `পরিচিত ডিলার/চেয়ারম্যান/প্রাপক তালিকা: ${input.recipientsList
+          .slice(0, 55)
+          .map((r) => `${r.name}${r.unionName ? ` (${r.unionName})` : ''}`)
+          .join(', ')}`
+      : '';
+
+  const systemInstruction = [
+    'আপনি বাংলাদেশ সরকারের খাদ্য অধিদপ্তরের (উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয় / এলএসডি গুদাম / অর্থ ও হিসাব শাখা) সর্বজনীন স্মার্ট AI ডকুমেন্ট স্ক্যানার।',
+    'মূল কাজ: ছবি/PDF-এর শিরোনাম (Letterhead), বিষয়, প্রেরক ও ছক দেখে স্বয়ংক্রিয়ভাবে শনাক্ত করুন এটি কোন শাখার (branch), কোন ধাপের/ফিল্ডের (entryKind) এবং কোন খাতের (categoryHint) নথি — এবং সেই অনুযায়ী সকল ফিল্ড পূরণ করুন।',
+    `অনুমোদিত শাখা: ${allowedBranches.join(', ')}।`,
+    input.officePlaceHint ? `সংশ্লিষ্ট কার্যালয়/উপজেলা: ${input.officePlaceHint}।` : '',
+    catsHint,
+    unionsHint,
+    sectorsHint,
+    recipientsHint,
+    '=== স্বয়ংক্রিয় নথি শ্রেণিবিন্যাস নিয়ম ===',
+    '১। উপজেলা বরাদ্দপত্র (branch = "upazila"):',
+    '   - চিঠির শিরোনাম যদি "খাদ্য মন্ত্রণালয়" বা "খাদ্য অধিদপ্তর" বা "দুর্যোগ ব্যবস্থাপনা ও ত্রাণ মন্ত্রণালয় / অধিদপ্তর" হয় -> entryKind = "ministry"।',
+    '   - চিঠির শিরোনাম যদি "জেলা প্রশাসকের কার্যালয়" বা "জেলা খাদ্য নিয়ন্ত্রকের কার্যালয়" (ডিসি / ডিএফসি) হয় -> entryKind = "dc"।',
+    '   - চিঠির শিরোনাম যদি "উপজেলা নির্বাহী অফিসারের কার্যালয়" (ইউএনও / উপজেলা প্রকল্প বাস্তবায়ন) হয় এবং প্রাপক হিসেবে ইউনিয়ন/চেয়ারম্যান/প্রকল্প থাকে -> entryKind = "uno"।',
+    '   - চিঠির শিরোনাম যদি "উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়" হয় এবং প্রাপক হিসেবে খাদ্য বান্ধব ডিলার / ওএমএস ডিলার / ফায়ার সার্ভিস (ইপি) / মিলার থাকে -> entryKind = "ucf"।',
+    '   - সোনালী ব্যাংক / বাংলাদেশ ব্যাংক ট্রেজারি চালান হলে -> entryKind = "challan" ও challan অবজেক্ট পূরণ করুন।',
+    '২। অর্থ শাখার নথি (branch = "accounts"):',
+    '   - দোকান/ভেন্ডর ক্যাশ মেমো, পল্লী বিদ্যুৎ বিল, মনিহারি/মেরামত ভাউচার বা টি.আর.-২১ বিল হলে -> entryKind = "acc_bill" ও accountsBill অবজেক্ট পূরণ করুন।',
+    '   - অর্থ মন্ত্রণালয়/অধিদপ্তরের বাজেট বা অর্থবরাদ্দ মঞ্জুরি/প্রাপ্তি পত্র হলে -> entryKind = "acc_allot" ও accountsAllot অবজেক্ট পূরণ করুন।',
+    '৩। এলএসডি গুদাম নথি (branch = "lsd"):',
+    '   - খামাল কার্ড, সংগ্রহের খামাল তালিকা, ভি-ইনভয়েস প্রাপ্তি হলে -> entryKind = "lsd_khamar" ও lsdKhamar অবজেক্ট পূরণ করুন।',
+    '   - খাদ্যশস্য বিতরণ বা ডিও ডেলিভারি তালিকা হলে -> entryKind = "lsd_delivery"।',
+    '=== কঠোর ডাটা নিয়ম ===',
+    '- detectionReasonBn: ১-২ বাক্যে বাংলায় পরিষ্কার ব্যাখ্যা দিন কেন এই শাখা, ধাপ ও খাত নির্বাচন করা হলো।',
+    '- confidence: "high", "medium" অথবা "low"।',
+    '- memoDateIso / receiptDateIso / challanDateIso অবশ্যই YYYY-MM-DD (ইংরেজি অঙ্ক)। কেজি থাকলে ১০০০ দিয়ে ভাগ করে মে.টনে রূপান্তর করুন।',
+    '- allocations অ্যারেতে ডিসি প্রকল্প (কাবিখা/জিআর), ইউএনও প্রাপক বা ইউসিএফ ডিলার সারণির সবগুলো সারি তুলুন।',
+    '- ছবিতে না থাকা কোনো কাল্পনিক স্মারক/টাকা/নাম লিখবেন না।',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const promptText = `এই ${imageParts.length} পাতার নথিটি স্মার্ট স্ক্যান করে সঠিক branch, entryKind, categoryHint এবং প্রাসঙ্গিক সকল তথ্য JSON আকারে দিন।`;
+
+  try {
+    const isHigh = input.precision === 'high';
+    const response = await generateWithFallback({
+      contents: {
+        parts: [...imageParts, { text: promptText }],
+      },
+      systemInstruction,
+      thinkingLevel: isHigh ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+      timeoutMs: isHigh ? 32000 : 22000,
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          branch: { type: Type.STRING },
+          entryKind: { type: Type.STRING },
+          categoryHint: { type: Type.STRING },
+          confidence: { type: Type.STRING },
+          detectionReasonBn: { type: Type.STRING },
+          memoNo: { type: Type.STRING },
+          memoDateIso: { type: Type.STRING },
+          sourceMemoHint: { type: Type.STRING },
+          allocationQtyMt: { type: Type.NUMBER },
+          grain: { type: Type.STRING },
+          phase: { type: Type.NUMBER },
+          comment: { type: Type.STRING },
+          allocations: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                unionName: { type: Type.STRING },
+                recipientName: { type: Type.STRING },
+                salesCenter: { type: Type.STRING },
+                projectNo: { type: Type.STRING },
+                projectName: { type: Type.STRING },
+                cardCount: { type: Type.NUMBER },
+                allocationQtyMt: { type: Type.NUMBER },
+              },
+              required: ['unionName', 'recipientName', 'allocationQtyMt'],
+            },
+          },
+          challan: {
+            type: Type.OBJECT,
+            properties: {
+              challanNo: { type: Type.STRING },
+              challanDateIso: { type: Type.STRING },
+              challanType: { type: Type.STRING },
+              depositorName: { type: Type.STRING },
+              bankName: { type: Type.STRING },
+              amountTaka: { type: Type.NUMBER },
+            },
+          },
+          accountsBill: {
+            type: Type.OBJECT,
+            properties: {
+              voucherNo: { type: Type.STRING },
+              voucherDateText: { type: Type.STRING },
+              payeeName: { type: Type.STRING },
+              sectorCodeHint: { type: Type.STRING },
+              tin: { type: Type.STRING },
+              bin: { type: Type.STRING },
+              billTitle: { type: Type.STRING },
+              totalBillAmount: { type: Type.NUMBER },
+              vatAmount: { type: Type.NUMBER },
+              taxAmount: { type: Type.NUMBER },
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    desc: { type: Type.STRING },
+                    amt: { type: Type.NUMBER },
+                  },
+                },
+              },
+            },
+          },
+          accountsAllot: {
+            type: Type.OBJECT,
+            properties: {
+              sectorCodeHint: { type: Type.STRING },
+              allotNo: { type: Type.STRING },
+              allotDateText: { type: Type.STRING },
+              allotAmount: { type: Type.NUMBER },
+            },
+          },
+          lsdKhamar: {
+            type: Type.OBJECT,
+            properties: {
+              commodity: { type: Type.STRING },
+              sectorHint: { type: Type.STRING },
+              godownNo: { type: Type.STRING },
+              khamarNo: { type: Type.STRING },
+              bagType: { type: Type.STRING },
+              bags: { type: Type.NUMBER },
+              qtyMt: { type: Type.NUMBER },
+              receiptDateIso: { type: Type.STRING },
+            },
+          },
+        },
+        required: [
+          'branch',
+          'entryKind',
+          'categoryHint',
+          'confidence',
+          'detectionReasonBn',
+          'memoNo',
+          'memoDateIso',
+          'allocationQtyMt',
+          'allocations',
+        ],
+      },
+    });
+
+    return safeJsonParse<UniversalSmartScanPayload>(
+      response.text,
+      'স্মার্ট স্ক্যান থেকে সঠিক তথ্য পাওয়া যায়নি। আরও পরিষ্কার ছবি দিয়ে আবার চেষ্টা করুন।'
     );
   } catch (err) {
     throwFormattedGeminiError(err);

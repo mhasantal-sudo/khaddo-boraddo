@@ -30,7 +30,7 @@ export const DEFAULT_ANDROID_CONFIG: AndroidAppConfig = {
   primaryColor: '#0d6e4e',
   secondaryColor: '#065f46',
   orientation: 'portrait',
-  enableCameraQr: false,
+  enableCameraQr: true,
   enableFileUpload: true,
   enablePdfDownloads: true,
   enablePullToRefresh: false,
@@ -76,8 +76,27 @@ export function generateAndroidManifestXml(config: AndroidAppConfig): string {
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+
+    <queries>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.GET_CONTENT" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="true"
@@ -88,12 +107,22 @@ export function generateAndroidManifestXml(config: AndroidAppConfig): string {
         android:theme="@style/Theme.KhaddoStock"
         android:usesCleartextTraffic="false">
 
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${config.packageName}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
             android:screenOrientation="${config.orientation}"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode">
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|smallestScreenSize|uiMode|density">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -249,8 +278,11 @@ export function generateThemesXml(): string {
 export function generateFilePathsXml(): string {
   return `<?xml version="1.0" encoding="utf-8"?>
 <paths>
+    <cache-path name="captures" path="captures/" />
     <cache-path name="exports" path="." />
+    <files-path name="files" path="." />
     <external-files-path name="external_files" path="." />
+    <external-cache-path name="external_cache" path="." />
 </paths>
 `;
 }
@@ -461,11 +493,13 @@ export function generateMainActivityKt(config: AndroidAppConfig): string {
 
   return `package ${config.packageName}
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -475,7 +509,9 @@ import android.print.PrintManager
 import android.provider.MediaStore
 import android.util.Base64
 import android.view.View
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -491,6 +527,8 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -502,6 +540,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.ArrayList
 
 class MainActivity : AppCompatActivity() {
 
@@ -514,16 +553,202 @@ class MainActivity : AppCompatActivity() {
 
     private val initialUrl = "${startUrl}"
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingCameraUri: Uri? = null
+    private var pendingCaptureMode = false
+    private var pendingCaptureAllowMultiple = false
+    private var pendingCaptureMimeTypes: List<String> = emptyList()
+    private var pendingWebPermissionRequest: PermissionRequest? = null
     private var pendingAuthCallbackJson: String? = null
     private var isPageLoaded = false
 
+    companion object {
+        private const val KEY_PENDING_CAMERA_URI = "pending_camera_uri"
+    }
+
+    private fun hasUriData(uri: Uri?): Boolean {
+        if (uri == null) return false
+        try {
+            val afdHasBytes = contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                afd.length > 0 || afd.parcelFileDescriptor.statSize > 0
+            } ?: false
+            if (afdHasBytes) return true
+        } catch (_: Exception) {
+        }
+        return try {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                stream.read() != -1
+            } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun createCameraPhotoUri(): Uri? {
+        return try {
+            val captureDir = File(cacheDir, "captures")
+            if (!captureDir.exists()) captureDir.mkdirs()
+            val photoFile = File(captureDir, "cam_" + System.currentTimeMillis() + ".jpg")
+            FileProvider.getUriForFile(
+                this,
+                "${config.packageName}.fileprovider",
+                photoFile
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun deliverSelectedUris(uris: Array<Uri>?) {
+        val callback = fileUploadCallback
+        fileUploadCallback = null
+        callback?.onReceiveValue(uris)
+    }
+
+    private fun launchCameraCapture() {
+        val uri = createCameraPhotoUri()
+        if (uri == null) {
+            Toast.makeText(this, "ক্যামেরা ফাইল তৈরি করা যায়নি।", Toast.LENGTH_SHORT).show()
+            deliverSelectedUris(null)
+            return
+        }
+        pendingCameraUri = uri
+        try {
+            takePictureLauncher.launch(uri)
+        } catch (_: Exception) {
+            pendingCameraUri = null
+            Toast.makeText(this, "ডিভাইসে ক্যামেরা অ্যাপ পাওয়া যায়নি।", Toast.LENGTH_SHORT).show()
+            deliverSelectedUris(null)
+        }
+    }
+
+    private fun launchFileOrCombinedChooser(
+        allowMultiple: Boolean,
+        acceptedTypes: List<String>,
+        includeCameraShortcut: Boolean
+    ) {
+        val normalizedMimes = acceptedTypes
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .flatMap { token ->
+                when {
+                    token == ".pdf" -> listOf("application/pdf")
+                    token == ".jpg" || token == ".jpeg" -> listOf("image/jpeg")
+                    token == ".png" -> listOf("image/png")
+                    token == ".webp" -> listOf("image/webp")
+                    token == ".json" -> listOf("application/json", "text/plain")
+                    token.contains("/") -> listOf(token)
+                    else -> emptyList()
+                }
+            }
+            .distinct()
+
+        val wantsImageOrAny = normalizedMimes.isEmpty() ||
+            normalizedMimes.any { it.startsWith("image/") || it == "*/*" }
+
+        val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (normalizedMimes.size == 1) normalizedMimes[0] else "*/*"
+            if (normalizedMimes.size > 1) {
+                putExtra(Intent.EXTRA_MIME_TYPES, normalizedMimes.toTypedArray())
+            }
+            if (allowMultiple) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+
+        val extraIntents = ArrayList<Intent>()
+        if (includeCameraShortcut && wantsImageOrAny) {
+            val hasCameraPerm = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasCameraPerm) {
+                val camUri = createCameraPhotoUri()
+                if (camUri != null) {
+                    pendingCameraUri = camUri
+                    val camIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                        putExtra(MediaStore.EXTRA_OUTPUT, camUri)
+                        addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    extraIntents.add(camIntent)
+                }
+            }
+        }
+
+        val chooser = Intent.createChooser(contentIntent, "ছবি, PDF বা ফাইল বাছাই করুন").apply {
+            if (extraIntents.isNotEmpty()) {
+                putExtra(Intent.EXTRA_INITIAL_INTENTS, extraIntents.toTypedArray())
+            }
+        }
+        try {
+            fileChooserLauncher.launch(chooser)
+        } catch (_: Exception) {
+            pendingCameraUri = null
+            deliverSelectedUris(null)
+        }
+    }
+
+    private val takePictureLauncher =
+        registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+            val camUri = pendingCameraUri
+            pendingCameraUri = null
+            if (success && camUri != null && hasUriData(camUri)) {
+                deliverSelectedUris(arrayOf(camUri))
+            } else {
+                deliverSelectedUris(null)
+            }
+        }
+
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (pendingCaptureMode) {
+                pendingCaptureMode = false
+                if (granted) {
+                    launchCameraCapture()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "ক্যামেরা ব্যবহারের অনুমতি না থাকায় ফাইল থেকে ছবি বাছাই করুন।",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    launchFileOrCombinedChooser(pendingCaptureAllowMultiple, pendingCaptureMimeTypes, false)
+                }
+            }
+        }
+
+    private val webPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            val req = pendingWebPermissionRequest
+            pendingWebPermissionRequest = null
+            if (req != null) {
+                try {
+                    req.grant(req.resources)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val callback = fileUploadCallback
-            fileUploadCallback = null
-            if (callback == null) return@registerForActivityResult
-            val uri = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
-            callback.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+            val camUri = pendingCameraUri
+            pendingCameraUri = null
+            if (result.resultCode != Activity.RESULT_OK) {
+                deliverSelectedUris(null)
+                return@registerForActivityResult
+            }
+            val uris = ArrayList<Uri>()
+            val clipData = result.data?.clipData
+            if (clipData != null && clipData.itemCount > 0) {
+                for (i in 0 until clipData.itemCount) {
+                    clipData.getItemAt(i)?.uri?.let { uris.add(it) }
+                }
+            } else {
+                result.data?.data?.let { uris.add(it) }
+            }
+            if (uris.isEmpty() && camUri != null && hasUriData(camUri)) {
+                uris.add(camUri)
+            }
+            deliverSelectedUris(if (uris.isNotEmpty()) uris.toTypedArray() else null)
         }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -558,8 +783,26 @@ class MainActivity : AppCompatActivity() {
             webView.loadUrl(initialUrl)
         }
 
+        if (savedInstanceState != null) {
+            pendingCameraUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                savedInstanceState.getParcelable(KEY_PENDING_CAMERA_URI, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                savedInstanceState.getParcelable(KEY_PENDING_CAMERA_URI)
+            }
+        }
+
         configureWebView()
-        webView.loadUrl(initialUrl)
+        val restored = if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState) != null
+        } else {
+            false
+        }
+        if (!restored) {
+            webView.loadUrl(initialUrl)
+        } else {
+            isPageLoaded = true
+        }
         handleAuthCallbackIntent(intent)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -572,6 +815,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::webView.isInitialized) {
+            webView.saveState(outState)
+        }
+        pendingCameraUri?.let {
+            outState.putParcelable(KEY_PENDING_CAMERA_URI, it)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -622,7 +875,15 @@ class MainActivity : AppCompatActivity() {
             allowContentAccess = true
             useWideViewPort = true
             loadWithOverviewMode = true
+            mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        }
+
+        try {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(webView, true)
+        } catch (_: Exception) {
         }
 
         webView.addJavascriptInterface(AndroidBlobBridge(), "AndroidBlobBridge")
@@ -772,6 +1033,36 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val originHost = request.origin?.host ?: ""
+                val trustedOrigin = originHost == "appassets.androidplatform.net" ||
+                    request.origin?.scheme == "https"
+                if (!trustedOrigin) {
+                    request.deny()
+                    return
+                }
+                val needed = ArrayList<String>()
+                if (
+                    request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE) &&
+                    ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    needed.add(Manifest.permission.CAMERA)
+                }
+                if (
+                    request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE) &&
+                    ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    needed.add(Manifest.permission.RECORD_AUDIO)
+                }
+                if (needed.isEmpty()) {
+                    runOnUiThread { request.grant(request.resources) }
+                } else {
+                    pendingWebPermissionRequest = request
+                    webPermissionLauncher.launch(needed.toTypedArray())
+                }
+            }
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
@@ -779,11 +1070,27 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 fileUploadCallback?.onReceiveValue(null)
                 fileUploadCallback = filePathCallback
-                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
+
+                val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                val acceptedTypes = fileChooserParams?.acceptTypes?.toList() ?: emptyList()
+                val captureEnabled = fileChooserParams?.isCaptureEnabled == true
+
+                if (captureEnabled) {
+                    pendingCaptureAllowMultiple = allowMultiple
+                    pendingCaptureMimeTypes = acceptedTypes
+                    if (
+                        ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        launchCameraCapture()
+                    } else {
+                        pendingCaptureMode = true
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                    return true
                 }
-                fileChooserLauncher.launch(Intent.createChooser(intent, "ব্যাকআপ JSON ফাইল বাছাই করুন"))
+
+                launchFileOrCombinedChooser(allowMultiple, acceptedTypes, true)
                 return true
             }
         }
@@ -869,6 +1176,11 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun httpRequest(requestId: String, method: String, urlStr: String, body: String) {
+            httpRequestWithHeaders(requestId, method, urlStr, body, "{}")
+        }
+
+        @JavascriptInterface
+        fun httpRequestWithHeaders(requestId: String, method: String, urlStr: String, body: String, headersJson: String) {
             Thread {
                 val resJson = JSONObject()
                 try {
@@ -877,6 +1189,17 @@ class MainActivity : AppCompatActivity() {
                     var currentBody = body
                     var code = 0
                     var responseText = ""
+                    val customHeaders = try {
+                        if (headersJson.isNotBlank()) JSONObject(headersJson) else JSONObject()
+                    } catch (_: Exception) {
+                        JSONObject()
+                    }
+
+                    val cookieManager = try {
+                        CookieManager.getInstance()
+                    } catch (_: Exception) {
+                        null
+                    }
 
                     for (hop in 0..5) {
                         val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
@@ -885,20 +1208,88 @@ class MainActivity : AppCompatActivity() {
                             readTimeout = 90000
                             requestMethod = currentMethod
                             setRequestProperty("Accept", "application/json, text/plain, */*")
-                            if (currentMethod == "POST") {
+
+                            var hasCookieHeader = false
+                            val keys = customHeaders.keys()
+                            while (keys.hasNext()) {
+                                val hk = keys.next()
+                                val hv = customHeaders.optString(hk, "")
+                                if (hv.isNotBlank()) {
+                                    if (hk.equals("Cookie", ignoreCase = true)) {
+                                        hasCookieHeader = true
+                                    }
+                                    setRequestProperty(hk, hv)
+                                }
+                            }
+                            if (!hasCookieHeader && cookieManager != null) {
+                                val savedCookie = try {
+                                    cookieManager.getCookie(currentUrl)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (!savedCookie.isNullOrBlank()) {
+                                    setRequestProperty("Cookie", savedCookie)
+                                }
+                            }
+
+                            if (currentMethod == "POST" || currentMethod == "PUT" || currentMethod == "PATCH") {
                                 doOutput = true
-                                setRequestProperty("Content-Type", "text/plain;charset=utf-8")
+                                val explicitCt = customHeaders.optString("Content-Type", "")
+                                val contentType = if (explicitCt.isNotBlank()) {
+                                    explicitCt
+                                } else if (
+                                    currentUrl.contains("/api/", ignoreCase = true) ||
+                                    (!currentUrl.contains("script.google.com", ignoreCase = true) &&
+                                        currentBody.trimStart().startsWith("{"))
+                                ) {
+                                    "application/json; charset=utf-8"
+                                } else {
+                                    "text/plain;charset=utf-8"
+                                }
+                                setRequestProperty("Content-Type", contentType)
                                 outputStream.use { os ->
                                     os.write(currentBody.toByteArray(Charsets.UTF_8))
                                 }
                             }
                         }
                         code = conn.responseCode
+                        if (cookieManager != null) {
+                            try {
+                                for ((hdrName, hdrValues) in conn.headerFields) {
+                                    if (hdrName != null && hdrName.equals("Set-Cookie", ignoreCase = true) && hdrValues != null) {
+                                        for (sc in hdrValues) {
+                                            if (!sc.isNullOrBlank()) {
+                                                cookieManager.setCookie(currentUrl, sc)
+                                            }
+                                        }
+                                    }
+                                }
+                                cookieManager.flush()
+                            } catch (_: Exception) {
+                            }
+                        }
+
                         if (code in 301..308 && code != 304) {
                             val loc = conn.getHeaderField("Location")
                             conn.disconnect()
                             if (loc.isNullOrBlank()) break
-                            currentUrl = URL(URL(currentUrl), loc).toString()
+                            val nextUrl = URL(URL(currentUrl), loc).toString()
+                            if (
+                                nextUrl.contains("aistudio.google.com/applet-auth-bridge", ignoreCase = true) ||
+                                nextUrl.contains("accounts.google.com", ignoreCase = true)
+                            ) {
+                                code = 401
+                                val errObj = JSONObject().apply {
+                                    put("ok", false)
+                                    put(
+                                        "error",
+                                        "APK থেকে AI/সার্ভার অ্যাক্সেসের জন্য মূল অ্যাপে 'Share App' (Anyone with link) চালু করুন অথবা সেটিংস > সোর্স কোড ও APK-তে পাবলিক সার্ভার লিংক দিন।"
+                                    )
+                                }
+                                responseText = errObj.toString()
+                                break
+                            }
+                            currentUrl = nextUrl
                             if (code == 301 || code == 302 || code == 303) {
                                 currentMethod = "GET"
                                 currentBody = ""

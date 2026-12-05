@@ -47,6 +47,7 @@ import {
   currentMxMonth,
   detectSeasonFromKhamar,
   ensureAccountsData,
+  formatEditableMoneyStr,
   formatInrBn,
   formatInrPlainBn,
   formatInrZeroBn,
@@ -1081,7 +1082,22 @@ export const Reg1View: React.FC<{
     [accounts.reg1, normFy, selectedCode]
   );
 
-  const makeBlankRow = (): AccountsReg1Row => ({
+  type Reg1DraftRow = AccountsReg1Row & { allotStr: string; billAmtStr: string };
+
+  const formatSignedMoneyStr = (v: number): string => {
+    if (!v) return '';
+    return v < 0
+      ? `-${formatEditableMoneyStr(Math.abs(v))}`
+      : formatEditableMoneyStr(v);
+  };
+
+  const toReg1DraftRow = (r: AccountsReg1Row): Reg1DraftRow => ({
+    ...r,
+    allotStr: formatSignedMoneyStr(accNum(r.allot)),
+    billAmtStr: accNum(r.billAmt) > 0 ? formatEditableMoneyStr(r.billAmt) : '',
+  });
+
+  const makeBlankRow = (): Reg1DraftRow => ({
     id: `reg1-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     fy: normFy,
     code: selectedCode,
@@ -1091,14 +1107,16 @@ export const Reg1View: React.FC<{
     billNo: '',
     billAmt: 0,
     sig: '',
+    allotStr: '',
+    billAmtStr: '',
   });
 
-  const [draftRows, setDraftRows] = useState<AccountsReg1Row[]>([]);
+  const [draftRows, setDraftRows] = useState<Reg1DraftRow[]>([]);
 
   useEffect(() => {
     setEditMode(false);
     const ordered = sortReg1RowsFifo(savedRows);
-    setDraftRows(ordered.length > 0 ? ordered.map((r) => ({ ...r })) : [makeBlankRow()]);
+    setDraftRows(ordered.length > 0 ? ordered.map(toReg1DraftRow) : [makeBlankRow()]);
   }, [normFy, selectedCode, savedRows]);
 
   const activeRows = editMode ? draftRows : savedRows;
@@ -1122,7 +1140,12 @@ export const Reg1View: React.FC<{
       onNotify?.(false, 'অনুগ্রহ করে প্রথমে অর্থনৈতিক খাত নির্বাচন করুন।');
       return;
     }
-    const res = onSaveReg1Rows(normFy, selectedCode, draftRows);
+    const cleanRows: AccountsReg1Row[] = draftRows.map(({ allotStr, billAmtStr, ...r }) => ({
+      ...r,
+      allot: k2(accNum(allotStr)),
+      billAmt: Math.max(0, k2(accNum(billAmtStr))),
+    }));
+    const res = onSaveReg1Rows(normFy, selectedCode, cleanRows);
     if (res.ok) setEditMode(false);
     onNotify?.(res.ok, res.ok ? res.message || 'সেভ হয়েছে।' : res.error || 'ত্রুটি');
   };
@@ -1309,7 +1332,7 @@ export const Reg1View: React.FC<{
                   setEditMode(false);
                   const ordered = sortReg1RowsFifo(savedRows);
                   setDraftRows(
-                    ordered.length > 0 ? ordered.map((r) => ({ ...r })) : [makeBlankRow()]
+                    ordered.length > 0 ? ordered.map(toReg1DraftRow) : [makeBlankRow()]
                   );
                 }}
                 className="min-h-[36px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-600 cursor-pointer"
@@ -1324,7 +1347,7 @@ export const Reg1View: React.FC<{
                 onClick={() => {
                   const ordered = sortReg1RowsFifo(savedRows);
                   setDraftRows(
-                    ordered.length > 0 ? ordered.map((r) => ({ ...r })) : [makeBlankRow()]
+                    ordered.length > 0 ? ordered.map(toReg1DraftRow) : [makeBlankRow()]
                   );
                   setEditMode(true);
                 }}
@@ -1454,14 +1477,15 @@ export const Reg1View: React.FC<{
                     <input
                       type="text"
                       inputMode="decimal"
-                      value={r.allot ? String(r.allot) : ''}
-                      onChange={(e) =>
+                      value={draftRows[idx]?.allotStr ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value;
                         setDraftRows((prev) =>
                           prev.map((row, i) =>
-                            i === idx ? { ...row, allot: accNum(e.target.value) } : row
+                            i === idx ? { ...row, allotStr: raw, allot: accNum(raw) } : row
                           )
-                        )
-                      }
+                        );
+                      }}
                       className="w-full min-w-[85px] border border-slate-300 rounded px-1.5 py-1 text-right"
                     />
                   ) : (
@@ -1492,14 +1516,15 @@ export const Reg1View: React.FC<{
                     <input
                       type="text"
                       inputMode="decimal"
-                      value={r.billAmt ? String(r.billAmt) : ''}
-                      onChange={(e) =>
+                      value={draftRows[idx]?.billAmtStr ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value;
                         setDraftRows((prev) =>
                           prev.map((row, i) =>
-                            i === idx ? { ...row, billAmt: accNum(e.target.value) } : row
+                            i === idx ? { ...row, billAmtStr: raw, billAmt: accNum(raw) } : row
                           )
-                        )
-                      }
+                        );
+                      }}
                       className="w-full min-w-[85px] border border-slate-300 rounded px-1.5 py-1 text-right"
                     />
                   ) : (
@@ -1785,15 +1810,34 @@ export const SalaryScheduleView: React.FC<{
     [accounts.salary, normFy]
   );
 
+  type SalaryDraftRow = AccountsSalaryRow & {
+    monthlyStr: string;
+    annualStr: string;
+    cStr: string[];
+  };
+
+  const toSalaryDraftRow = (r: AccountsSalaryRow): SalaryDraftRow => ({
+    ...r,
+    c: [...r.c],
+    monthlyStr: accNum(r.monthly) > 0 ? formatEditableMoneyStr(r.monthly) : '',
+    annualStr: accNum(r.annual) > 0 ? formatEditableMoneyStr(r.annual) : '',
+    cStr: Array.from({ length: 16 }, (_, j) =>
+      accNum(r.c?.[j]) > 0 ? formatEditableMoneyStr(r.c?.[j]) : ''
+    ),
+  });
+
+  const makeBlankSalaryDraft = (id: string): SalaryDraftRow =>
+    toSalaryDraftRow(blankSalaryRow(normFy, id));
+
   const [editMode, setEditMode] = useState(false);
-  const [draft, setDraft] = useState<AccountsSalaryRow[]>([]);
+  const [draft, setDraft] = useState<SalaryDraftRow[]>([]);
 
   useEffect(() => {
     setEditMode(false);
     setDraft(
       saved.length > 0
-        ? saved.map((r) => ({ ...r, c: [...r.c] }))
-        : [blankSalaryRow(normFy, `sal-tmp-${Date.now()}`)]
+        ? saved.map(toSalaryDraftRow)
+        : [makeBlankSalaryDraft(`sal-tmp-${Date.now()}`)]
     );
   }, [normFy, saved]);
 
@@ -1821,7 +1865,13 @@ export const SalaryScheduleView: React.FC<{
   );
 
   const handleSave = () => {
-    const res = onSaveSalaryRows(normFy, draft);
+    const cleanRows: AccountsSalaryRow[] = draft.map(({ monthlyStr, annualStr, cStr, ...r }) => ({
+      ...r,
+      monthly: k2(accNum(monthlyStr)),
+      annual: k2(accNum(annualStr)),
+      c: Array.from({ length: 16 }, (_, j) => k2(accNum(cStr[j]))),
+    }));
+    const res = onSaveSalaryRows(normFy, cleanRows);
     if (res.ok) setEditMode(false);
     onNotify?.(res.ok, res.ok ? res.message || 'সেভ হয়েছে।' : res.error || 'ত্রুটি');
   };
@@ -1835,7 +1885,7 @@ export const SalaryScheduleView: React.FC<{
             onClick={() =>
               setDraft((prev) => [
                 ...prev,
-                blankSalaryRow(normFy, `sal-tmp-${Date.now()}-${prev.length}`),
+                makeBlankSalaryDraft(`sal-tmp-${Date.now()}-${prev.length}`),
               ])
             }
             className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 cursor-pointer"
@@ -1863,8 +1913,8 @@ export const SalaryScheduleView: React.FC<{
                   setEditMode(false);
                   setDraft(
                     saved.length > 0
-                      ? saved.map((r) => ({ ...r, c: [...r.c] }))
-                      : [blankSalaryRow(normFy, `sal-tmp-${Date.now()}`)]
+                      ? saved.map(toSalaryDraftRow)
+                      : [makeBlankSalaryDraft(`sal-tmp-${Date.now()}`)]
                   );
                 }}
                 className="min-h-[36px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-600 cursor-pointer"
@@ -1879,8 +1929,8 @@ export const SalaryScheduleView: React.FC<{
                 onClick={() => {
                   setDraft(
                     saved.length > 0
-                      ? saved.map((r) => ({ ...r, c: [...r.c] }))
-                      : [blankSalaryRow(normFy, `sal-tmp-${Date.now()}`)]
+                      ? saved.map(toSalaryDraftRow)
+                      : [makeBlankSalaryDraft(`sal-tmp-${Date.now()}`)]
                   );
                   setEditMode(true);
                 }}
@@ -2007,14 +2057,15 @@ export const SalaryScheduleView: React.FC<{
                     <input
                       type="text"
                       inputMode="decimal"
-                      value={r.monthly ? String(r.monthly) : ''}
-                      onChange={(e) =>
+                      value={draft[idx]?.monthlyStr ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value;
                         setDraft((prev) =>
                           prev.map((row, i) =>
-                            i === idx ? { ...row, monthly: accNum(e.target.value) } : row
+                            i === idx ? { ...row, monthlyStr: raw, monthly: accNum(raw) } : row
                           )
-                        )
-                      }
+                        );
+                      }}
                       className="min-w-[65px] border border-slate-300 rounded px-1 py-0.5 text-right"
                     />
                   ) : (
@@ -2026,14 +2077,15 @@ export const SalaryScheduleView: React.FC<{
                     <input
                       type="text"
                       inputMode="decimal"
-                      value={r.annual ? String(r.annual) : ''}
-                      onChange={(e) =>
+                      value={draft[idx]?.annualStr ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value;
                         setDraft((prev) =>
                           prev.map((row, i) =>
-                            i === idx ? { ...row, annual: accNum(e.target.value) } : row
+                            i === idx ? { ...row, annualStr: raw, annual: accNum(raw) } : row
                           )
-                        )
-                      }
+                        );
+                      }}
                       className="min-w-[65px] border border-slate-300 rounded px-1 py-0.5 text-right"
                     />
                   ) : (
@@ -2046,17 +2098,20 @@ export const SalaryScheduleView: React.FC<{
                       <input
                         type="text"
                         inputMode="decimal"
-                        value={r.c[j] ? String(r.c[j]) : ''}
-                        onChange={(e) =>
+                        value={draft[idx]?.cStr?.[j] ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value;
                           setDraft((prev) =>
                             prev.map((row, i) => {
                               if (i !== idx) return row;
                               const nextC = [...row.c];
-                              nextC[j] = accNum(e.target.value);
-                              return { ...row, c: nextC };
+                              nextC[j] = accNum(raw);
+                              const nextCStr = [...row.cStr];
+                              nextCStr[j] = raw;
+                              return { ...row, c: nextC, cStr: nextCStr };
                             })
-                          )
-                        }
+                          );
+                        }}
                         className="min-w-[60px] border border-slate-300 rounded px-1 py-0.5 text-right"
                       />
                     ) : (
@@ -2092,7 +2147,7 @@ export const SalaryScheduleView: React.FC<{
                           const next = prev.filter((_, i) => i !== idx);
                           return next.length > 0
                             ? next
-                            : [blankSalaryRow(normFy, `sal-tmp-${Date.now()}`)];
+                            : [makeBlankSalaryDraft(`sal-tmp-${Date.now()}`)];
                         })
                       }
                       className="p-1 text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
@@ -2384,7 +2439,7 @@ export const PayMasterView: React.FC<{
                             onClick={() => {
                               const nextAmts = Object.fromEntries(SAL_CODES.map(([c]) => [c, '']));
                               for (const it of p.items || []) {
-                                if (it.amt > 0) nextAmts[it.code] = String(it.amt);
+                                if (accNum(it.amt) > 0) nextAmts[it.code] = formatEditableMoneyStr(it.amt);
                               }
                               setForm({
                                 id: p.id,
@@ -2393,7 +2448,7 @@ export const PayMasterView: React.FC<{
                                 office: p.office,
                                 officeId: p.officeId,
                                 nid: p.nid,
-                                deduction: accNum(p.deduction) > 0 ? String(k2(accNum(p.deduction))) : '',
+                                deduction: accNum(p.deduction) > 0 ? formatEditableMoneyStr(p.deduction) : '',
                                 amounts: nextAmts,
                               });
                             }}
@@ -2463,8 +2518,8 @@ export const KhaScheduleView: React.FC<{
     for (const s of allSectors) {
       const e = savedMap[s.code];
       m[s.code] = {
-        arrears: e?.arrears ? String(e.arrears) : '',
-        demand: e?.demand ? String(e.demand) : '',
+        arrears: e?.arrears ? formatEditableMoneyStr(e.arrears) : '',
+        demand: e?.demand ? formatEditableMoneyStr(e.demand) : '',
         remark: e?.remark || '',
       };
     }
@@ -3448,14 +3503,20 @@ export const MexpView: React.FC<{
     [accounts.mexp, normFy, month, accounts.sectors, accounts.bills]
   );
 
+  type MexpDraftRow = AccountsMexpRow & { curStr?: string };
+  const toMexpDraftRow = (r: AccountsMexpRow): MexpDraftRow => ({
+    ...r,
+    curStr: accNum(r.cur) > 0 ? formatEditableMoneyStr(r.cur) : '',
+  });
+
   const [draftMeta, setDraftMeta] = useState<{ memo?: string; date?: string }>({});
-  const [draftRows, setDraftRows] = useState<AccountsMexpRow[]>([]);
+  const [draftRows, setDraftRows] = useState<MexpDraftRow[]>([]);
   const [draftApproved, setDraftApproved] = useState<AccountsMexpApprovedBill[]>([]);
 
   useEffect(() => {
     setEditMode(false);
     setDraftMeta(computed.currentEntry.meta || {});
-    setDraftRows(computed.rows.map((r) => ({ ...r })));
+    setDraftRows(computed.rows.map(toMexpDraftRow));
     setDraftApproved((computed.currentEntry.approved || []).map((a) => ({ ...a })));
   }, [normFy, month, computed.currentEntry, computed.rows]);
 
@@ -3473,17 +3534,21 @@ export const MexpView: React.FC<{
     setDraftRows((prev) => {
       const idx = prev.findIndex((r) => bnToEnDigits(r.code).trim() === cleanCode);
       if (idx >= 0) {
-        return prev.map((r, i) =>
-          i === idx ? { ...r, cur: Math.max(0, k2(accNum(r.cur) + delta)) } : r
-        );
+        return prev.map((r, i) => {
+          if (i !== idx) return r;
+          const nextCur = Math.max(0, k2(accNum(r.cur) + delta));
+          return { ...r, cur: nextCur, curStr: nextCur > 0 ? formatEditableMoneyStr(nextCur) : '' };
+        });
       }
       if (delta <= 0) return prev;
+      const nextCur = k2(delta);
       return [
         ...prev,
         {
           code: cleanCode,
           name: sectorNameByCode.get(cleanCode) || 'অন্যান্য খাত',
-          cur: k2(delta),
+          cur: nextCur,
+          curStr: nextCur > 0 ? formatEditableMoneyStr(nextCur) : '',
           note: '',
         },
       ];
@@ -3516,6 +3581,7 @@ export const MexpView: React.FC<{
           code,
           name: r.name,
           cur: liveAmt,
+          curStr: liveAmt > 0 ? formatEditableMoneyStr(liveAmt) : '',
           note: r.note || '',
         };
       })
@@ -3917,14 +3983,15 @@ export const MexpView: React.FC<{
                           <input
                             type="text"
                             inputMode="decimal"
-                            value={draftRows[r.idx]?.cur ? String(draftRows[r.idx].cur) : ''}
-                            onChange={(e) =>
+                            value={draftRows[r.idx]?.curStr ?? ''}
+                            onChange={(e) => {
+                              const raw = e.target.value;
                               setDraftRows((prev) =>
                                 prev.map((row, i) =>
-                                  i === r.idx ? { ...row, cur: accNum(e.target.value) } : row
+                                  i === r.idx ? { ...row, curStr: raw, cur: accNum(raw) } : row
                                 )
-                              )
-                            }
+                              );
+                            }}
                             className="w-full min-w-[90px] border border-slate-300 rounded px-1.5 py-0.5 text-right"
                           />
                         ) : r.cur ? (
@@ -4089,11 +4156,13 @@ export const ReimbursementReportView: React.FC<{
   const [editMode, setEditMode] = useState(false);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [showInlineRates, setShowInlineRates] = useState(false);
-  const [inlineRatesDraft, setInlineRatesDraft] = useState<AccountsProcurementRates>({
-    bd: 0,
-    ad: 0,
-    bc: 0,
-    ac: 0,
+  const [inlineRatesDraft, setInlineRatesDraft] = useState<
+    Record<'bd' | 'ad' | 'bc' | 'ac', string>
+  >({
+    bd: '',
+    ad: '',
+    bc: '',
+    ac: '',
   });
 
   const activeRates = useMemo(
@@ -4102,7 +4171,12 @@ export const ReimbursementReportView: React.FC<{
   );
 
   useEffect(() => {
-    setInlineRatesDraft(activeRates);
+    setInlineRatesDraft({
+      bd: accNum(activeRates.bd) > 0 ? formatEditableMoneyStr(activeRates.bd) : '',
+      ad: accNum(activeRates.ad) > 0 ? formatEditableMoneyStr(activeRates.ad) : '',
+      bc: accNum(activeRates.bc) > 0 ? formatEditableMoneyStr(activeRates.bc) : '',
+      ac: accNum(activeRates.ac) > 0 ? formatEditableMoneyStr(activeRates.ac) : '',
+    });
   }, [activeRates]);
 
   useEffect(() => {
@@ -4381,9 +4455,9 @@ export const ReimbursementReportView: React.FC<{
                   <input
                     type="text"
                     inputMode="decimal"
-                    value={inlineRatesDraft[rk] ? String(inlineRatesDraft[rk]) : ''}
+                    value={inlineRatesDraft[rk] ?? ''}
                     onChange={(e) =>
-                      setInlineRatesDraft({ ...inlineRatesDraft, [rk]: accNum(e.target.value) })
+                      setInlineRatesDraft({ ...inlineRatesDraft, [rk]: e.target.value })
                     }
                     placeholder="৳/মে.টন"
                     className="w-full min-h-[34px] rounded-lg border border-amber-300 bg-white px-2 py-1 text-right font-bold tabular-nums"
@@ -4393,7 +4467,13 @@ export const ReimbursementReportView: React.FC<{
               <button
                 type="button"
                 onClick={() => {
-                  const res = onSaveProcRatesForFy(normFy, inlineRatesDraft);
+                  const parsedRates: AccountsProcurementRates = {
+                    bd: k2(accNum(inlineRatesDraft.bd)),
+                    ad: k2(accNum(inlineRatesDraft.ad)),
+                    bc: k2(accNum(inlineRatesDraft.bc)),
+                    ac: k2(accNum(inlineRatesDraft.ac)),
+                  };
+                  const res = onSaveProcRatesForFy(normFy, parsedRates);
                   onNotify?.(res.ok, res.ok ? res.message || 'দর সেভ হয়েছে।' : res.error || 'ত্রুটি');
                   if (res.ok) setShowInlineRates(false);
                 }}

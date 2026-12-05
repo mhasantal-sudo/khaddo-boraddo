@@ -1,5 +1,7 @@
-import { getApiBaseOrigin } from './googleAuth';
+import { getApiBaseOrigin, isAndroidWebViewOrigin } from './googleAuth';
+import { callAndroidNativeHttp } from './gasBridge';
 import type { OfficerProfileSettings, SavedLetterTemplate } from '../types/allocation';
+import type { RbacBranch, UniversalSmartScanResult } from '../types/collab';
 
 export interface OcrImagePayload {
   base64: string;
@@ -165,49 +167,128 @@ export interface AllocationStageOcrResult {
   }>;
 }
 
+function parseAiJsonResponse<T>(
+  rawText: string,
+  status: number
+): T {
+  const trimmed = (rawText || '').trim();
+  if (trimmed.startsWith('<')) {
+    const isApk = isAndroidWebViewOrigin();
+    throw new Error(
+      isApk
+        ? 'APK থেকে AI সার্ভারের সাথে সংযোগ অনুমোদিত হয়নি (সাইন-ইন পেজ এসেছে)। মূল অ্যাপের Share App ("Anyone with link") চালু আছে কি না দেখুন অথবা সেটিংস > সোর্স কোড ও APK-তে পাবলিক সার্ভার লিংক যুক্ত করুন।'
+        : 'AI সার্ভারের সাথে সংযোগ পাওয়া যায়নি (HTML/Sign-in পেজ এসেছে)। পেজটি রিলোড করে আবার চেষ্টা করুন।'
+    );
+  }
+  let data: { ok?: boolean; result?: T; error?: string } | null = null;
+  if (trimmed) {
+    try {
+      data = JSON.parse(trimmed) as { ok?: boolean; result?: T; error?: string };
+    } catch {
+      data = null;
+    }
+  }
+  if (status < 200 || status >= 300 || !data?.ok || data.result === undefined) {
+    throw new Error(
+      data?.error || `AI সার্ভার ত্রুটি (${status || 'Network'})। কিছুক্ষণ পর আবার চেষ্টা করুন।`
+    );
+  }
+  return data.result;
+}
+
 async function postAiJson<T>(endpoint: string, payload: unknown, timeoutMs = 65000): Promise<T> {
   const base = getApiBaseOrigin();
+  const targetUrl = `${base}${endpoint}`;
+  const jsonBody = JSON.stringify(payload);
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let fetchErr: unknown = null;
   try {
-    const res = await fetch(`${base}${endpoint}`, {
+    const res = await fetch(targetUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: jsonBody,
       signal: controller.signal,
     });
-    const data = (await res.json().catch(() => null)) as
-      | { ok?: boolean; result?: T; error?: string }
-      | null;
-
-    if (!res.ok || !data?.ok || data.result === undefined) {
-      throw new Error(
-        data?.error || `AI সার্ভার ত্রুটি (${res.status})। কিছুক্ষণ পর আবার চেষ্টা করুন।`
-      );
+    const rawText = await res.text();
+    const trimmed = rawText.trim();
+    // On Android APK WebView, retry via native HttpURLConnection if server/proxy gives empty or auth HTML redirect
+    if (
+      isAndroidWebViewOrigin() &&
+      (!res.ok || trimmed.startsWith('<'))
+    ) {
+      try {
+        const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody);
+        if (nativeRes.ok && nativeRes.text && !nativeRes.text.trim().startsWith('<')) {
+          return parseAiJsonResponse<T>(nativeRes.text, nativeRes.status);
+        }
+      } catch {
+        // Fall through to normal error reporting below
+      }
     }
-    return data.result;
+    return parseAiJsonResponse<T>(rawText, res.status);
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new Error(
         'AI সার্ভার উত্তর দিতে বেশি সময় নিচ্ছে (Timeout)। অনুগ্রহ করে ১-২টি পরিষ্কার ছবি দিয়ে আবার চেষ্টা করুন।'
       );
     }
-    throw err;
+    fetchErr = err;
   } finally {
     window.clearTimeout(timer);
   }
+
+  if (isAndroidWebViewOrigin() && !(fetchErr instanceof Error && fetchErr.message.startsWith('AI সার্ভার'))) {
+    try {
+      const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody);
+      if (!nativeRes.ok && !nativeRes.text) {
+        throw new Error(
+          nativeRes.error ||
+            'AI সার্ভারে সংযোগ করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করুন বা নতুন APK আপডেট ব্যবহার করুন।'
+        );
+      }
+      return parseAiJsonResponse<T>(nativeRes.text, nativeRes.status);
+    } catch (nativeErr) {
+      if (nativeErr instanceof Error) throw nativeErr;
+    }
+  }
+
+  if (fetchErr instanceof Error) throw fetchErr;
+  throw new Error('AI সার্ভারে সংযোগ ব্যর্থ হয়েছে।');
+}
+
+function sniffMimeFromBase64(b64: string): string | null {
+  const s = (b64 || '').trim().slice(0, 24);
+  if (s.startsWith('JVBERi0')) return 'application/pdf';
+  if (s.startsWith('iVBORw0KGgo')) return 'image/png';
+  if (s.startsWith('/9j/')) return 'image/jpeg';
+  if (s.startsWith('UklGR')) return 'image/webp';
+  if (s.startsWith('R0lGOD')) return 'image/gif';
+  return null;
 }
 
 function inferMimeType(file: File, rawDataUrl: string): string {
-  if (file.type && file.type.includes('/')) return file.type;
-  const dataMatch = /^data:([^;]+);base64,/i.exec(rawDataUrl);
-  if (dataMatch?.[1] && dataMatch[1] !== 'application/octet-stream') {
-    return dataMatch[1];
+  const explicitType = (file.type || '').trim().toLowerCase();
+  if (
+    explicitType &&
+    explicitType.includes('/') &&
+    explicitType !== 'application/octet-stream'
+  ) {
+    return explicitType;
   }
+  const dataMatch = /^data:([^;]+);base64,/i.exec(rawDataUrl);
+  if (dataMatch?.[1] && dataMatch[1].toLowerCase() !== 'application/octet-stream') {
+    return dataMatch[1].toLowerCase();
+  }
+  const b64Part = rawDataUrl.includes(',') ? rawDataUrl.split(',')[1] || '' : '';
+  const sniffed = sniffMimeFromBase64(b64Part);
+  if (sniffed) return sniffed;
   const lower = (file.name || '').toLowerCase();
   if (lower.endsWith('.pdf')) return 'application/pdf';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
   return 'image/jpeg';
 }
 
@@ -229,29 +310,58 @@ export async function prepareImageForOcr(
   });
 
   const detectedMime = inferMimeType(file, rawDataUrl);
+  const rawBase64 = rawDataUrl.split(',')[1] || '';
+  if (!rawBase64.trim()) {
+    throw new Error('ফাইলটি খালি বা পড়া যায়নি। অনুগ্রহ করে পরিষ্কার ছবি অথবা PDF দিন।');
+  }
   if (!detectedMime.startsWith('image/')) {
-    const base64 = rawDataUrl.split(',')[1] || '';
-    return { dataUrl: rawDataUrl, base64, mimeType: detectedMime };
+    if (file.size > 18 * 1024 * 1024) {
+      throw new Error('PDF ফাইলটি অনেক বড় (১৮ এমবি-র বেশি)। অনুগ্রহ করে ছোট বা কয়েক পাতার PDF দিন।');
+    }
+    return {
+      dataUrl: rawDataUrl.startsWith('data:application/octet-stream')
+        ? `data:${detectedMime};base64,${rawBase64}`
+        : rawDataUrl,
+      base64: rawBase64,
+      mimeType: detectedMime,
+    };
   }
 
+  let objectUrl: string | null = null;
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
-      const t = window.setTimeout(() => reject(new Error('Image decode timeout')), 8000);
+      const t = window.setTimeout(() => reject(new Error('Image decode timeout')), 9000);
       el.onload = () => {
         window.clearTimeout(t);
         resolve(el);
       };
       el.onerror = () => {
+        if (objectUrl && el.src === objectUrl) {
+          el.src = rawDataUrl;
+          return;
+        }
         window.clearTimeout(t);
         reject(new Error('ছবি ডিকোড করা যায়নি।'));
       };
-      el.src = rawDataUrl;
+      try {
+        objectUrl = URL.createObjectURL(file);
+        el.src = objectUrl;
+      } catch {
+        el.src = rawDataUrl;
+      }
     });
 
     const maxEdge = 1650;
     let w = img.naturalWidth || img.width;
     let h = img.naturalHeight || img.height;
+    if (!(w > 0 && h > 0)) {
+      return {
+        dataUrl: rawDataUrl,
+        base64: rawBase64,
+        mimeType: detectedMime,
+      };
+    }
     if (w > maxEdge || h > maxEdge) {
       const ratio = Math.min(maxEdge / w, maxEdge / h);
       w = Math.max(1, Math.round(w * ratio));
@@ -265,8 +375,8 @@ export async function prepareImageForOcr(
     if (!ctx) {
       return {
         dataUrl: rawDataUrl,
-        base64: rawDataUrl.split(',')[1] || '',
-        mimeType: file.type || 'image/jpeg',
+        base64: rawBase64,
+        mimeType: detectedMime,
       };
     }
 
@@ -287,9 +397,17 @@ export async function prepareImageForOcr(
   } catch {
     return {
       dataUrl: rawDataUrl,
-      base64: rawDataUrl.split(',')[1] || '',
-      mimeType: file.type || 'image/jpeg',
+      base64: rawBase64,
+      mimeType: detectedMime,
     };
+  } finally {
+    if (objectUrl) {
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
@@ -380,4 +498,18 @@ export function runAiAllocationOcr(params: {
   precision?: 'fast' | 'high';
 }): Promise<AllocationStageOcrResult> {
   return postAiJson<AllocationStageOcrResult>('/api/ai/ocr-allocation', params);
+}
+
+export function runAiUniversalSmartScan(params: {
+  images: OcrImagePayload[];
+  allowedBranches?: RbacBranch[];
+  allowedPermissions?: string[];
+  availableCategories?: string[];
+  unionsList?: string[];
+  officePlaceHint?: string;
+  accountsSectors?: Array<{ code: string; name: string }>;
+  recipientsList?: Array<{ name: string; unionName?: string; salesCenter?: string }>;
+  precision?: 'fast' | 'high';
+}): Promise<UniversalSmartScanResult> {
+  return postAiJson<UniversalSmartScanResult>('/api/ai/smart-scan', params, 75000);
 }

@@ -32,8 +32,11 @@ import {
   normDoNo,
   normMemoNo,
   parseMonthYear,
+  qtyToleranceByGrain,
   round2,
   round3,
+  roundByGrain,
+  roundKernel,
   toBnDigits,
   toIsoDateStr,
   unionsLikelyMatch,
@@ -339,12 +342,12 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
       const mt = r.metrics;
       if (!mt) continue;
       mCardCount += mt.cardCount || 0;
-      mCardBasedQty = round3(mCardBasedQty + (mt.cardBasedQty ?? mt.allocQty));
+      mCardBasedQty = roundByGrain(mCardBasedQty + (mt.cardBasedQty ?? mt.allocQty), isKernelReg ? 'কার্নেল' : undefined);
       mUnusedCardCount += mt.unusedCardCount || 0;
       mOpeningStockQty = round3(mOpeningStockQty + (mt.openingStockQty || 0));
-      mAlloc = round3(mAlloc + mt.allocQty);
+      mAlloc = roundByGrain(mAlloc + mt.allocQty, isKernelReg ? 'কার্নেল' : undefined);
       mDoCount += mt.doCount;
-      mDoQty = round3(mDoQty + mt.doQty);
+      mDoQty = roundByGrain(mDoQty + mt.doQty, isKernelReg ? 'কার্নেল' : undefined);
       mMainChallan = round2(mMainChallan + mt.mainChallanAmt);
       mTaxChallan = round2(mTaxChallan + mt.taxChallanAmt);
       mRecorded = round2(mRecorded + (mt.recordedAmt || 0));
@@ -352,12 +355,12 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
     }
 
     grandCardCount += mCardCount;
-    grandCardBasedQty = round3(grandCardBasedQty + mCardBasedQty);
+    grandCardBasedQty = roundByGrain(grandCardBasedQty + mCardBasedQty, isKernelReg ? 'কার্নেল' : undefined);
     grandUnusedCardCount += mUnusedCardCount;
     grandOpeningStockQty = round3(grandOpeningStockQty + mOpeningStockQty);
-    grandAllocQty = round3(grandAllocQty + mAlloc);
+    grandAllocQty = roundByGrain(grandAllocQty + mAlloc, isKernelReg ? 'কার্নেল' : undefined);
     grandDoCount += mDoCount;
-    grandDoQty = round3(grandDoQty + mDoQty);
+    grandDoQty = roundByGrain(grandDoQty + mDoQty, isKernelReg ? 'কার্নেল' : undefined);
     grandMainChallan = round2(grandMainChallan + mMainChallan);
     grandTaxChallan = round2(grandTaxChallan + mTaxChallan);
     grandRecorded = round2(grandRecorded + mRecorded);
@@ -365,7 +368,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
 
     const balanceVal = isChallanLedger
       ? round2(mDeposited - mRecorded)
-      : round3(Math.max(0, mAlloc - mDoQty));
+      : roundByGrain(Math.max(0, mAlloc - mDoQty), isKernelReg ? 'কার্নেল' : undefined);
 
     monthlyTopsheet.push({
       monthKey: mk,
@@ -409,7 +412,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
     } else {
       if (hasCardsQtyCol) {
         subCells.cardsQty = isKernelReg
-          ? `◈ ${formatBnQty(mAlloc)} MT`
+          ? `◈ ${formatBnQty(mAlloc, 'কার্নেল')} MT`
           : `▣ ${formatBnInt(mCardCount)}টি\n◈ ${formatBnQty(mCardBasedQty)} MT`;
       } else {
         if (hasCardsCol) {
@@ -418,7 +421,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
           subCells.cards = '—';
         }
         if (leaves.some((l) => l.key === 'qty')) {
-          subCells.qty = `${formatBnQty(mAlloc)} MT`;
+          subCells.qty = `${formatBnQty(mAlloc, isKernelReg ? 'কার্নেল' : undefined)} MT`;
         }
       }
       if (hasOpeningStockCol) {
@@ -430,7 +433,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
         subCells.openingStock = '—';
       }
       if (leaves.some((l) => l.key === 'doInfo')) {
-        subCells.doInfo = `№ ${formatBnInt(mDoCount)}টি\n◈ ${formatBnQty(mDoQty)} MT`;
+        subCells.doInfo = `№ ${formatBnInt(mDoCount)}টি\n◈ ${formatBnQty(mDoQty, isKernelReg ? 'কার্নেল' : undefined)} MT`;
       }
       if (isEp) {
         if (leaves.some((l) => l.key === 'money')) {
@@ -491,12 +494,12 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
         ...(hasCardsQtyCol
           ? {
               cardsQty: isKernelReg
-                ? `◈ ${formatBnQty(grandAllocQty)} MT`
+                ? `◈ ${formatBnQty(grandAllocQty, 'কার্নেল')} MT`
                 : `▣ ${formatBnInt(grandCardCount)}টি\n◈ ${formatBnQty(grandCardBasedQty)} MT`,
             }
           : {
               ...(hasCardsCol ? { cards: `${formatBnInt(grandCardCount)}টি` } : {}),
-              qty: `${formatBnQty(grandAllocQty)} MT`,
+              qty: `${formatBnQty(grandAllocQty, isKernelReg ? 'কার্নেল' : undefined)} MT`,
             }),
         ...(hasOpeningStockCol
           ? {
@@ -506,7 +509,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
                   : `${formatBnQty(grandOpeningStockQty)} MT`,
             }
           : {}),
-        doInfo: `№ ${formatBnInt(grandDoCount)}টি\n◈ ${formatBnQty(grandDoQty)} MT`,
+        doInfo: `№ ${formatBnInt(grandDoCount)}টি\n◈ ${formatBnQty(grandDoQty, isKernelReg ? 'কার্নেল' : undefined)} MT`,
         signature: '',
       };
       if (isEp) {
@@ -542,7 +545,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
     totalDepositedAmt: isChallanLedger ? grandDeposited : undefined,
     remainingQtyOrMismatch: isChallanLedger
       ? round2(grandDeposited - grandRecorded)
-      : round3(Math.max(0, grandAllocQty - grandDoQty)),
+      : roundByGrain(Math.max(0, grandAllocQty - grandDoQty), isKernelReg ? 'কার্নেল' : undefined),
     hasChallanCols,
     isChallanLedger,
   };
@@ -684,11 +687,23 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
     challansBySubId.set(k, arr);
   }
 
+  const kernelSourceKeySet = new Set<string>();
+  for (const m of db.ministryAllocations) {
+    if (m.category === 'কার্নেল' || m.grain === 'কার্নেল') {
+      kernelSourceKeySet.add(`${m.category}::${normMemoNo(m.memoNo)}`);
+    }
+  }
+  const targetGrain = (t: SubTarget): string | undefined => {
+    if (t.category === 'কার্নেল') return 'কার্নেল';
+    if (kernelSourceKeySet.has(`${t.category}::${normMemoNo(t.sourceMemo)}`)) return 'কার্নেল';
+    return undefined;
+  };
+
   const dosBySubKey = new Map<string, DOIssue[]>();
   const remainingBySubKey = new Map<string, number>();
   for (const t of targets) {
     dosBySubKey.set(t.key, []);
-    remainingBySubKey.set(t.key, round3(t.allocationQty));
+    remainingBySubKey.set(t.key, roundByGrain(t.allocationQty, targetGrain(t)));
   }
   const usedDoIds = new Set<string>();
 
@@ -696,7 +711,10 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
     usedDoIds.add(d.id);
     dosBySubKey.get(t.key)!.push(d);
     const curRem = remainingBySubKey.get(t.key) || 0;
-    remainingBySubKey.set(t.key, round3(Math.max(0, curRem - (Number(d.allocationQty) || 0))));
+    remainingBySubKey.set(
+      t.key,
+      roundByGrain(Math.max(0, curRem - (Number(d.allocationQty) || 0)), targetGrain(t))
+    );
   };
 
   const scoreCandidate = (t: SubTarget, d: DOIssue): number => {
@@ -719,7 +737,8 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
   ) => {
     for (const t of targets) {
       let guard = 0;
-      while ((remainingBySubKey.get(t.key) || 0) > 0.0005 && guard < 20) {
+      const eps = qtyToleranceByGrain(targetGrain(t));
+      while ((remainingBySubKey.get(t.key) || 0) > eps && guard < 20) {
         guard++;
         if (!allowMultiPerSub && (dosBySubKey.get(t.key)?.length || 0) > 0) break;
         const candidates = db.doIssues.filter(
@@ -1177,7 +1196,8 @@ export function buildRegisterData(
     return doList
       .map((d) => {
         const qtyVal = Number(d.allocationQty) || 0;
-        const qtyStr = qtyVal > 0 ? `\n◈ ${formatBnQty(qtyVal)} MT` : '';
+        const minGrain = findMinRec(d.ministryMemo)?.grain || fallbackGrain;
+        const qtyStr = qtyVal > 0 ? `\n◈ ${formatBnQty(qtyVal, category === 'কার্নেল' ? 'কার্নেল' : minGrain)} MT` : '';
         const lsdName =
           d.doNo && String(d.doNo).trim()
             ? resolveDoLsdName(d, db.ministryAllocations, fallbackGrain)
@@ -1413,12 +1433,13 @@ export function buildRegisterData(
     if (minRec) {
       const remaining = minRemainingById.get(minRec.id) ?? 0;
       const minCmt = (minRec.comment || '').trim();
+      const grainTag = minRec.grain || grainFallback || catMeta.defaultGrain || 'চাল';
       return [
         toBnDigits(minRec.memoNo),
         `◷ ${formatBnShortDate(minRec.memoDate)}`,
         minRec.phase ? `পর্যায়-${toBnDigits(minRec.phase)}` : '',
-        `⊕ ${formatBnQty(minRec.allocationQty)} MT (${minRec.grain || grainFallback || catMeta.defaultGrain || 'চাল'})`,
-        `⊖ ${formatBnQty(remaining)} MT`,
+        `⊕ ${formatBnQty(minRec.allocationQty, grainTag)} MT (${grainTag})`,
+        `⊖ ${formatBnQty(remaining, grainTag)} MT`,
         minCmt && minCmt !== '—' ? `মন্তব্য: ${minCmt}` : '',
       ]
         .filter(Boolean)
@@ -2066,7 +2087,7 @@ export function buildRegisterData(
           ? `${formatBnInt(mainCards)}টি`
           : '—';
       const cardsQtyCellText = isKernelRow
-        ? `▣ —\n◈ ${formatBnQty(s.allocationQty)} MT\n(কার্নেল)`
+        ? `▣ —\n◈ ${formatBnQty(s.allocationQty, 'কার্নেল')} MT\n(কার্নেল)`
         : `▣ ${cardsCellText}\n◈ ${formatBnQty(cardBasedQty)} MT`;
       const openingCellText = isKernelRow
         ? '—'
@@ -2082,7 +2103,10 @@ export function buildRegisterData(
 
       const groupValues = isTCB ? [minText, dcText, unoText] : [minText, unoText];
       const { monthKey, monthLabel } = effMonthMeta;
-      const doQtySum = round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
+      const doQtySum = roundByGrain(
+        matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0),
+        isKernelRow ? 'কার্নেল' : undefined
+      );
 
       return {
         id: s.id,
@@ -2107,7 +2131,7 @@ export function buildRegisterData(
           cardBasedQty,
           unusedCardCount: isKernelRow ? 0 : unusedCards,
           openingStockQty: round3(openingMt),
-          allocQty: round3(s.allocationQty),
+          allocQty: roundByGrain(s.allocationQty, isKernelRow ? 'কার্নেল' : undefined),
           doCount: matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
           doQty: doQtySum,
           mainChallanAmt: round2(mainDep),
@@ -2120,17 +2144,23 @@ export function buildRegisterData(
       isTCB,
       'মন্ত্রণালয় বরাদ্দ',
       'ইউসিএফ উপবরাদ্দ',
-      subs.map(({ s, matchedDos, effMonthMeta, minRec, dcRec, minMemoResolved, dcMemoResolved }) => ({
-        minRec,
-        dcRec,
-        minMemoResolved,
-        dcMemoResolved,
-        unoMemo: s.unoMemo || s.sourceMemo || 'ইউসিএফ',
-        monthLabel: effMonthMeta.monthLabel,
-        qty: round3(s.allocationQty),
-        doCount: matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
-        doQty: round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0)),
-      }))
+      subs.map(({ s, matchedDos, effMonthMeta, minRec, dcRec, minMemoResolved, dcMemoResolved }) => {
+        const rowIsKernel = category === 'কার্নেল' || minRec?.grain === 'কার্নেল';
+        return {
+          minRec,
+          dcRec,
+          minMemoResolved,
+          dcMemoResolved,
+          unoMemo: s.unoMemo || s.sourceMemo || 'ইউসিএফ',
+          monthLabel: effMonthMeta.monthLabel,
+          qty: roundByGrain(s.allocationQty, rowIsKernel ? 'কার্নেল' : undefined),
+          doCount: matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
+          doQty: roundByGrain(
+            matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0),
+            rowIsKernel ? 'কার্নেল' : undefined
+          ),
+        };
+      })
     );
 
     const leaves = columns.map((c) => c.leaf!);
@@ -2741,8 +2771,10 @@ export function buildRegisterData(
       let projectCell = '';
       if (showProject) {
         matchedProject = findProjectForUno(u);
-        const pNo = (u.projectNo || matchedProject?.projectNo || '').trim();
-        const pName = (u.projectName || matchedProject?.projectName || '').trim();
+        const firstMatchedDoProjNo = matchedDos.map((d) => d.projectNo?.trim()).find(Boolean) || '';
+        const firstMatchedDoProjName = matchedDos.map((d) => d.projectName?.trim()).find(Boolean) || '';
+        const pNo = (u.projectNo || matchedProject?.projectNo || firstMatchedDoProjNo || '').trim();
+        const pName = (u.projectName || matchedProject?.projectName || firstMatchedDoProjName || '').trim();
         let pPresident = (u.recipientName || matchedProject?.presidentName || '').trim();
         if (pName && pPresident === pName && matchedProject?.presidentName?.trim()) {
           pPresident = matchedProject.presidentName.trim();
@@ -3505,16 +3537,16 @@ function buildKernelRegister(
               memosLikelyMatch(d.dcMemo, s.sourceMemo))
         )
       : undefined;
-    minUsedById.set(minRec.id, round3((minUsedById.get(minRec.id) || 0) + s.allocationQty));
+    minUsedById.set(minRec.id, roundKernel((minUsedById.get(minRec.id) || 0) + s.allocationQty));
     subCountByMinId.set(minRec.id, (subCountByMinId.get(minRec.id) || 0) + 1);
 
     const matchedDos = dosBySubKey.get(`ds:${s.id}`) || [];
-    const doSum = round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
+    const doSum = roundKernel(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
     const uMemo = s.unoMemo || s.sourceMemo || 'ইউসিএফ';
     const uKey = `${s.category}::${minRec.id}::${normMemoNo(uMemo)}::${s.unoDate}`;
     const uStat = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0, comments: [] };
-    uStat.alloc = round3(uStat.alloc + s.allocationQty);
-    uStat.issued = round3(uStat.issued + doSum);
+    uStat.alloc = roundKernel(uStat.alloc + s.allocationQty);
+    uStat.issued = roundKernel(uStat.issued + doSum);
     const sCmt = (s.comment || '').trim();
     if (sCmt && sCmt !== '—' && !uStat.comments.includes(sCmt)) {
       uStat.comments.push(sCmt);
@@ -3555,16 +3587,16 @@ function buildKernelRegister(
               memosLikelyMatch(d.dcMemo, u.dcMemo))
         )
       : undefined;
-    minUsedById.set(minRec.id, round3((minUsedById.get(minRec.id) || 0) + u.allocationQty));
+    minUsedById.set(minRec.id, roundKernel((minUsedById.get(minRec.id) || 0) + u.allocationQty));
     subCountByMinId.set(minRec.id, (subCountByMinId.get(minRec.id) || 0) + 1);
 
     const matchedDos = dosBySubKey.get(`uno:${u.id}`) || [];
-    const doSum = round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
+    const doSum = roundKernel(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
     const uMemo = u.unoMemo || 'ইউএনও';
     const uKey = `${u.category}::${minRec.id}::${normMemoNo(uMemo)}::${u.unoDate}`;
     const uStat = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0, comments: [] };
-    uStat.alloc = round3(uStat.alloc + u.allocationQty);
-    uStat.issued = round3(uStat.issued + doSum);
+    uStat.alloc = roundKernel(uStat.alloc + u.allocationQty);
+    uStat.issued = roundKernel(uStat.issued + doSum);
     const uCmt = (u.comment || '').trim();
     if (uCmt && uCmt !== '—' && !uStat.comments.includes(uCmt)) {
       uStat.comments.push(uCmt);
@@ -3645,14 +3677,14 @@ function buildKernelRegister(
   });
 
   const dataRows: RegisterRowData[] = allItems.map((it) => {
-    const remMin = round3(Math.max(0, it.minRec.allocationQty - (minUsedById.get(it.minRec.id) || 0)));
+    const remMin = roundKernel(Math.max(0, it.minRec.allocationQty - (minUsedById.get(it.minRec.id) || 0)));
     const minCmt = (it.minRec.comment || '').trim();
     const minText = [
       toBnDigits(it.minRec.memoNo),
       `◷ ${formatBnShortDate(it.minRec.memoDate)}`,
       it.minRec.phase ? `পর্যায়-${toBnDigits(it.minRec.phase)}` : '',
-      `⊕ ${formatBnQty(it.minRec.allocationQty)} MT (কার্নেল)`,
-      `⊖ ${formatBnQty(remMin)} MT`,
+      `⊕ ${formatBnQty(it.minRec.allocationQty, 'কার্নেল')} MT (কার্নেল)`,
+      `⊖ ${formatBnQty(remMin, 'কার্নেল')} MT`,
       minCmt && minCmt !== '—' ? `মন্তব্য: ${minCmt}` : '',
     ]
       .filter(Boolean)
@@ -3662,12 +3694,12 @@ function buildKernelRegister(
     if (!it.isUnallocatedMin) {
       const uKey = `${it.category}::${it.minRec.id}::${normMemoNo(it.unoMemo)}::${it.unoDate}`;
       const uStat = unoTotalsMap.get(uKey) || { alloc: it.qty, issued: 0, comments: [] };
-      const remUno = round3(Math.max(0, uStat.alloc - uStat.issued));
+      const remUno = roundKernel(Math.max(0, uStat.alloc - uStat.issued));
       unoText = [
         toBnDigits(it.unoMemo),
         `◷ ${formatBnShortDate(it.unoDate)}`,
-        `⊕ ${formatBnQty(uStat.alloc)} MT`,
-        `⊖ ${formatBnQty(remUno)} MT`,
+        `⊕ ${formatBnQty(uStat.alloc, 'কার্নেল')} MT`,
+        `⊖ ${formatBnQty(remUno, 'কার্নেল')} MT`,
         uStat.comments.length > 0 ? `মন্তব্য: ${uStat.comments.join('; ')}` : '',
       ]
         .filter(Boolean)
@@ -3685,11 +3717,11 @@ function buildKernelRegister(
                 d.doNo && String(d.doNo).trim()
                   ? resolveDoLsdName(d, db.ministryAllocations, it.minRec?.grain || 'কার্নেল')
                   : '';
-              return `№ ${toBnDigits(d.doNo)}${d.issueDate ? `\n◷ ${formatBnShortDate(d.issueDate)}` : ''}${qVal > 0 ? `\n◈ ${formatBnQty(qVal)} MT` : ''}${lsdName ? `\n${lsdName}` : ''}`;
+              return `№ ${toBnDigits(d.doNo)}${d.issueDate ? `\n◷ ${formatBnShortDate(d.issueDate)}` : ''}${qVal > 0 ? `\n◈ ${formatBnQty(qVal, 'কার্নেল')} MT` : ''}${lsdName ? `\n${lsdName}` : ''}`;
             })
             .join('\n');
     const { monthKey: mk, monthLabel } = monthMetaFromDate(it.refDate);
-    const doQtySum = round3(it.matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
+    const doQtySum = roundKernel(it.matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
 
     return {
       id: it.id,
@@ -3700,7 +3732,7 @@ function buildKernelRegister(
         uno: unoText,
         union: toBnDigits(it.unionName || '—'),
         recipient: it.recipientText,
-        qty: `কার্নেল\n${formatBnQty(it.qty)}`,
+        qty: `কার্নেল\n${formatBnQty(it.qty, 'কার্নেল')}`,
         doInfo: doInfoText,
         comment: combineKernelComments(
           it.dcComment,
@@ -3712,7 +3744,7 @@ function buildKernelRegister(
       metrics: {
         monthKey: mk,
         monthLabel,
-        allocQty: round3(it.qty),
+        allocQty: roundKernel(it.qty),
         doCount: it.matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
         doQty: doQtySum,
         mainChallanAmt: 0,
@@ -3747,8 +3779,8 @@ function buildKernelRegister(
       g = {
         minMemoNo: `${it.minRec.memoNo} (${it.category})`,
         minMemoDate: it.minRec.memoDate,
-        minAllocQty: round3(it.minRec.allocationQty),
-        minRemainingQty: round3(Math.max(0, it.minRec.allocationQty - (minUsedById.get(it.minRec.id) || 0))),
+        minAllocQty: roundKernel(it.minRec.allocationQty),
+        minRemainingQty: roundKernel(Math.max(0, it.minRec.allocationQty - (minUsedById.get(it.minRec.id) || 0))),
         subMemos: [],
         subEntryCount: 0,
         subTotalQty: 0,
@@ -3764,15 +3796,15 @@ function buildKernelRegister(
         kernelSubMemos.add(normMemoNo(it.unoMemo) || it.unoMemo);
       }
       g.subEntryCount += 1;
-      g.subTotalQty = round3(g.subTotalQty + it.qty);
+      g.subTotalQty = roundKernel(g.subTotalQty + it.qty);
     }
     const doCnt = it.matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length;
-    const doQty = round3(it.matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
+    const doQty = roundKernel(it.matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
     g.doCount += doCnt;
-    g.doTotalQty = round3(g.doTotalQty + doQty);
+    g.doTotalQty = roundKernel(g.doTotalQty + doQty);
     const mShort = monthMetaFromDate(it.refDate).monthLabel.split(' ')[0] || 'অনির্ধারিত';
     if (!kernelMonths.has(mShort)) kernelMonthOrder.push(mShort);
-    kernelMonths.set(mShort, round3((kernelMonths.get(mShort) || 0) + (it.isUnallocatedMin ? 0 : it.qty)));
+    kernelMonths.set(mShort, roundKernel((kernelMonths.get(mShort) || 0) + (it.isUnallocatedMin ? 0 : it.qty)));
   }
 
   const kernelMemoTopsheet: RegisterMemoTopsheetRow[] = kernelMemoOrder.map((key) => {
@@ -3789,17 +3821,17 @@ function buildKernelRegister(
       subTotalQty: g.subTotalQty,
       doCount: g.doCount,
       doTotalQty: g.doTotalQty,
-      remainingQty: round3(Math.max(0, g.subTotalQty - g.doTotalQty)),
-      exceedsLimit: g.subTotalQty > g.minAllocQty + 0.001 || g.doTotalQty > g.subTotalQty + 0.001,
+      remainingQty: roundKernel(Math.max(0, g.subTotalQty - g.doTotalQty)),
+      exceedsLimit: g.subTotalQty > g.minAllocQty + 1e-6 || g.doTotalQty > g.subTotalQty + 1e-6,
     };
   });
 
-  const kMinTotal = round3(kernelMemoTopsheet.reduce((s, r) => s + r.minAllocQty, 0));
-  const kMinRem = round3(kernelMemoTopsheet.reduce((s, r) => s + r.minRemainingQty, 0));
-  const kSubTotal = round3(kernelMemoTopsheet.reduce((s, r) => s + r.subTotalQty, 0));
-  const kDoTotal = round3(kernelMemoTopsheet.reduce((s, r) => s + r.doTotalQty, 0));
+  const kMinTotal = roundKernel(kernelMemoTopsheet.reduce((s, r) => s + r.minAllocQty, 0));
+  const kMinRem = roundKernel(kernelMemoTopsheet.reduce((s, r) => s + r.minRemainingQty, 0));
+  const kSubTotal = roundKernel(kernelMemoTopsheet.reduce((s, r) => s + r.subTotalQty, 0));
+  const kDoTotal = roundKernel(kernelMemoTopsheet.reduce((s, r) => s + r.doTotalQty, 0));
   const kDoCount = kernelMemoTopsheet.reduce((s, r) => s + r.doCount, 0);
-  const kSubRem = round3(Math.max(0, kSubTotal - kDoTotal));
+  const kSubRem = roundKernel(Math.max(0, kSubTotal - kDoTotal));
   const kernelChainFlow: RegisterChainFlowSummary = {
     mode: 'kernel_ledger',
     requiresDC: false,
@@ -3818,7 +3850,7 @@ function buildKernelRegister(
       memoCount: kernelSubMemos.size,
       monthBreakdown: kernelMonthOrder
         .slice(0, 2)
-        .map((m) => `${m}: ${formatBnQty(kernelMonths.get(m) || 0)}`)
+        .map((m) => `${m}: ${formatBnQty(kernelMonths.get(m) || 0, 'কার্নেল')}`)
         .join(' · '),
       remainingQty: kSubRem,
     },
@@ -3829,11 +3861,11 @@ function buildKernelRegister(
       completionPct: kSubTotal > 0 ? Math.min(100, Math.round((kDoTotal / kSubTotal) * 100)) : 0,
     },
     stepsWithinLimit: {
-      minToNext: kMinTotal + 0.001 >= kSubTotal,
+      minToNext: kMinTotal + 1e-6 >= kSubTotal,
       dcToSub: true,
-      subToDo: kSubTotal + 0.001 >= kDoTotal,
+      subToDo: kSubTotal + 1e-6 >= kDoTotal,
     },
-    isChainValid: kMinTotal + 0.001 >= kSubTotal && kSubTotal + 0.001 >= kDoTotal,
+    isChainValid: kMinTotal + 1e-6 >= kSubTotal && kSubTotal + 1e-6 >= kDoTotal,
   };
 
   const leaves = columns.map((c) => c.leaf!);
@@ -4066,12 +4098,12 @@ export function buildMonthlyDistributionReport(
       if (rel === 'before') {
         if (grain === 'গম') r.previousWheat = round3(r.previousWheat + qty);
         else if (grain === 'আটা') r.previousAtta = round3(r.previousAtta + qty);
-        else if (grain === 'কার্নেল') r.previousKernel = round3(r.previousKernel + qty);
+        else if (grain === 'কার্নেল') r.previousKernel = roundKernel(r.previousKernel + qty);
         else r.previousRice = round3(r.previousRice + qty);
       } else if (rel === 'current') {
         if (grain === 'গম') r.currentWheat = round3(r.currentWheat + qty);
         else if (grain === 'আটা') r.currentAtta = round3(r.currentAtta + qty);
-        else if (grain === 'কার্নেল') r.currentKernel = round3(r.currentKernel + qty);
+        else if (grain === 'কার্নেল') r.currentKernel = roundKernel(r.currentKernel + qty);
         else r.currentRice = round3(r.currentRice + qty);
       }
     }
@@ -4079,12 +4111,12 @@ export function buildMonthlyDistributionReport(
     r.cumulativeRice = round3(r.previousRice + r.currentRice);
     r.cumulativeWheat = round3(r.previousWheat + r.currentWheat);
     r.cumulativeAtta = round3(r.previousAtta + r.currentAtta);
-    r.cumulativeKernel = round3(r.previousKernel + r.currentKernel);
+    r.cumulativeKernel = roundKernel(r.previousKernel + r.currentKernel);
     return r;
   });
 
-  const computedPrevKernel = round3(rows.reduce((acc, r) => acc + r.previousKernel, 0));
-  const computedCurKernel = round3(rows.reduce((acc, r) => acc + r.currentKernel, 0));
+  const computedPrevKernel = roundKernel(rows.reduce((acc, r) => acc + r.previousKernel, 0));
+  const computedCurKernel = roundKernel(rows.reduce((acc, r) => acc + r.currentKernel, 0));
   const overrideMap = db.officer?.monthlyDistPrevKernelByFy;
   const hasExplicitOverride = Boolean(
     overrideMap &&
@@ -4098,13 +4130,13 @@ export function buildMonthlyDistributionReport(
     categoryFilter === 'কার্নেল';
 
   const targetPrevKernel: number | null = hasExplicitOverride
-    ? Math.max(0, round3(overrideMap![fy]))
+    ? Math.max(0, roundKernel(overrideMap![fy]))
     : isAllOrKernelScope && computedCurKernel > 0 && computedPrevKernel < 11.721
       ? 11.721
       : null;
 
-  if (targetPrevKernel !== null && Math.abs(targetPrevKernel - computedPrevKernel) > 0.0001) {
-    const diff = round3(targetPrevKernel - computedPrevKernel);
+  if (targetPrevKernel !== null && Math.abs(targetPrevKernel - computedPrevKernel) > 1e-6) {
+    const diff = roundKernel(targetPrevKernel - computedPrevKernel);
     const foodRow = rows.find((r) => r.category === 'খাদ্য বান্ধব');
     const kernelRow = rows.find((r) => r.category === 'কার্নেল');
     const primaryTarget =
@@ -4115,7 +4147,7 @@ export function buildMonthlyDistributionReport(
       rows[0];
     if (primaryTarget) {
       if (diff >= 0) {
-        primaryTarget.previousKernel = round3(primaryTarget.previousKernel + diff);
+        primaryTarget.previousKernel = roundKernel(primaryTarget.previousKernel + diff);
       } else {
         let remainingToDeduct = Math.abs(diff);
         const deductOrder = [
@@ -4123,14 +4155,14 @@ export function buildMonthlyDistributionReport(
           ...rows.filter((r) => r !== primaryTarget && r.previousKernel > 0),
         ];
         for (const row of deductOrder) {
-          if (remainingToDeduct <= 0.0001) break;
+          if (remainingToDeduct <= 1e-6) break;
           const take = Math.min(row.previousKernel, remainingToDeduct);
-          row.previousKernel = round3(Math.max(0, row.previousKernel - take));
-          remainingToDeduct = round3(remainingToDeduct - take);
+          row.previousKernel = roundKernel(Math.max(0, row.previousKernel - take));
+          remainingToDeduct = roundKernel(remainingToDeduct - take);
         }
       }
       for (const r of rows) {
-        r.cumulativeKernel = round3(r.previousKernel + r.currentKernel);
+        r.cumulativeKernel = roundKernel(r.previousKernel + r.currentKernel);
       }
     }
   }
@@ -4140,15 +4172,15 @@ export function buildMonthlyDistributionReport(
       previousRice: round3(acc.previousRice + r.previousRice),
       previousWheat: round3(acc.previousWheat + r.previousWheat),
       previousAtta: round3(acc.previousAtta + r.previousAtta),
-      previousKernel: round3(acc.previousKernel + r.previousKernel),
+      previousKernel: roundKernel(acc.previousKernel + r.previousKernel),
       currentRice: round3(acc.currentRice + r.currentRice),
       currentWheat: round3(acc.currentWheat + r.currentWheat),
       currentAtta: round3(acc.currentAtta + r.currentAtta),
-      currentKernel: round3(acc.currentKernel + r.currentKernel),
+      currentKernel: roundKernel(acc.currentKernel + r.currentKernel),
       cumulativeRice: round3(acc.cumulativeRice + r.cumulativeRice),
       cumulativeWheat: round3(acc.cumulativeWheat + r.cumulativeWheat),
       cumulativeAtta: round3(acc.cumulativeAtta + r.cumulativeAtta),
-      cumulativeKernel: round3(acc.cumulativeKernel + r.cumulativeKernel),
+      cumulativeKernel: roundKernel(acc.cumulativeKernel + r.cumulativeKernel),
     }),
     {
       previousRice: 0,
@@ -4193,33 +4225,40 @@ export function buildAllocationSummaryReport(
 
   const rows: AllocationSummaryRow[] = targetCats.map((meta) => {
     const minItems = db.ministryAllocations.filter((m) => m.category === meta.category);
-    const ministryQty = round3(
-      minItems.reduce((s, m) => s + (Number(m.allocationQty) || 0), 0)
+    const hasKernel =
+      meta.category === 'কার্নেল' || minItems.some((m) => m.grain === 'কার্নেল');
+    const qtyGrain = hasKernel ? 'কার্নেল' : undefined;
+    const ministryQty = roundByGrain(
+      minItems.reduce((s, m) => s + (Number(m.allocationQty) || 0), 0),
+      qtyGrain
     );
     const dcRaw = db.dcAllocations
       .filter((d) => d.category === meta.category)
       .reduce((s, d) => s + (Number(d.allocationQty) || 0), 0);
-    const dcQty = meta.requiresDC ? round3(dcRaw) : null;
-    const subQty = round3(
+    const dcQty = meta.requiresDC ? roundByGrain(dcRaw, qtyGrain) : null;
+    const subQty = roundByGrain(
       db.dealerSuballocations
         .filter((s) => s.category === meta.category)
         .reduce((acc, s) => acc + (Number(s.allocationQty) || 0), 0) +
         db.unoSuballocations
           .filter((u) => u.category === meta.category)
-          .reduce((acc, u) => acc + (Number(u.allocationQty) || 0), 0)
+          .reduce((acc, u) => acc + (Number(u.allocationQty) || 0), 0),
+      qtyGrain
     );
-    const projectQty = round3(
+    const projectQty = roundByGrain(
       db.projects
         .filter((p) => p.category === meta.category)
-        .reduce((acc, p) => acc + (Number(p.allocationQty) || 0), 0)
+        .reduce((acc, p) => acc + (Number(p.allocationQty) || 0), 0),
+      qtyGrain
     );
-    const doQty = round3(
+    const doQty = roundByGrain(
       db.doIssues
         .filter((d) => d.category === meta.category)
-        .reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0)
+        .reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0),
+      qtyGrain
     );
     const baseAlloc = Math.max(ministryQty, dcQty ?? 0, subQty, projectQty);
-    const unissuedQty = Math.max(0, round3(baseAlloc - doQty));
+    const unissuedQty = Math.max(0, roundByGrain(baseAlloc - doQty, qtyGrain));
     const distinctGrains = Array.from(new Set(minItems.map((m) => m.grain).filter(Boolean)));
     const grain =
       distinctGrains.length > 0 ? distinctGrains.join(', ') : meta.defaultGrain || 'চাল';
@@ -4544,7 +4583,7 @@ export function buildFoodAllocOrderMemos(db: AllocationDatabase, month0: number,
       grain,
     };
     cur.count += 1;
-    cur.totalQty = round3(cur.totalQty + s.allocationQty);
+    cur.totalQty = roundByGrain(cur.totalQty + s.allocationQty, grain);
     byMemo.set(s.unoMemo, cur);
   }
   return Array.from(byMemo.values()).sort((a, b) => {
@@ -4577,7 +4616,7 @@ export function buildFoodKernelMemos(db: AllocationDatabase, month0: number, yea
       sameMonth,
     };
     cur.count += 1;
-    cur.totalQty = round3(cur.totalQty + s.allocationQty);
+    cur.totalQty = roundKernel(cur.totalQty + s.allocationQty);
     if (sameMonth) cur.sameMonth = true;
     byMemo.set(key, cur);
   }
@@ -4691,7 +4730,7 @@ export function buildFoodAllocOrderRows(
     let kernelQty = 0;
 
     if (isBaseKernel) {
-      kernelQty = round3(s.allocationQty);
+      kernelQty = roundKernel(s.allocationQty);
     } else if (includeKernel) {
       if (kernelMemoNorm) {
         const kMatch = kernelSubs.find(
@@ -4702,13 +4741,16 @@ export function buildFoodAllocOrderRows(
               namesFuzzyMatch(k.salesCenter, salesCenter) &&
               unionsLikelyMatch(k.unionName, union))
         );
-        kernelQty = kMatch ? round3(kMatch.allocationQty) : 0;
+        kernelQty = kMatch ? roundKernel(kMatch.allocationQty) : 0;
       } else if (kernelPercent > 0) {
-        kernelQty = round3(qtyWithoutKernel * (kernelPercent / 100));
+        kernelQty = roundKernel(qtyWithoutKernel * (kernelPercent / 100));
       }
     }
 
-    const qtyWithKernel = round3(qtyWithoutKernel + kernelQty);
+    const qtyWithKernel =
+      kernelQty > 0 || isBaseKernel
+        ? roundKernel(qtyWithoutKernel + kernelQty)
+        : round3(qtyWithoutKernel);
     const amount = isBaseKernel
       ? 0
       : round2(s.totalAmount > 0 ? s.totalAmount : qtyWithoutKernel * effUnitPrice);
@@ -5081,15 +5123,26 @@ export function getPendingDORecipients(db: AllocationDatabase) {
     remaining: number;
   }> = [];
 
+  const kernelSourceKeySet = new Set<string>();
+  for (const m of db.ministryAllocations) {
+    if (m.category === 'কার্নেল' || m.grain === 'কার্নেল') {
+      kernelSourceKeySet.add(`${m.category}::${normMemoNo(m.memoNo)}`);
+    }
+  }
+  const isKernelSub = (cat: AllocationCategory, sourceMemo?: string): boolean =>
+    cat === 'কার্নেল' || kernelSourceKeySet.has(`${cat}::${normMemoNo(sourceMemo || '')}`);
+
   for (const s of db.dealerSuballocations) {
     const remaining = remainingBySubKey.get(`ds:${s.id}`) ?? s.allocationQty;
-    if (remaining > 0.0005) {
-      const catMeta = CATEGORY_BY_NAME[s.category];
-      const dcRec = catMeta?.requiresDC
-        ? db.dcAllocations.find(
-            (d) => d.category === s.category && memosLikelyMatch(d.dcMemo, s.sourceMemo)
-          )
-        : undefined;
+    const catMeta = CATEGORY_BY_NAME[s.category];
+    const dcRec = catMeta?.requiresDC
+      ? db.dcAllocations.find(
+          (d) => d.category === s.category && memosLikelyMatch(d.dcMemo, s.sourceMemo)
+        )
+      : undefined;
+    const minMemoResolved = dcRec ? dcRec.ministryMemo : s.sourceMemo;
+    const eps = qtyToleranceByGrain(isKernelSub(s.category, minMemoResolved) ? 'কার্নেল' : undefined);
+    if (remaining > eps) {
       out.push({
         key: `ds-${s.id}-${out.length}`,
         subId: s.id,
@@ -5097,7 +5150,7 @@ export function getPendingDORecipients(db: AllocationDatabase) {
         unionName: s.unionName,
         recipientName: s.dealerName,
         salesCenter: s.salesCenter,
-        ministryMemo: dcRec ? dcRec.ministryMemo : s.sourceMemo,
+        ministryMemo: minMemoResolved,
         dcMemo: dcRec ? dcRec.dcMemo : '',
         unoMemo: s.unoMemo,
         unoDate: s.unoDate,
@@ -5110,7 +5163,8 @@ export function getPendingDORecipients(db: AllocationDatabase) {
 
   for (const u of db.unoSuballocations) {
     const remaining = remainingBySubKey.get(`uno:${u.id}`) ?? u.allocationQty;
-    if (remaining > 0.0005) {
+    const eps = qtyToleranceByGrain(isKernelSub(u.category, u.ministryMemo) ? 'কার্নেল' : undefined);
+    if (remaining > eps) {
       out.push({
         key: `uno-${u.id}-${out.length}`,
         subId: u.id,

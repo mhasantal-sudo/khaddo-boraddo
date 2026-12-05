@@ -63,6 +63,7 @@ import {
   type ClientOcrResult,
 } from '../shared/aiClient';
 import type { ActionResult } from '../store/useAllocationStore';
+import { InAppCameraModal } from './InAppCameraModal';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 
 export type AiStudioTabKey = 'writer' | 'templates' | 'ocr';
@@ -232,6 +233,9 @@ export const AiLetterAndOcrView: React.FC<AiLetterAndOcrViewProps> = ({
     depositedAmount: '',
     note: '',
   });
+  const [inAppCamOpen, setInAppCamOpen] = useState(false);
+  const ocrFileInputRef = useRef<HTMLInputElement | null>(null);
+  const ocrNativeCamInputRef = useRef<HTMLInputElement | null>(null);
 
   const showStatus = (ok: boolean, text: string) => {
     setStatusBanner({ ok, text });
@@ -2029,6 +2033,7 @@ export const AiLetterAndOcrView: React.FC<AiLetterAndOcrViewProps> = ({
                     <Upload className="h-3.5 w-3.5" />
                     <span>গ্যালারি / ফাইল</span>
                     <input
+                      ref={ocrFileInputRef}
                       type="file"
                       accept="image/*,application/pdf"
                       multiple
@@ -2039,20 +2044,25 @@ export const AiLetterAndOcrView: React.FC<AiLetterAndOcrViewProps> = ({
                       }}
                     />
                   </label>
-                  <label className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 px-3 py-2 text-xs font-bold text-[#E2136E] cursor-pointer">
+                  <button
+                    type="button"
+                    onClick={() => setInAppCamOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 px-3 py-2 text-xs font-bold text-[#E2136E] cursor-pointer"
+                  >
                     <Camera className="h-3.5 w-3.5" />
                     <span>ক্যামেরা দিয়ে তুলুন</span>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      capture="environment"
-                      className="hidden"
-                      onChange={(e) => {
-                        if (e.target.files) void handleFilesSelected(e.target.files);
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
+                  </button>
+                  <input
+                    ref={ocrNativeCamInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files) void handleFilesSelected(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
                 </div>
               </div>
 
@@ -2413,6 +2423,18 @@ export const AiLetterAndOcrView: React.FC<AiLetterAndOcrViewProps> = ({
           </div>
         </div>
       )}
+      <InAppCameraModal
+        open={inAppCamOpen}
+        title="OCR ডকুমেন্ট ক্যামেরা"
+        subtitle="চালান, চিঠি বা রেজিস্টার পাতার ছবি তুলুন"
+        maxPages={6}
+        onClose={() => setInAppCamOpen(false)}
+        onConfirmFiles={(files) => {
+          void handleFilesSelected(files);
+        }}
+        onFallbackNativeCamera={() => ocrNativeCamInputRef.current?.click()}
+        onFallbackGallery={() => ocrFileInputRef.current?.click()}
+      />
     </div>
   );
 };
