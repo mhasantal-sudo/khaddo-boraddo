@@ -64,11 +64,16 @@ import {
   hasOpenExternalBrowserBridge,
   isAndroidWebViewOrigin,
   isInEmbeddedIframe,
+  normalizeAiServerOverrideUrl,
   openExternalBrowserIfAndroid,
 } from '../shared/googleAuth';
 import { ALLOC_SHEET_TABS, buildMainAppsScriptCode } from '../shared/allocSheetsSync';
 import { triggerBlobDownload } from '../shared/downloadUtils';
-import { callAndroidNativeHttp, hasAndroidNativeHttpBridge } from '../shared/gasBridge';
+import {
+  callAndroidNativeHttp,
+  getAndroidNativeBridgeVersion,
+  hasAndroidNativeHttpBridge,
+} from '../shared/gasBridge';
 import { extractSpreadsheetId } from '../shared/googleSheetsSync';
 import {
   BENGALI_MONTHS,
@@ -554,7 +559,14 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
   const [apkServerUrlInput, setApkServerUrlInput] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
     try {
-      return window.localStorage.getItem('khaddo_ai_server_url') || '';
+      const raw = window.localStorage.getItem('khaddo_ai_server_url') || '';
+      if (!raw.trim()) return '';
+      const norm = normalizeAiServerOverrideUrl(raw);
+      if (norm.normalizedFromAiStudio) {
+        window.localStorage.removeItem('khaddo_ai_server_url');
+        return '';
+      }
+      return norm.valid ? norm.url : '';
     } catch {
       return '';
     }
@@ -4653,13 +4665,28 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
           )}
 
           <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-3.5 space-y-2.5">
-            <div>
-              <div className="font-extrabold text-emerald-950 text-xs sm:text-sm">
-                APK থেকে AI স্ক্যান ও এন্ট্রি-ইউজার সার্ভার সংযোগ
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="font-extrabold text-emerald-950 text-xs sm:text-sm">
+                  APK থেকে AI স্ক্যান ও এন্ট্রি-ইউজার সার্ভার সংযোগ
+                </div>
+                <p className="text-[11px] text-slate-700 mt-0.5 leading-relaxed">
+                  মূল অ্যাপে <strong>Share App («Anyone with link»)</strong> চালু থাকলে নিচের ঘর <strong>খালি রাখলেই</strong> ডিফল্ট পাবলিক সার্ভার ({LIVE_PWA_APP_URL}) স্বয়ংক্রিয়ভাবে ব্যবহৃত হবে। (এখানে <code className="font-mono">aistudio.google.com/apps/...</code> পেস্ট করলেও স্বয়ংক্রিয়ভাবে সঠিক সার্ভার লিংকে রূপান্তর হবে।)
+                </p>
               </div>
-              <p className="text-[11px] text-slate-700 mt-0.5 leading-relaxed">
-                Android APK-তে ক্যামেরা, ছবি ও PDF স্ক্যান চালু রাখতে মূল অ্যাপের <strong>Share App («Anyone with link»)</strong> চালু রাখুন অথবা নিচে আপনার পাবলিক/ডেপ্লয়েড সার্ভার URL সেভ করে সংযোগ পরীক্ষা করুন।
-              </p>
+              {isAndroidWebViewOrigin() && (
+                <span
+                  className={`rounded-lg border px-2 py-1 text-[10.5px] font-extrabold shrink-0 ${
+                    getAndroidNativeBridgeVersion() >= 2
+                      ? 'border-emerald-300 bg-white text-emerald-900'
+                      : 'border-amber-300 bg-amber-50 text-amber-900'
+                  }`}
+                >
+                  {getAndroidNativeBridgeVersion() >= 2
+                    ? `APK ব্রিজ: v${getAndroidNativeBridgeVersion()} (হালনাগাদ)`
+                    : 'APK ব্রিজ: v1 (নতুন APK ইনস্টল প্রয়োজন)'}
+                </span>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <input
@@ -4672,22 +4699,27 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  const cleaned = apkServerUrlInput.trim().replace(/\/+$/, '');
+                  const norm = normalizeAiServerOverrideUrl(apkServerUrlInput);
                   try {
-                    if (!cleaned) {
-                      window.localStorage.removeItem('khaddo_ai_server_url');
-                      setApkServerTestMsg({
-                        ok: true,
-                        text: 'ডিফল্ট Shared App সার্ভার পুনর্বহাল হয়েছে।',
-                      });
-                    } else if (!/^https:\/\/[a-z0-9.-]+/i.test(cleaned)) {
+                    if (!norm.valid) {
                       setApkServerTestMsg({
                         ok: false,
                         text: 'অবৈধ URL — অবশ্যই https:// দিয়ে শুরু হতে হবে।',
                       });
                       return;
+                    }
+                    if (!norm.url || norm.normalizedFromAiStudio) {
+                      window.localStorage.removeItem('khaddo_ai_server_url');
+                      setApkServerUrlInput('');
+                      setApkServerTestMsg({
+                        ok: true,
+                        text: norm.normalizedFromAiStudio
+                          ? 'AI Studio ওয়েব লিংকটির বদলে সঠিক পাবলিক সার্ভার (ডিফল্ট) স্বয়ংক্রিয়ভাবে সেট করা হয়েছে।'
+                          : 'ডিফল্ট Shared App সার্ভার পুনর্বহাল হয়েছে।',
+                      });
                     } else {
-                      window.localStorage.setItem('khaddo_ai_server_url', cleaned);
+                      window.localStorage.setItem('khaddo_ai_server_url', norm.url);
+                      setApkServerUrlInput(norm.url);
                       setApkServerTestMsg({
                         ok: true,
                         text: 'APK সার্ভার লিংক সংরক্ষণ করা হয়েছে।',
@@ -4703,13 +4735,40 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => {
+                  try {
+                    window.localStorage.removeItem('khaddo_ai_server_url');
+                  } catch {
+                    // ignore
+                  }
+                  setApkServerUrlInput('');
+                  setApkServerTestMsg({
+                    ok: true,
+                    text: 'ডিফল্ট পাবলিক সার্ভার রিসেট হয়েছে। এখন সংযোগ পরীক্ষা করুন।',
+                  });
+                }}
+                className="min-h-[38px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 cursor-pointer"
+              >
+                ডিফল্ট
+              </button>
+              <button
+                type="button"
                 disabled={apkServerTestBusy}
                 onClick={() => {
                   void (async () => {
                     setApkServerTestBusy(true);
                     setApkServerTestMsg(null);
+                    const norm = normalizeAiServerOverrideUrl(apkServerUrlInput);
+                    if (norm.normalizedFromAiStudio) {
+                      try {
+                        window.localStorage.removeItem('khaddo_ai_server_url');
+                      } catch {
+                        // ignore
+                      }
+                      setApkServerUrlInput('');
+                    }
                     const base =
-                      apkServerUrlInput.trim().replace(/\/+$/, '') ||
+                      (norm.valid && norm.url ? norm.url : '') ||
                       getApiBaseOrigin() ||
                       LIVE_PWA_APP_URL;
                     const probeUrl = `${base}/api/collab/status`;
@@ -4717,6 +4776,9 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                       let status = 0;
                       let text = '';
                       let nativeErr = '';
+                      const bridgeVer = isAndroidWebViewOrigin()
+                        ? getAndroidNativeBridgeVersion()
+                        : 0;
                       if (isAndroidWebViewOrigin() && hasAndroidNativeHttpBridge()) {
                         const nr = await callAndroidNativeHttp('GET', probeUrl);
                         status = nr.status;
@@ -4734,7 +4796,10 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                       if (text.trim().startsWith('<')) {
                         setApkServerTestMsg({
                           ok: false,
-                          text: 'সার্ভার থেকে Sign-in/Cookie-check পেজ এসেছে — AI Studio Share App ("Anyone with link") চালু রাখুন এবং পুরনো APK হলে নতুন আপডেটেড APK ইনস্টল করুন।',
+                          text:
+                            bridgeVer > 0 && bridgeVer < 2
+                              ? 'আপনার ফোনে পুরনো APK (Bridge v1) ইনস্টল আছে। AI Studio প্রিভিউ অ্যাপ থেকে GitHub-এ কোড পুশ করে নতুন APK (v2) ইনস্টল করুন।'
+                              : 'সার্ভার থেকে Sign-in/Cookie-check পেজ এসেছে — AI Studio Share App ("Anyone with link") চালু রাখুন।',
                         });
                       } else if (status >= 200 && status < 300) {
                         const parsed = JSON.parse(text) as { ok?: boolean };
@@ -4743,6 +4808,11 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                             ? { ok: true, text: 'সার্ভার সংযোগ সফল! এই APK থেকে AI স্ক্যান ও লগইন সচল আছে।' }
                             : { ok: false, text: 'সার্ভার সাড়া দিয়েছে কিন্তু API সক্রিয় নয়।' }
                         );
+                      } else if (status === 401 && bridgeVer > 0 && bridgeVer < 2) {
+                        setApkServerTestMsg({
+                          ok: false,
+                          text: 'ফোনের APK-টি পুরনো ভার্সনের (Bridge v1)। AI Studio-তে মূল অ্যাপের সেটিংস > সোর্স কোড ও APK থেকে GitHub-এ কোড পুশ করে নতুন APK (v2) ইনস্টল করুন।',
+                        });
                       } else {
                         let parsedError = '';
                         try {

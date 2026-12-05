@@ -104,6 +104,7 @@ interface AndroidBridgeWindow {
   AndroidBlobBridge?: {
     saveBase64File?: (base64Data: string, fileName: string, mimeType: string) => void;
     printCurrentPage?: () => void;
+    getBridgeVersion?: () => number;
     httpRequest?: (requestId: string, method: string, url: string, body: string) => void;
     httpRequestWithHeaders?: (
       requestId: string,
@@ -128,6 +129,21 @@ export function hasAndroidNativeHttpBridge(): boolean {
       (typeof bridge.httpRequestWithHeaders === 'function' ||
         typeof bridge.httpRequest === 'function')
   );
+}
+
+export function getAndroidNativeBridgeVersion(): number {
+  if (typeof window === 'undefined') return 0;
+  const w = window as unknown as AndroidBridgeWindow;
+  const fn = w.AndroidBlobBridge?.getBridgeVersion;
+  if (typeof fn === 'function') {
+    try {
+      const v = Number(fn.call(w.AndroidBlobBridge));
+      return Number.isFinite(v) ? v : 1;
+    } catch {
+      return 1;
+    }
+  }
+  return hasAndroidNativeHttpBridge() ? 1 : 0;
 }
 
 export function callAndroidNativeHttp(

@@ -24,8 +24,8 @@ export const DEFAULT_ANDROID_CONFIG: AndroidAppConfig = {
   appName: 'খাদ্যশস্য বরাদ্দ ও বিতরণ',
   shortName: 'খাদ্যবরাদ্দ',
   packageName: 'com.foodalloc.upazila',
-  versionName: '1.0.0',
-  versionCode: 1,
+  versionName: '1.0.2',
+  versionCode: 2,
   targetUrl: DEFAULT_TARGET_URL,
   primaryColor: '#0d6e4e',
   secondaryColor: '#065f46',
@@ -1174,6 +1174,11 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, "প্রিন্ট শুরু করা যায়নি: \${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun getBridgeVersion(): Int {
+            return 2
         }
 
         @JavascriptInterface

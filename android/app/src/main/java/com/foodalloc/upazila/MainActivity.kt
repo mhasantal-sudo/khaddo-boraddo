@@ -684,6 +684,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getBridgeVersion(): Int {
+            return 2
+        }
+
+        @JavascriptInterface
         fun httpRequest(requestId: String, method: String, urlStr: String, body: String) {
             httpRequestWithHeaders(requestId, method, urlStr, body, "{}")
         }

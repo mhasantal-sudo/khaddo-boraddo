@@ -1,7 +1,11 @@
 import React, { useState } from 'react';
 import { AlertTriangle, KeyRound, Loader2, LogIn, Mail, Settings2, X } from 'lucide-react';
 import { entryUserLogin } from '../shared/collabClient';
-import { LIVE_PWA_APP_URL, isAndroidWebViewOrigin } from '../shared/googleAuth';
+import {
+  LIVE_PWA_APP_URL,
+  isAndroidWebViewOrigin,
+  normalizeAiServerOverrideUrl,
+} from '../shared/googleAuth';
 import type { CollabAuthUser } from '../types/collab';
 
 interface EntryUserLoginModalProps {
@@ -23,7 +27,13 @@ export const EntryUserLoginModal: React.FC<EntryUserLoginModalProps> = ({
   const [serverUrl, setServerUrl] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
     try {
-      return window.localStorage.getItem('khaddo_ai_server_url') || '';
+      const raw = window.localStorage.getItem('khaddo_ai_server_url') || '';
+      const norm = normalizeAiServerOverrideUrl(raw);
+      if (norm.normalizedFromAiStudio) {
+        window.localStorage.removeItem('khaddo_ai_server_url');
+        return '';
+      }
+      return norm.valid ? norm.url : '';
     } catch {
       return '';
     }
@@ -143,16 +153,22 @@ export const EntryUserLoginModal: React.FC<EntryUserLoginModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        const clean = serverUrl.trim().replace(/\/+$/, '');
+                        const norm = normalizeAiServerOverrideUrl(serverUrl);
                         try {
-                          if (!clean) {
-                            window.localStorage.removeItem('khaddo_ai_server_url');
-                            setServerSavedNote('ডিফল্ট সার্ভার সেট হয়েছে।');
-                          } else if (/^https:\/\/[a-z0-9.-]+/i.test(clean)) {
-                            window.localStorage.setItem('khaddo_ai_server_url', clean);
-                            setServerSavedNote('সার্ভার লিংক সেভ হয়েছে।');
-                          } else {
+                          if (!norm.valid) {
                             setServerSavedNote('অবৈধ লিংক (https:// দিন)।');
+                          } else if (!norm.url || norm.normalizedFromAiStudio) {
+                            window.localStorage.removeItem('khaddo_ai_server_url');
+                            setServerUrl('');
+                            setServerSavedNote(
+                              norm.normalizedFromAiStudio
+                                ? 'সঠিক ডিফল্ট পাবলিক সার্ভার সেট হয়েছে।'
+                                : 'ডিফল্ট সার্ভার সেট হয়েছে।'
+                            );
+                          } else {
+                            window.localStorage.setItem('khaddo_ai_server_url', norm.url);
+                            setServerUrl(norm.url);
+                            setServerSavedNote('সার্ভার লিংক সেভ হয়েছে।');
                           }
                         } catch {
                           setServerSavedNote('সেভ করা যায়নি।');

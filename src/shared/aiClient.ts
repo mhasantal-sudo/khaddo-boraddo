@@ -1,5 +1,9 @@
 import { getApiBaseOrigin, isAndroidWebViewOrigin } from './googleAuth';
-import { callAndroidNativeHttp, hasAndroidNativeHttpBridge } from './gasBridge';
+import {
+  callAndroidNativeHttp,
+  getAndroidNativeBridgeVersion,
+  hasAndroidNativeHttpBridge,
+} from './gasBridge';
 import type { OfficerProfileSettings, SavedLetterTemplate } from '../types/allocation';
 import type { RbacBranch, UniversalSmartScanResult } from '../types/collab';
 
@@ -175,11 +179,15 @@ function parseAiJsonResponse<T>(
   transportError?: string
 ): T {
   const trimmed = (rawText || '').trim();
+  const isApk = isAndroidWebViewOrigin();
+  const bridgeVer = isApk ? getAndroidNativeBridgeVersion() : 0;
+
   if (trimmed.startsWith('<')) {
-    const isApk = isAndroidWebViewOrigin();
     throw new Error(
       isApk
-        ? 'APK থেকে AI সার্ভারের সাথে সংযোগ অনুমোদিত হয়নি (সাইন-ইন বা কুকি-চেক পেজ এসেছে)। মূল অ্যাপের Share App ("Anyone with link") চালু রাখুন এবং পুরনো APK হলে সেটিংস > সোর্স কোড ও APK থেকে নতুন আপডেটেড APK ইনস্টল করুন।'
+        ? bridgeVer > 0 && bridgeVer < 2
+          ? 'আপনার ফোনের APK-টি পুরনো ভার্সনের (Bridge v1)। অনুগ্রহ করে AI Studio প্রিভিউ অ্যাপের সেটিংস > সোর্স কোড ও APK থেকে GitHub-এ কোড পুশ করে নতুন APK (v2) ইনস্টল করুন।'
+          : 'APK থেকে AI সার্ভারের সাথে সংযোগ অনুমোদিত হয়নি (সাইন-ইন বা কুকি-চেক পেজ এসেছে)। মূল অ্যাপের Share App ("Anyone with link") চালু রাখুন এবং ডিফল্ট সার্ভার লিংক ব্যবহার করুন।'
         : 'AI সার্ভারের সাথে সংযোগ পাওয়া যায়নি (HTML/Sign-in পেজ এসেছে)। পেজটি রিলোড করে আবার চেষ্টা করুন।'
     );
   }
@@ -190,6 +198,11 @@ function parseAiJsonResponse<T>(
     } catch {
       data = null;
     }
+  }
+  if (isApk && status === 401 && bridgeVer > 0 && bridgeVer < 2) {
+    throw new Error(
+      'আপনার ফোনে পুরনো APK (Bridge v1) ইনস্টল আছে। মূল AI Studio অ্যাপের সেটিংস > সোর্স কোড ও APK থেকে GitHub-এ কোড পুশ করে নতুন APK (v2) ডাউনলোড ও ইনস্টল করুন।'
+    );
   }
   if (status < 200 || status >= 300 || !data?.ok || data.result === undefined) {
     throw new Error(

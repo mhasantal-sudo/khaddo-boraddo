@@ -23,6 +23,39 @@ export const LIVE_PWA_APP_URL =
 export const DEV_PWA_APP_URL =
   'https://ais-dev-b7q6p6ji3rthtro2omrjyj-222504639342.asia-northeast1.run.app';
 
+export function normalizeAiServerOverrideUrl(raw: string): {
+  url: string;
+  normalizedFromAiStudio: boolean;
+  valid: boolean;
+} {
+  const cleaned = (raw || '').trim().replace(/\/+$/, '');
+  if (!cleaned) {
+    return { url: '', normalizedFromAiStudio: false, valid: true };
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:') {
+      return { url: '', normalizedFromAiStudio: false, valid: false };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'aistudio.google.com' ||
+      host === 'makersuite.google.com' ||
+      host === 'accounts.google.com' ||
+      host.startsWith('ais-dev-b7q6p6ji3rthtro2omrjyj')
+    ) {
+      return { url: LIVE_PWA_APP_URL, normalizedFromAiStudio: true, valid: true };
+    }
+    return {
+      url: `${parsed.origin}${parsed.pathname === '/' ? '' : parsed.pathname}`.replace(/\/+$/, ''),
+      normalizedFromAiStudio: false,
+      valid: true,
+    };
+  } catch {
+    return { url: '', normalizedFromAiStudio: false, valid: false };
+  }
+}
+
 export function getApiBaseOrigin(): string {
   if (typeof window === 'undefined') return '';
   if (
@@ -30,9 +63,16 @@ export function getApiBaseOrigin(): string {
     window.location.protocol === 'file:'
   ) {
     try {
-      const override = (window.localStorage.getItem('khaddo_ai_server_url') || '').trim().replace(/\/+$/, '');
-      if (/^https:\/\/[a-z0-9.-]+/i.test(override)) {
-        return override;
+      const raw = window.localStorage.getItem('khaddo_ai_server_url') || '';
+      if (raw.trim()) {
+        const norm = normalizeAiServerOverrideUrl(raw);
+        if (norm.normalizedFromAiStudio) {
+          window.localStorage.removeItem('khaddo_ai_server_url');
+          return LIVE_PWA_APP_URL;
+        }
+        if (norm.valid && norm.url) {
+          return norm.url;
+        }
       }
     } catch {
       // ignore storage access issues
