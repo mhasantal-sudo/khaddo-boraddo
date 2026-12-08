@@ -622,7 +622,27 @@ export function parseAccountsFromRawTables(
           []
         );
         const items = Array.isArray(rawItems)
-          ? rawItems.map((it) => ({ desc: String(it.desc || ''), amt: k2(accNum(it.amt)) }))
+          ? rawItems.map((it) => {
+              const rawQty = Number((it as { qty?: unknown }).qty);
+              const qty = Number.isFinite(rawQty) && rawQty > 0 ? k2(rawQty) : undefined;
+              const unit = typeof (it as { unit?: unknown }).unit === 'string' ? String((it as { unit?: unknown }).unit).trim() : '';
+              const productName = typeof it.productName === 'string' ? it.productName.trim() : '';
+              const memoNo = typeof it.memoNo === 'string' ? it.memoNo.trim() : '';
+              const memoDate = it.memoDate ? normalizeAccountsDateStr(it.memoDate) : '';
+              const vendorName = typeof it.vendorName === 'string' ? it.vendorName.trim() : '';
+              const memoDesc = typeof it.memoDesc === 'string' ? it.memoDesc.trim() : '';
+              return {
+                desc: String(it.desc || ''),
+                amt: k2(accNum(it.amt)),
+                ...(qty !== undefined ? { qty } : {}),
+                ...(unit ? { unit } : {}),
+                ...(productName ? { productName } : {}),
+                ...(memoNo ? { memoNo } : {}),
+                ...(memoDate ? { memoDate } : {}),
+                ...(vendorName ? { vendorName } : {}),
+                ...(memoDesc ? { memoDesc } : {}),
+              };
+            })
           : [];
         const deds = Array.isArray(rawDeds)
           ? rawDeds.map((d) => ({

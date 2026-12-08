@@ -144,6 +144,13 @@ export interface AccountsBillOcrResult {
   items: Array<{
     desc: string;
     amt: number;
+    qty?: number;
+    unit?: string;
+    productName?: string;
+    memoNo?: string;
+    memoDateText?: string;
+    vendorName?: string;
+    memoDesc?: string;
   }>;
 }
 

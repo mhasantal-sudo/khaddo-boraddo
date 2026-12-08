@@ -48,6 +48,7 @@ function emitSourceSnapshotPlugin(): Plugin {
         'tsconfig.json',
         'vite.config.ts',
         'index.html',
+        'entry.html',
         'server.ts',
         'metadata.json',
         'firebase-applet-config.json',
@@ -133,7 +134,7 @@ export default defineConfig(() => {
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/entry/],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,ttf,woff,woff2}'],
           runtimeCaching: [
             {
@@ -172,6 +173,14 @@ export default defineConfig(() => {
         },
       }),
     ],
+    build: {
+      rollupOptions: {
+        input: {
+          main: path.resolve(import.meta.dirname, 'index.html'),
+          entry: path.resolve(import.meta.dirname, 'entry.html'),
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

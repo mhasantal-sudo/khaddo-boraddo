@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Unlock,
   UserCheck,
@@ -39,6 +40,7 @@ import {
 import { buildSharedMasterReferenceBundle } from '../store/useAllocationStore';
 import { LIVE_PWA_APP_URL } from '../shared/googleAuth';
 import { toBnDigits } from '../shared/bnUtils';
+import { EntryApkExportModal } from '../entry-app/EntryApkExportModal';
 
 interface AdminAccessPanelProps {
   db: AllocationDatabase;
@@ -63,6 +65,8 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
   const [newPasscodeInput, setNewPasscodeInput] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedEntryLink, setCopiedEntryLink] = useState(false);
+  const [showEntryApkModal, setShowEntryApkModal] = useState(false);
 
   // User Create / Edit Form
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
@@ -285,6 +289,11 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
       }
       setShowForm(false);
       setEditingUserId(null);
+      try {
+        await publishMasterRef(buildSharedMasterReferenceBundle(db));
+      } catch {
+        // non-fatal background master ref sync
+      }
       await refreshData();
     } catch (err) {
       setFeedback({
@@ -335,6 +344,7 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
     window.location.hostname !== 'appassets.androidplatform.net'
       ? window.location.origin
       : LIVE_PWA_APP_URL;
+  const shareEntryAppUrl = `${shareAppUrl.replace(/\/+$/, '')}/entry.html`;
 
   return (
     <div className="space-y-4">
@@ -464,18 +474,44 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(shareAppUrl);
-                setCopiedLink(true);
-                window.setTimeout(() => setCopiedLink(false), 2500);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 px-3 py-2 text-xs font-bold text-slate-700 cursor-pointer"
-            >
-              <Copy className="h-3.5 w-3.5" />
-              <span>{copiedLink ? 'লিংক কপি হয়েছে!' : 'অ্যাপ লিংক কপি (ইউজারদের জন্য)'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowEntryApkModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 px-3 py-2 text-xs font-extrabold text-white cursor-pointer"
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+                <span>এন্ট্রি অ্যাপ APK ও GitHub পুশ</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(shareEntryAppUrl);
+                  setCopiedEntryLink(true);
+                  window.setTimeout(() => setCopiedEntryLink(false), 2500);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white hover:bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 cursor-pointer"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>{copiedEntryLink ? 'এন্ট্রি লিংক কপি হয়েছে!' : 'এন্ট্রি অ্যাপ লিংক (/entry.html)'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(shareAppUrl);
+                  setCopiedLink(true);
+                  window.setTimeout(() => setCopiedLink(false), 2500);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 px-3 py-2 text-xs font-bold text-slate-700 cursor-pointer"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>{copiedLink ? 'মূল লিংক কপি!' : 'মূল অ্যাপ লিংক'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-[11px] text-emerald-950 leading-relaxed">
+            <strong>স্বয়ংক্রিয় অ্যাক্সেস সিঙ্ক:</strong> মূল অ্যাপের (এমনকি ফোনে আগে থেকে ইনস্টল করা মূল APK থেকেও) অ্যাডমিন প্যানেল থেকে এন্ট্রি ইউজারের শাখা, কাজের ধাপ বা খাত পরিবর্তন করলে তা সাথে সাথে স্বতন্ত্র এন্ট্রি অ্যাপে (<code className="font-mono font-bold">com.foodalloc.entry</code>) অটোমেটিক্যালি কার্যকর ও প্রদর্শিত হবে।
           </div>
 
           {/* Create / Edit Entry User Form */}
@@ -771,6 +807,10 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
           )}
         </div>
       )}
+      <EntryApkExportModal
+        open={showEntryApkModal}
+        onClose={() => setShowEntryApkModal(false)}
+      />
     </div>
   );
 };

@@ -70,6 +70,19 @@ interface AccountsTr21BillViewProps {
   onNotify?: (ok: boolean, text: string) => void;
 }
 
+interface EditableBillItemState {
+  desc: string;
+  amt: string;
+  qty: string;
+  unit: string;
+  productName: string;
+  memoNo: string;
+  memoDate: string;
+  vendorName: string;
+  memoDesc: string;
+  groupTag?: string;
+}
+
 interface EditableBillState {
   id?: string;
   fy: string;
@@ -89,13 +102,160 @@ interface EditableBillState {
   reduce: string;
   reduceRef: string;
   purta: string;
-  items: Array<{ desc: string; amt: string }>;
+  items: EditableBillItemState[];
   deds: Array<{ code: string; name: string; amt: string; manual: boolean }>;
   withdrawn?: boolean;
   withdrawDate?: string;
   withdrawMonth?: string;
   stampDeduction?: number;
   createdAt?: string;
+}
+
+function mergeUniqueCommaTokens(existing: string, additions: Array<string | undefined>): string {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushTokens = (raw: string) => {
+    for (const tok of String(raw || '')
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)) {
+      const k = bnToEnDigits(tok).toLowerCase().replace(/\s+/g, ' ');
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(tok);
+      }
+    }
+  };
+  pushTokens(existing);
+  for (const a of additions) {
+    if (a) pushTokens(a);
+  }
+  return out.join(', ');
+}
+
+function makeBlankEditableItem(overrides?: Partial<EditableBillItemState>): EditableBillItemState {
+  return {
+    desc: '',
+    amt: '',
+    qty: '',
+    unit: '',
+    productName: '',
+    memoNo: '',
+    memoDate: '',
+    vendorName: '',
+    memoDesc: '',
+    ...overrides,
+  };
+}
+
+function buildMemoHeaderLine(params: {
+  vendorName?: string;
+  sectorTitle?: string;
+  memoNo?: string;
+  memoDate?: string;
+}): string {
+  const vendor = String(params.vendorName || '').trim();
+  const sector = String(params.sectorTitle || '').trim() || 'দাপ্তরিক মালামাল';
+  const memoNo = String(params.memoNo || '').trim();
+  const memoDate = params.memoDate ? normalizeAccountsDateStr(params.memoDate) : '';
+  const refParts: string[] = [];
+  if (memoNo) refParts.push(`মেমো নং- ${toBnDigits(memoNo)}`);
+  if (memoDate) refParts.push(`তাং- ${toBnDigits(memoDate)}`);
+  const refSuffix = refParts.length > 0 ? ` (${refParts.join(', ')})` : '';
+  if (vendor) {
+    return `অত্র কার্যালয়ের দাপ্তরিক কাজের জন্য ${vendor} হতে ${sector} ক্রয় বাবদ${refSuffix}:`;
+  }
+  return `অত্র কার্যালয়ের দাপ্তরিক কাজের জন্য ${sector} ক্রয় বাবদ${refSuffix}:`;
+}
+
+function formatProductQtyCell(qtyStr: string, unitStr: string, productName: string): string {
+  const q = accNum(qtyStr);
+  const p = String(productName || '').trim();
+  const u = String(unitStr || '').trim() || (q > 0 ? 'টি' : '');
+  if (q > 0) {
+    const qFmt = toBnDigits(Number.isInteger(q) ? String(q) : String(Math.round(q * 100) / 100));
+    return [qFmt, u, p].filter(Boolean).join(' ');
+  }
+  return p ? `১ টি ${p}` : '—';
+}
+
+function buildProductRowFormalDesc(
+  it: EditableBillItemState,
+  sectorTitle: string
+): string {
+  const header =
+    it.memoDesc.trim() ||
+    buildMemoHeaderLine({
+      vendorName: it.vendorName,
+      sectorTitle,
+      memoNo: it.memoNo,
+      memoDate: it.memoDate,
+    });
+  const pName = it.productName.trim();
+  if (!pName) return it.desc.trim();
+  const qtyText = formatProductQtyCell(it.qty, it.unit, pName);
+  const amtNum = accNum(it.amt);
+  const amtText = amtNum > 0 ? ` (${formatInrPlainBn(amtNum)} টাকা)` : '';
+  return `${header.replace(/:$/, '')} — ${qtyText}${amtText}`;
+}
+
+interface MemoEditableGroup {
+  groupKey: string;
+  memoNo: string;
+  memoDate: string;
+  vendorName: string;
+  memoDesc: string;
+  entries: Array<{ index: number; item: EditableBillItemState }>;
+  totalAmt: number;
+}
+
+function groupEditableItemsByMemo(
+  items: EditableBillItemState[],
+  fallbackSectorTitle: string
+): MemoEditableGroup[] {
+  const groups: MemoEditableGroup[] = [];
+  const byKey = new Map<string, MemoEditableGroup>();
+
+  items.forEach((item, index) => {
+    const memoNorm = bnToEnDigits(item.memoNo || '').trim().toLowerCase();
+    const vendorNorm = String(item.vendorName || '').trim().toLowerCase();
+    const dateNorm = normalizeAccountsDateStr(item.memoDate || '');
+    const key =
+      memoNorm || vendorNorm || dateNorm
+        ? `m::${memoNorm}::${vendorNorm}::${dateNorm}`
+        : item.groupTag
+          ? `tag::${item.groupTag}`
+          : 'm::default';
+
+    let grp = byKey.get(key);
+    if (!grp) {
+      grp = {
+        groupKey: key,
+        memoNo: item.memoNo.trim(),
+        memoDate: dateNorm,
+        vendorName: item.vendorName.trim(),
+        memoDesc:
+          item.memoDesc.trim() ||
+          (item.productName.trim() || item.memoNo.trim() || item.vendorName.trim()
+            ? buildMemoHeaderLine({
+                vendorName: item.vendorName,
+                sectorTitle: fallbackSectorTitle,
+                memoNo: item.memoNo,
+                memoDate: dateNorm,
+              })
+            : ''),
+        entries: [],
+        totalAmt: 0,
+      };
+      byKey.set(key, grp);
+      groups.push(grp);
+    }
+    if (!grp.memoDesc && item.memoDesc.trim()) grp.memoDesc = item.memoDesc.trim();
+    grp.entries.push({ index, item });
+    grp.totalAmt += accNum(item.amt);
+  });
+
+  return groups;
 }
 
 function buildBlankBillState(
@@ -132,7 +292,7 @@ function buildBlankBillState(
     reduce: chain && chain.autoReduce > 0 ? formatEditableMoneyStr(chain.autoReduce) : '',
     reduceRef: chain?.autoReduceRef || '',
     purta: '',
-    items: [{ desc: '', amt: '' }],
+    items: [makeBlankEditableItem()],
     deds: DEFAULT_DEDUCTIONS.map(([code, name]) => ({
       code,
       name,
@@ -154,13 +314,23 @@ function toEditableBillState(b: AccountsBill): EditableBillState {
       manual: Boolean(existing?.manual),
     };
   });
-  const items =
+  const items: EditableBillItemState[] =
     (b.items || []).length > 0
-      ? b.items.map((it) => ({
-          desc: it.desc || '',
-          amt: accNum(it.amt) > 0 ? formatEditableMoneyStr(it.amt) : '',
-        }))
-      : [{ desc: '', amt: '' }];
+      ? b.items.map((it) => {
+          const q = accNum(it.qty);
+          return {
+            desc: it.desc || '',
+            amt: accNum(it.amt) > 0 ? formatEditableMoneyStr(it.amt) : '',
+            qty: q > 0 ? (Number.isInteger(q) ? String(q) : String(Math.round(q * 100) / 100)) : '',
+            unit: String(it.unit || ''),
+            productName: String(it.productName || ''),
+            memoNo: String(it.memoNo || ''),
+            memoDate: it.memoDate ? normalizeAccountsDateStr(it.memoDate) : '',
+            vendorName: String(it.vendorName || ''),
+            memoDesc: String(it.memoDesc || ''),
+          };
+        })
+      : [makeBlankEditableItem()];
 
   return {
     id: b.id,
@@ -245,7 +415,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
     Array<{ id: string; name: string; dataUrl: string; base64: string; mimeType: string }>
   >([]);
   const [billOcrPrecision, setBillOcrPrecision] = useState<'fast' | 'high'>('fast');
-  const [billOcrAppendMode, setBillOcrAppendMode] = useState(false);
+  const [billOcrAppendMode, setBillOcrAppendMode] = useState(true);
   const [billOcrAutoScan, setBillOcrAutoScan] = useState(true);
   const [billOcrPreparing, setBillOcrPreparing] = useState(false);
   const [billOcrRunning, setBillOcrRunning] = useState(false);
@@ -298,13 +468,15 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
   };
 
   const executeBillVoucherOcr = async (
-    pagesToScan: Array<{ id: string; name: string; dataUrl: string; base64: string; mimeType: string }>
+    pagesToScan: Array<{ id: string; name: string; dataUrl: string; base64: string; mimeType: string }>,
+    appendOverride?: boolean
   ) => {
     if (!editing) return;
     if (pagesToScan.length === 0) {
       setBillOcrError('স্ক্যান করার জন্য বিল বা ভাউচারের অন্তত একটি ছবি বা PDF যুক্ত করুন।');
       return;
     }
+    const shouldAppend = appendOverride ?? billOcrAppendMode;
     setBillOcrOpen(true);
     setBillOcrError(null);
     setBillOcrSummary(null);
@@ -321,25 +493,88 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
       });
 
       const parsedItems = (res.items || [])
-        .map((it) => ({
-          desc: (it.desc || '').trim(),
-          amtNum: Math.round((Number(it.amt) || 0) * 100) / 100,
-        }))
-        .filter((it) => it.desc || it.amtNum > 0);
+        .map((it) => {
+          const rawQty = Number(it.qty);
+          const q = Number.isFinite(rawQty) && rawQty > 0 ? Math.round(rawQty * 100) / 100 : 0;
+          const itemMemoNo = String(it.memoNo || res.voucherNo || '').trim();
+          const itemMemoDateRaw = String(it.memoDateText || res.voucherDateText || '').trim();
+          const itemMemoDate = itemMemoDateRaw ? normalizeAccountsDateStr(itemMemoDateRaw) : '';
+          const itemVendorName = String(it.vendorName || res.payeeName || '').trim();
+          const itemProductName = String(it.productName || '').trim();
+          const itemMemoDesc =
+            String(it.memoDesc || '').trim() ||
+            buildMemoHeaderLine({
+              vendorName: itemVendorName,
+              sectorTitle: currentSectorName || editing.title || res.billSubjectSummary,
+              memoNo: itemMemoNo,
+              memoDate: itemMemoDate,
+            });
+          const baseDesc = String(it.desc || '').trim();
+          const resolvedUnit =
+            typeof it.unit === 'string' && it.unit.trim()
+              ? it.unit.trim()
+              : q > 0 || itemProductName
+                ? 'টি'
+                : '';
+          return {
+            desc: baseDesc,
+            amtNum: Math.round((Number(it.amt) || 0) * 100) / 100,
+            qtyStr: q > 0 ? String(q) : itemProductName ? '1' : '',
+            unit: resolvedUnit,
+            productName: itemProductName,
+            memoNo: itemMemoNo,
+            memoDate: itemMemoDate,
+            vendorName: itemVendorName,
+            memoDesc: itemMemoDesc,
+          };
+        })
+        .filter((it) => it.desc || it.productName || it.amtNum > 0);
 
       const fallbackAmt = Math.round((Number(res.totalBillAmount) || 0) * 100) / 100;
-      const finalItems =
+      const fallbackMemoNo = res.voucherNo?.trim() || '';
+      const fallbackMemoDate = res.voucherDateText?.trim()
+        ? normalizeAccountsDateStr(res.voucherDateText.trim())
+        : '';
+      const fallbackVendor = res.payeeName?.trim() || '';
+      const finalItems: EditableBillItemState[] =
         parsedItems.length > 0
-          ? parsedItems.map((it) => ({
-              desc: it.desc || res.billSubjectSummary || `${currentSectorName} বিল বাবদ`,
-              amt: it.amtNum > 0 ? String(it.amtNum) : '',
-            }))
+          ? parsedItems.map((it) => {
+              const row: EditableBillItemState = {
+                desc: it.desc,
+                amt: it.amtNum > 0 ? String(it.amtNum) : '',
+                qty: it.qtyStr,
+                unit: it.unit,
+                productName: it.productName,
+                memoNo: it.memoNo,
+                memoDate: it.memoDate,
+                vendorName: it.vendorName,
+                memoDesc: it.memoDesc,
+              };
+              if (!row.desc && row.productName) {
+                row.desc = buildProductRowFormalDesc(row, currentSectorName || editing.title);
+              } else if (!row.desc) {
+                row.desc = res.billSubjectSummary || `${currentSectorName} বিল বাবদ`;
+              }
+              return row;
+            })
           : fallbackAmt > 0
             ? [
-                {
+                makeBlankEditableItem({
                   desc: res.billSubjectSummary || `${currentSectorName} বিল বাবদ`,
                   amt: String(fallbackAmt),
-                },
+                  qty: '1',
+                  unit: 'টি',
+                  productName: res.billSubjectSummary || currentSectorName || 'দাপ্তরিক পণ্য',
+                  memoNo: fallbackMemoNo,
+                  memoDate: fallbackMemoDate,
+                  vendorName: fallbackVendor,
+                  memoDesc: buildMemoHeaderLine({
+                    vendorName: fallbackVendor,
+                    sectorTitle: currentSectorName,
+                    memoNo: fallbackMemoNo,
+                    memoDate: fallbackMemoDate,
+                  }),
+                }),
               ]
             : [];
 
@@ -351,14 +586,28 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
         return;
       }
 
+      const scannedItemMemos = finalItems.map((it) => it.memoNo).filter(Boolean);
+      const scannedItemVendors = finalItems.map((it) => it.vendorName).filter(Boolean);
+
       setEditing((prev) => {
         if (!prev) return prev;
         const existingMeaningfulItems = prev.items.filter(
-          (it) => it.desc.trim().length > 0 || accNum(it.amt) > 0
+          (it) => it.desc.trim().length > 0 || it.productName.trim().length > 0 || accNum(it.amt) > 0
         );
-        const mergedItems = billOcrAppendMode
-          ? [...existingMeaningfulItems, ...finalItems]
-          : finalItems;
+        const mergedItems =
+          shouldAppend && existingMeaningfulItems.length > 0
+            ? [...existingMeaningfulItems, ...finalItems]
+            : finalItems;
+
+        const mergedVoucher =
+          shouldAppend && existingMeaningfulItems.length > 0
+            ? mergeUniqueCommaTokens(prev.voucher, [res.voucherNo, ...scannedItemMemos])
+            : mergeUniqueCommaTokens('', [res.voucherNo, ...scannedItemMemos]) || prev.voucher;
+
+        const mergedPayee =
+          shouldAppend && existingMeaningfulItems.length > 0
+            ? mergeUniqueCommaTokens(prev.payee, [res.payeeName, ...scannedItemVendors])
+            : mergeUniqueCommaTokens('', [res.payeeName, ...scannedItemVendors]) || prev.payee;
 
         const nextDraft: EditableBillState = {
           ...prev,
@@ -367,24 +616,18 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
             sectorNameByCode.get(bnToEnDigits(prev.code).trim()) ||
             res.billSubjectSummary ||
             '',
-          voucher:
-            res.voucherNo?.trim() && (!prev.voucher.trim() || !billOcrAppendMode)
-              ? res.voucherNo.trim()
-              : prev.voucher,
+          voucher: mergedVoucher,
           voucherDate:
-            res.voucherDateText?.trim() && (!prev.voucherDate.trim() || !billOcrAppendMode)
+            res.voucherDateText?.trim() && (!prev.voucherDate.trim() || !shouldAppend)
               ? normalizeAccountsDateStr(res.voucherDateText.trim())
               : prev.voucherDate,
-          payee:
-            res.payeeName?.trim() && (!prev.payee.trim() || !billOcrAppendMode)
-              ? res.payeeName.trim()
-              : prev.payee,
+          payee: mergedPayee,
           tin:
-            res.tin?.trim() && (!prev.tin.trim() || !billOcrAppendMode)
+            res.tin?.trim() && (!prev.tin.trim() || !shouldAppend)
               ? res.tin.trim()
               : prev.tin,
           bin:
-            res.bin?.trim() && (!prev.bin.trim() || !billOcrAppendMode)
+            res.bin?.trim() && (!prev.bin.trim() || !shouldAppend)
               ? res.bin.trim()
               : prev.bin,
           items: mergedItems,
@@ -394,19 +637,19 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
 
       const itemsSum = finalItems.reduce((s, it) => s + accNum(it.amt), 0);
       const displayTotal = itemsSum > 0 ? itemsSum : fallbackAmt;
+      const memoCount = new Set(finalItems.map((it) => it.memoNo || it.vendorName || 'memo')).size;
       const summaryParts = [
         `AI স্ক্যান সম্পন্ন!`,
-        res.billSubjectSummary ? `বিষয়: ${res.billSubjectSummary}` : '',
-        `বিলের পরিমাণ: ${formatInrZeroBn(displayTotal)}`,
-        res.voucherNo ? `ভাউচার/বিল নং: ${toBnDigits(res.voucherNo)}` : '',
-        res.payeeName ? `প্রাপক: ${res.payeeName}` : '',
-        res.vatAmount > 0 ? `পত্রে উল্লিখিত ভ্যাট: ${formatInrZeroBn(res.vatAmount)}` : '',
+        `${toBnDigits(memoCount)}টি মেমো ও ${toBnDigits(finalItems.length)}টি পণ্য সারি ক্রয় ফরমে যুক্ত হয়েছে`,
+        `মোট: ${formatInrZeroBn(displayTotal)}`,
+        res.voucherNo ? `মেমো নং: ${toBnDigits(res.voucherNo)}` : '',
+        res.payeeName ? `দোকান/প্রাপক: ${res.payeeName}` : '',
       ].filter(Boolean);
-      const summaryMsg = `${summaryParts.join(' · ')} — নিচে টি.আর. ফরম ২১ পূরণ করা হয়েছে।`;
+      const summaryMsg = `${summaryParts.join(' · ')} — নিচে যাচাই করে "সেভ করুন" চাপুন।`;
       setBillOcrSummary(summaryMsg);
       onNotify?.(
         true,
-        `AI স্ক্যান থেকে ${formatInrZeroBn(displayTotal)} টাকার বিল টি.আর. ফরমে বসানো হয়েছে।`
+        `${toBnDigits(finalItems.length)}টি পণ্যসহ (${formatInrZeroBn(displayTotal)}) ক্রয় ফরম ও টি.আর. ফরম-২১ পূরণ হয়েছে।`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'বিল বা ভাউচার স্ক্যান করা যায়নি।';
@@ -423,7 +666,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
     setBillOcrError(null);
     setBillOcrSummary(null);
     setBillOcrPreparing(true);
-    const files = Array.from(fileList).slice(0, 6);
+    const files = Array.from(fileList).slice(0, 12);
     try {
       const prepared = await Promise.all(
         files.map(async (f, idx) => {
@@ -442,11 +685,24 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
         setBillOcrError('আপলোড করা ফাইলটি পড়া যায়নি। অনুগ্রহ করে ছবি (JPG/PNG) বা PDF দিন।');
         return;
       }
-      const nextPages = [...billOcrPages, ...validPrepared].slice(0, 6);
+      const hasExistingItems = Boolean(
+        editing?.items.some(
+          (it) =>
+            it.desc.trim().length > 0 ||
+            it.productName.trim().length > 0 ||
+            accNum(it.amt) > 0
+        )
+      );
+      const nextPages =
+        billOcrAppendMode && hasExistingItems
+          ? [...billOcrPages, ...validPrepared].slice(0, 15)
+          : validPrepared.slice(0, 15);
       setBillOcrPages(nextPages);
       setBillOcrPreparing(false);
       if (billOcrAutoScan && !billOcrRunning) {
-        await executeBillVoucherOcr(nextPages);
+        // Scan ONLY newly added pages when appending to already-scanned memos so earlier memos never duplicate
+        const pagesForThisRun = billOcrAppendMode && hasExistingItems ? validPrepared : nextPages;
+        await executeBillVoucherOcr(pagesForThisRun, billOcrAppendMode && hasExistingItems);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ছবি লোড করা যায়নি।';
@@ -503,14 +759,94 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
     setEditing(applyTaxForState(nextState, false));
   };
 
-  const handleItemChange = (idx: number, field: 'desc' | 'amt', value: string) => {
+  const handleItemChange = (
+    idx: number,
+    field:
+      | 'desc'
+      | 'amt'
+      | 'qty'
+      | 'unit'
+      | 'productName'
+      | 'memoNo'
+      | 'memoDate'
+      | 'vendorName'
+      | 'memoDesc',
+    value: string
+  ) => {
     if (!editing) return;
-    const nextItems = editing.items.map((it, i) => (i === idx ? { ...it, [field]: value } : it));
+    const nextItems = editing.items.map((it, i) => {
+      if (i !== idx) return it;
+      const updated = { ...it, [field]: value };
+      if (
+        field !== 'desc' &&
+        updated.productName.trim().length > 0 &&
+        (!it.desc.trim() ||
+          it.desc === buildProductRowFormalDesc(it, editing.title))
+      ) {
+        updated.desc = buildProductRowFormalDesc(updated, editing.title);
+      }
+      return updated;
+    });
     let next = { ...editing, items: nextItems };
     if (field === 'amt') {
       next = applyTaxForState(next, false);
     }
     setEditing(next);
+  };
+
+  const handleMemoGroupFieldChange = (
+    indices: number[],
+    field: 'memoNo' | 'memoDate' | 'vendorName' | 'memoDesc',
+    value: string
+  ) => {
+    if (!editing) return;
+    const idxSet = new Set(indices);
+    const nextItems = editing.items.map((it, i) => {
+      if (!idxSet.has(i)) return it;
+      const updated: EditableBillItemState = { ...it, [field]: value };
+      if (field !== 'memoDesc') {
+        const autoWas = buildMemoHeaderLine({
+          vendorName: it.vendorName,
+          sectorTitle: editing.title,
+          memoNo: it.memoNo,
+          memoDate: it.memoDate,
+        });
+        if (!it.memoDesc.trim() || it.memoDesc.trim() === autoWas) {
+          updated.memoDesc = buildMemoHeaderLine({
+            vendorName: updated.vendorName,
+            sectorTitle: editing.title,
+            memoNo: updated.memoNo,
+            memoDate: updated.memoDate,
+          });
+        }
+      }
+      if (updated.productName.trim().length > 0) {
+        updated.desc = buildProductRowFormalDesc(updated, editing.title);
+      }
+      return updated;
+    });
+
+    let nextVoucher = editing.voucher;
+    let nextPayee = editing.payee;
+    if (field === 'memoNo') {
+      const allMemos = nextItems.map((it) => it.memoNo.trim()).filter(Boolean);
+      if (allMemos.length > 0) {
+        nextVoucher = mergeUniqueCommaTokens('', allMemos);
+      }
+    }
+    if (field === 'vendorName') {
+      const allVendors = nextItems.map((it) => it.vendorName.trim()).filter(Boolean);
+      if (allVendors.length > 0) {
+        nextPayee = mergeUniqueCommaTokens('', allVendors);
+      }
+    }
+
+    setEditing({
+      ...editing,
+      voucher: nextVoucher,
+      payee: nextPayee,
+      items: nextItems,
+    });
   };
 
   const handleDedChange = (idx: number, field: 'code' | 'name' | 'amt', value: string) => {
@@ -591,7 +927,41 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
       reduce: accNum(editing.reduce),
       reduceRef: editing.reduceRef,
       purta: accNum(editing.purta),
-      items: editing.items.map((it) => ({ desc: it.desc, amt: accNum(it.amt) })),
+      items: editing.items.map((it) => {
+        const q = accNum(it.qty);
+        const cleanUnit = it.unit.trim();
+        const cleanProductName = it.productName.trim();
+        const cleanMemoNo = it.memoNo.trim();
+        const cleanMemoDate = it.memoDate ? normalizeAccountsDateStr(it.memoDate) : '';
+        const cleanVendorName = it.vendorName.trim();
+        const cleanMemoDesc =
+          it.memoDesc.trim() ||
+          (cleanProductName
+            ? buildMemoHeaderLine({
+                vendorName: cleanVendorName,
+                sectorTitle: editing.title,
+                memoNo: cleanMemoNo,
+                memoDate: cleanMemoDate,
+              })
+            : '');
+        const resolvedDesc = cleanProductName
+          ? buildProductRowFormalDesc(
+              { ...it, memoDesc: cleanMemoDesc, memoDate: cleanMemoDate },
+              editing.title
+            )
+          : it.desc;
+        return {
+          desc: resolvedDesc,
+          amt: accNum(it.amt),
+          ...(q > 0 ? { qty: Math.round(q * 100) / 100 } : {}),
+          ...(cleanUnit ? { unit: cleanUnit } : {}),
+          ...(cleanProductName ? { productName: cleanProductName } : {}),
+          ...(cleanMemoNo ? { memoNo: cleanMemoNo } : {}),
+          ...(cleanMemoDate ? { memoDate: cleanMemoDate } : {}),
+          ...(cleanVendorName ? { vendorName: cleanVendorName } : {}),
+          ...(cleanMemoDesc ? { memoDesc: cleanMemoDesc } : {}),
+        };
+      }),
       deds: editing.deds.map((d) => ({
         code: bnToEnDigits(d.code).trim(),
         name: d.name,
@@ -1165,7 +1535,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
                     onChange={(e) => setBillOcrAppendMode(e.target.checked)}
                     className="accent-indigo-600"
                   />
-                  <span>আগের বিবরণে যোগ</span>
+                  <span>আগের ভাউচারগুলোর সাথে নতুন ভাউচার যোগ</span>
                 </label>
                 <div className="inline-flex rounded-lg border border-indigo-200 bg-white p-0.5 text-[10px] font-bold">
                   <button
@@ -1234,7 +1604,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
                   <button
                     type="button"
                     disabled={billOcrPreparing || billOcrRunning}
-                    onClick={() => void executeBillVoucherOcr(billOcrPages)}
+                    onClick={() => void executeBillVoucherOcr(billOcrPages, false)}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 px-3 py-1.5 text-[11px] font-bold text-white shadow-xs cursor-pointer"
                   >
                     {billOcrRunning ? (
@@ -1243,7 +1613,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
                       <Sparkles className="h-3.5 w-3.5" />
                     )}
                     <span>
-                      {billOcrRunning ? 'বিল পড়া হচ্ছে...' : 'পুনরায় AI দিয়ে বিল ফরম পূরণ করুন'}
+                      {billOcrRunning ? 'বিল পড়া হচ্ছে...' : 'সব ছবি থেকে পুনরায় ক্রয় ফরম পূরণ করুন'}
                     </span>
                   </button>
                   <button
@@ -1268,7 +1638,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
               {billOcrPages.length > 0 && !billOcrRunning && (
                 <button
                   type="button"
-                  onClick={() => void executeBillVoucherOcr(billOcrPages)}
+                  onClick={() => void executeBillVoucherOcr(billOcrPages, false)}
                   className="rounded-md bg-rose-600 hover:bg-rose-700 px-2.5 py-1 text-[10.5px] font-bold text-white cursor-pointer shrink-0"
                 >
                   পুনরায় চেষ্টা করুন
@@ -1398,65 +1768,313 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
           </div>
         </div>
 
-        {/* Bill Item Rows */}
-        <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
+        {/* Voucher/Memo-grouped Purchase & Product Rows (ক) */}
+        <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-bold text-slate-800">বিবরণ ও টাকার সারি (ক)</span>
-            <div className="flex gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  setEditing({
-                    ...editing,
-                    items: [...editing.items, { desc: '', amt: '' }],
-                  })
-                }
-                className="rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 font-bold text-slate-700 cursor-pointer"
-              >
-                + বিবরণের সারি
-              </button>
-              {editing.items.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = applyTaxForState(
-                      { ...editing, items: editing.items.slice(0, -1) },
-                      false
-                    );
-                    setEditing(next);
-                  }}
-                  className="rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 px-2.5 py-1 font-bold text-rose-700 cursor-pointer"
-                >
-                  শেষ সারি বাদ
-                </button>
-              )}
+            <div>
+              <span className="font-bold text-slate-900">
+                ক্রয় ফর্ম — মেমো ও পণ্যভিত্তিক সারি (ক)
+              </span>
+              <p className="text-[10.5px] text-slate-500 mt-0.5">
+                প্রতিটি মেমোর অধীনে প্রতিটি পণ্য আলাদা রো ও সেলে (পণ্যের নাম | পরিমাণ | টাকা) থাকবে — সেভ করলেই টি.আর. ফরম-২১ ও ক্রয় রেজিস্টারে বসে যাবে।
+              </p>
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                const tag = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+                setEditing({
+                  ...editing,
+                  items: [
+                    ...editing.items,
+                    makeBlankEditableItem({ groupTag: tag }),
+                  ],
+                });
+              }}
+              className="rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 font-bold text-indigo-900 cursor-pointer"
+            >
+              + নতুন মেমো / ভাউচার যোগ
+            </button>
           </div>
 
-          <div className="space-y-2">
-            {editing.items.map((it, idx) => (
-              <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-start">
-                <div className="sm:col-span-9">
-                  <textarea
-                    rows={2}
-                    value={it.desc}
-                    onChange={(e) => handleItemChange(idx, 'desc', e.target.value)}
-                    placeholder={`বিবরণ সারি ${toBnDigits(idx + 1)}...`}
-                    className="w-full rounded-xl border border-slate-300 px-2.5 py-1.5"
-                  />
+          <div className="space-y-3">
+            {groupEditableItemsByMemo(
+              editing.items,
+              editing.title || sectorNameByCode.get(editing.code) || ''
+            ).map((grp, gIdx, allGroups) => {
+              const grpIndices = grp.entries.map((e) => e.index);
+              return (
+                <div
+                  key={grp.groupKey}
+                  className="rounded-xl border border-indigo-200/90 bg-slate-50/70 overflow-hidden"
+                >
+                  {/* Memo / Voucher Group Header */}
+                  <div className="bg-indigo-50/90 border-b border-indigo-200/80 p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center rounded-md bg-indigo-600 text-white px-2 py-0.5 text-[10.5px] font-bold">
+                          ভাউচার / মেমো-{toBnDigits(gIdx + 1)}
+                        </span>
+                        {grp.memoNo && (
+                          <span className="text-xs font-bold text-slate-900">
+                            নং: {toBnDigits(grp.memoNo)}
+                          </span>
+                        )}
+                        {grp.vendorName && (
+                          <span className="text-[11px] font-semibold text-indigo-900">
+                            · {grp.vendorName}
+                          </span>
+                        )}
+                        <span className="text-[10.5px] text-slate-600">
+                          ({toBnDigits(grp.entries.length)}টি পণ্য)
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-[#E2136E] tabular-nums">
+                          মোট: {formatInrZeroBn(grp.totalAmt)}
+                        </span>
+                        {allGroups.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const rmSet = new Set(grpIndices);
+                              const remaining = editing.items.filter((_, idx) => !rmSet.has(idx));
+                              const nextItems =
+                                remaining.length > 0 ? remaining : [makeBlankEditableItem()];
+                              setEditing(
+                                applyTaxForState({ ...editing, items: nextItems }, false)
+                              );
+                            }}
+                            className="rounded-lg border border-rose-200 bg-white hover:bg-rose-50 px-2 py-0.5 text-[10.5px] font-bold text-rose-700 cursor-pointer"
+                          >
+                            মেমো বাদ দিন
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <div className="sm:col-span-3">
+                        <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                          ভাউচার / মেমো নং
+                        </label>
+                        <input
+                          type="text"
+                          value={grp.memoNo}
+                          onChange={(e) =>
+                            handleMemoGroupFieldChange(grpIndices, 'memoNo', e.target.value)
+                          }
+                          placeholder="যেমন: ১৩৯৯"
+                          className="w-full min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-bold text-slate-900"
+                        />
+                      </div>
+                      <div className="sm:col-span-3">
+                        <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                          মেমোর তারিখ
+                        </label>
+                        <input
+                          type="date"
+                          value={toHtmlDateInputValue(grp.memoDate)}
+                          onClick={(e) => triggerDatePicker(e.currentTarget)}
+                          onChange={(e) =>
+                            handleMemoGroupFieldChange(grpIndices, 'memoDate', e.target.value)
+                          }
+                          className="w-full min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-800 cursor-pointer"
+                        />
+                      </div>
+                      <div className="sm:col-span-6">
+                        <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                          দোকান / প্রতিষ্ঠানের নাম
+                        </label>
+                        <input
+                          type="text"
+                          value={grp.vendorName}
+                          onChange={(e) =>
+                            handleMemoGroupFieldChange(grpIndices, 'vendorName', e.target.value)
+                          }
+                          placeholder="যেমন: গ্রীন টেকনোলজি / হাসান ট্রেডার্স"
+                          className="w-full min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-bold text-slate-900"
+                        />
+                      </div>
+                      <div className="sm:col-span-12">
+                        <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                          টি.আর. ফরম বিবরণী লাইন (দোকান ও খাতের বিবরণ)
+                        </label>
+                        <input
+                          type="text"
+                          value={grp.memoDesc}
+                          onChange={(e) =>
+                            handleMemoGroupFieldChange(grpIndices, 'memoDesc', e.target.value)
+                          }
+                          placeholder="যেমন: অত্র কার্যালয়ের দাপ্তরিক কাজের জন্য ... হতে ... ক্রয় বাবদ (মেমো নং- ..., তাং- ...):"
+                          className="w-full min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Product Rows & Cells Table inside this Memo */}
+                  <div className="p-2.5 overflow-x-auto">
+                    <table className="w-full border-collapse border border-slate-300 bg-white text-xs">
+                      <thead>
+                        <tr className="bg-slate-100 text-slate-700 text-[11px]">
+                          <th className="border border-slate-300 px-2 py-1.5 text-center w-9">
+                            ক্র.
+                          </th>
+                          <th className="border border-slate-300 px-2 py-1.5 text-left min-w-[160px]">
+                            পণ্যের নাম
+                          </th>
+                          <th className="border border-slate-300 px-2 py-1.5 text-left min-w-[180px]">
+                            পরিমাণ (যেমন: ২ টি পেন হোল্ডার)
+                          </th>
+                          <th className="border border-slate-300 px-2 py-1.5 text-right min-w-[120px]">
+                            টাকা (যেমন: ৩০০ টাকা)
+                          </th>
+                          <th className="border border-slate-300 px-1.5 py-1.5 text-center w-10">
+                            বাদ
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {grp.entries.map(({ index: rowIdx, item }, subIdx) => {
+                          const qtyPreview = formatProductQtyCell(
+                            item.qty,
+                            item.unit,
+                            item.productName
+                          );
+                          const hasLegacyOnlyDesc =
+                            !item.productName.trim() && item.desc.trim().length > 0;
+                          return (
+                            <tr key={rowIdx} className="align-top hover:bg-rose-50/20">
+                              <td className="border border-slate-300 px-2 py-2 text-center font-bold text-slate-500 tabular-nums">
+                                {toBnDigits(subIdx + 1)}
+                              </td>
+                              <td className="border border-slate-300 p-1.5 space-y-1">
+                                <input
+                                  type="text"
+                                  value={item.productName}
+                                  onChange={(e) =>
+                                    handleItemChange(rowIdx, 'productName', e.target.value)
+                                  }
+                                  placeholder="যেমন: পেন হোল্ডার"
+                                  className="w-full min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 py-1 font-bold text-slate-900"
+                                />
+                                {hasLegacyOnlyDesc && (
+                                  <textarea
+                                    rows={2}
+                                    value={item.desc}
+                                    onChange={(e) =>
+                                      handleItemChange(rowIdx, 'desc', e.target.value)
+                                    }
+                                    placeholder="পূর্বের বিবরণ..."
+                                    className="w-full rounded-lg border border-amber-300 bg-amber-50/40 px-2 py-1 text-[11px] text-slate-700"
+                                  />
+                                )}
+                              </td>
+                              <td className="border border-slate-300 p-1.5 space-y-1">
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    value={item.qty}
+                                    onChange={(e) =>
+                                      handleItemChange(rowIdx, 'qty', e.target.value)
+                                    }
+                                    placeholder="২"
+                                    className="w-16 min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-center font-bold tabular-nums"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={item.unit}
+                                    onChange={(e) =>
+                                      handleItemChange(rowIdx, 'unit', e.target.value)
+                                    }
+                                    placeholder="টি"
+                                    className="w-16 min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-center text-xs font-semibold"
+                                  />
+                                </div>
+                                {item.productName.trim() && (
+                                  <div className="text-[10.5px] font-semibold text-indigo-800 px-0.5">
+                                    {qtyPreview}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="border border-slate-300 p-1.5">
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    value={item.amt}
+                                    onChange={(e) =>
+                                      handleItemChange(rowIdx, 'amt', e.target.value)
+                                    }
+                                    placeholder="৩০০"
+                                    className="w-full min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-right font-bold tabular-nums"
+                                  />
+                                  <span className="text-[10.5px] font-semibold text-slate-600 shrink-0">
+                                    টাকা
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="border border-slate-300 p-1.5 text-center">
+                                <button
+                                  type="button"
+                                  disabled={editing.items.length <= 1}
+                                  onClick={() => {
+                                    if (editing.items.length <= 1) return;
+                                    const nextItems = editing.items.filter(
+                                      (_, idx) => idx !== rowIdx
+                                    );
+                                    setEditing(
+                                      applyTaxForState(
+                                        { ...editing, items: nextItems },
+                                        false
+                                      )
+                                    );
+                                  }}
+                                  className="inline-flex items-center justify-center rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 p-1.5 text-rose-700 cursor-pointer"
+                                  title="পণ্য সারি বাদ দিন"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const lastInGroup = grp.entries[grp.entries.length - 1];
+                          const insertAt = lastInGroup ? lastInGroup.index + 1 : editing.items.length;
+                          const newRow = makeBlankEditableItem({
+                            memoNo: grp.memoNo,
+                            memoDate: grp.memoDate,
+                            vendorName: grp.vendorName,
+                            memoDesc: grp.memoDesc,
+                            unit: 'টি',
+                            groupTag: lastInGroup?.item.groupTag,
+                          });
+                          const nextItems = [
+                            ...editing.items.slice(0, insertAt),
+                            newRow,
+                            ...editing.items.slice(insertAt),
+                          ];
+                          setEditing({ ...editing, items: nextItems });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-800 cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5 text-indigo-600" />
+                        <span>এই মেমোতে আরেকটি পণ্য যোগ</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <div className="sm:col-span-3">
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={it.amt}
-                    onChange={(e) => handleItemChange(idx, 'amt', e.target.value)}
-                    placeholder="টাকার পরিমাণ"
-                    className="w-full min-h-[38px] rounded-xl border border-slate-300 px-2.5 py-1.5 text-right font-bold tabular-nums"
-                  />
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
 
@@ -1757,18 +2375,102 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
                   <td className="border-r border-black px-1.5 py-1" />
                   <td className="px-1.5 py-1" />
                 </tr>
-                {editing.items.map((it, i) => {
-                  const [tk, ps] = moneyTakaPaisaCells(accNum(it.amt));
+                {groupEditableItemsByMemo(
+                  editing.items,
+                  editing.title || sectorNameByCode.get(editing.code) || ''
+                ).map((grp) => {
+                  const hasStructuredProducts = grp.entries.some(
+                    (e) => e.item.productName.trim().length > 0
+                  );
+                  if (!hasStructuredProducts) {
+                    return grp.entries.map(({ index: rowIdx, item }) => {
+                      const [tk, ps] = moneyTakaPaisaCells(accNum(item.amt));
+                      return (
+                        <tr key={rowIdx} className="align-top">
+                          <td className="border-r border-black px-1.5 py-0.5" />
+                          <td className="border-r border-black px-1.5 py-0.5 whitespace-pre-wrap">
+                            {item.desc}
+                          </td>
+                          <td className="border-r border-black px-1.5 py-0.5 text-right tabular-nums">
+                            {tk}
+                          </td>
+                          <td className="px-1.5 py-0.5 text-right tabular-nums">{ps}</td>
+                        </tr>
+                      );
+                    });
+                  }
+
+                  const [memoTk, memoPs] = moneyTakaPaisaCells(grp.totalAmt);
+                  const headerLine =
+                    grp.memoDesc.trim() ||
+                    buildMemoHeaderLine({
+                      vendorName: grp.vendorName,
+                      sectorTitle: editing.title || sectorNameByCode.get(editing.code) || '',
+                      memoNo: grp.memoNo,
+                      memoDate: grp.memoDate,
+                    });
+                  const printableEntries = grp.entries.filter(
+                    (e) =>
+                      e.item.productName.trim() ||
+                      e.item.desc.trim() ||
+                      accNum(e.item.amt) > 0
+                  );
+
                   return (
-                    <tr key={i} className="align-top">
-                      <td className="border-r border-black px-1.5 py-0.5" />
-                      <td className="border-r border-black px-1.5 py-0.5 whitespace-pre-wrap">
-                        {it.desc}
+                    <tr key={grp.groupKey} className="align-top">
+                      <td className="border-r border-black px-1.5 py-1" />
+                      <td className="border-r border-black px-1.5 py-1">
+                        <div className="mb-1 text-[11px] leading-[1.35] font-medium">
+                          {headerLine}
+                        </div>
+                        {printableEntries.length > 0 && (
+                          <table className="w-full border-collapse border border-black text-[10.5px] mb-1">
+                            <thead>
+                              <tr className="bg-slate-100/80 font-bold">
+                                <th className="border border-black px-1.5 py-0.5 text-left w-[38%]">
+                                  পণ্যের নাম
+                                </th>
+                                <th className="border border-black px-1.5 py-0.5 text-left w-[38%]">
+                                  পরিমাণ
+                                </th>
+                                <th className="border border-black px-1.5 py-0.5 text-right w-[24%]">
+                                  টাকা
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {printableEntries.map(({ index: rowIdx, item }) => {
+                                const rowAmt = accNum(item.amt);
+                                const pName = item.productName.trim() || item.desc.trim() || '—';
+                                const qtyLabel = formatProductQtyCell(
+                                  item.qty,
+                                  item.unit,
+                                  item.productName.trim() || pName
+                                );
+                                return (
+                                  <tr key={rowIdx}>
+                                    <td className="border border-black px-1.5 py-0.5 font-semibold">
+                                      {pName}
+                                    </td>
+                                    <td className="border border-black px-1.5 py-0.5">
+                                      {qtyLabel}
+                                    </td>
+                                    <td className="border border-black px-1.5 py-0.5 text-right tabular-nums">
+                                      {rowAmt > 0 ? `${formatInrPlainBn(rowAmt)} টাকা` : '—'}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        )}
                       </td>
-                      <td className="border-r border-black px-1.5 py-0.5 text-right tabular-nums">
-                        {tk}
+                      <td className="border-r border-black px-1.5 py-1 text-right align-top tabular-nums font-semibold">
+                        {memoTk}
                       </td>
-                      <td className="px-1.5 py-0.5 text-right tabular-nums">{ps}</td>
+                      <td className="px-1.5 py-1 text-right align-top tabular-nums font-semibold">
+                        {memoPs}
+                      </td>
                     </tr>
                   );
                 })}
@@ -2183,7 +2885,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
         open={inAppCamOpen}
         title="বিল / ভাউচার ক্যামেরা স্ক্যান"
         subtitle="বিদ্যুৎ বিল বা ভাউচারের ছবি তুলুন — স্বয়ংক্রিয়ভাবে টি.আর. ফরম-২১ পূরণ হবে"
-        maxPages={Math.max(1, 6 - billOcrPages.length)}
+        maxPages={10}
         onClose={() => setInAppCamOpen(false)}
         onConfirmFiles={(files) => {
           void handleBillOcrFilesSelected(files);

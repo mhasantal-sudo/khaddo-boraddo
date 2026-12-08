@@ -215,7 +215,7 @@ export interface UniversalSmartScanResult {
     totalBillAmount: number;
     vatAmount: number;
     taxAmount: number;
-    items: Array<{ desc: string; amt: number }>;
+    items: Array<{ desc: string; amt: number; qty?: number; unit?: string }>;
   };
   accountsAllot?: {
     sectorCodeHint: string;

@@ -43,6 +43,7 @@ import {
 } from '../types/collab';
 import {
   deleteSubmission,
+  fetchCollabMe,
   fetchMasterRef,
   fetchSubmissions,
   resubmitEntry,
@@ -88,6 +89,8 @@ interface BillItemDraft {
   id: string;
   desc: string;
   amt: string;
+  qty: string;
+  unit: string;
 }
 
 const makeRowId = () => `r-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -113,6 +116,14 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
 
   // Selected branch & kind within user's RBAC scope
   const [branch, setBranch] = useState<RbacBranch>(user.branches[0] || 'upazila');
+  useEffect(() => {
+    const validBranches: RbacBranch[] =
+      user.branches && user.branches.length > 0 ? user.branches : ['upazila'];
+    if (!validBranches.includes(branch)) {
+      setBranch(validBranches[0]);
+    }
+  }, [user.branches, branch]);
+
   const allowedKindsForBranch = useMemo(
     () => RBAC_PERMISSION_LIST.filter((p) => p.branch === branch && user.permissions.includes(p.key)),
     [branch, user.permissions]
@@ -143,6 +154,11 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
 
   // Common / Upazila fields
   const [category, setCategory] = useState<AllocationCategory>(allowedCategories[0] || 'খাদ্য বান্ধব');
+  useEffect(() => {
+    if (allowedCategories.length > 0 && !allowedCategories.includes(category)) {
+      setCategory(allowedCategories[0]);
+    }
+  }, [allowedCategories, category]);
   const [fy, setFy] = useState<string>('2026-27');
   const [memoNo, setMemoNo] = useState('');
   const [entryDate, setEntryDate] = useState(todayIsoDate());
@@ -202,7 +218,7 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
   const [accVat, setAccVat] = useState('0');
   const [accTax, setAccTax] = useState('0');
   const [accItems, setAccItems] = useState<BillItemDraft[]>([
-    { id: makeRowId(), desc: '', amt: '' },
+    { id: makeRowId(), desc: '', amt: '', qty: '', unit: '' },
   ]);
   const [accSalaryEmpName, setAccSalaryEmpName] = useState('');
   const [accSalaryMonth, setAccSalaryMonth] = useState('');
@@ -214,7 +230,11 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
   const loadWorkspaceData = useCallback(async () => {
     setLoadingList(true);
     try {
-      const [mRef, subs] = await Promise.all([fetchMasterRef(), fetchSubmissions()]);
+      const [, mRef, subs] = await Promise.all([
+        fetchCollabMe(),
+        fetchMasterRef(),
+        fetchSubmissions(),
+      ]);
       if (mRef) {
         setMasterRef(mRef);
         if (mRef.defaultFiscalYear) setFy(mRef.defaultFiscalYear);
@@ -336,7 +356,7 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
     setAccAmount('');
     setAccVat('0');
     setAccTax('0');
-    setAccItems([{ id: makeRowId(), desc: '', amt: '' }]);
+    setAccItems([{ id: makeRowId(), desc: '', amt: '', qty: '', unit: '' }]);
     setAccSalaryEmpName('');
     setAccSalaryMonth('');
     setDupConfirmedKey('');
@@ -415,6 +435,8 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
             id: makeRowId(),
             desc: it.desc || '',
             amt: it.amt ? String(it.amt) : '',
+            qty: it.qty && it.qty > 0 ? String(it.qty) : '',
+            unit: it.unit || '',
           }))
         );
       }
@@ -537,10 +559,12 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
       setAccTax(String(p.tax || '0'));
       if (Array.isArray(p.items)) {
         setAccItems(
-          (p.items as Array<{ desc?: string; amt?: number }>).map((it) => ({
+          (p.items as Array<{ desc?: string; amt?: number; qty?: number; unit?: string }>).map((it) => ({
             id: makeRowId(),
             desc: it.desc || '',
             amt: it.amt ? String(it.amt) : '',
+            qty: it.qty && Number(it.qty) > 0 ? String(it.qty) : '',
+            unit: typeof it.unit === 'string' ? it.unit : '',
           }))
         );
       }
@@ -965,7 +989,16 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
 
     if (entryKind === 'acc_bill') {
       const validItems = accItems
-        .map((it) => ({ desc: it.desc.trim(), amt: parseNum(it.amt) }))
+        .map((it) => {
+          const qtyVal = parseNum(it.qty);
+          const cleanUnit = it.unit.trim();
+          return {
+            desc: it.desc.trim(),
+            amt: parseNum(it.amt),
+            ...(qtyVal > 0 ? { qty: Math.round(qtyVal * 100) / 100 } : {}),
+            ...(cleanUnit ? { unit: cleanUnit } : {}),
+          };
+        })
         .filter((it) => it.desc && it.amt > 0);
       const total = validItems.reduce((s, it) => s + it.amt, 0) || parseNum(accAmount);
       if (!accSectorCode || !(total > 0)) {
@@ -2225,11 +2258,11 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-800">
-                    <span>দাবীর বিবরণ ও টাকার পরিমাণ *</span>
+                    <span>দাবীর বিবরণ, পরিমাণ ও টাকার পরিমাণ *</span>
                     <button
                       type="button"
                       onClick={() =>
-                        setAccItems((prev) => [...prev, { id: makeRowId(), desc: '', amt: '' }])
+                        setAccItems((prev) => [...prev, { id: makeRowId(), desc: '', amt: '', qty: '', unit: '' }])
                       }
                       className="text-indigo-700 hover:underline cursor-pointer"
                     >
@@ -2237,7 +2270,7 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
                     </button>
                   </div>
                   {accItems.map((it) => (
-                    <div key={it.id} className="grid grid-cols-12 gap-2 items-center">
+                    <div key={it.id} className="grid grid-cols-12 gap-1.5 items-center">
                       <input
                         type="text"
                         value={it.desc}
@@ -2246,11 +2279,37 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
                             prev.map((x) => (x.id === it.id ? { ...x, desc: e.target.value } : x))
                           )
                         }
-                        placeholder="দাবীর বিবরণ"
-                        className="col-span-8 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                        placeholder="পণ্যের নাম / বিবরণ"
+                        className="col-span-5 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
                       />
                       <input
                         type="text"
+                        inputMode="decimal"
+                        value={it.qty}
+                        onChange={(e) =>
+                          setAccItems((prev) =>
+                            prev.map((x) =>
+                              x.id === it.id ? { ...x, qty: bnToEnDigits(e.target.value) } : x
+                            )
+                          )
+                        }
+                        placeholder="পরিমাণ"
+                        className="col-span-2 rounded-lg border border-slate-300 px-2 py-1.5 text-xs text-center font-bold tabular-nums"
+                      />
+                      <input
+                        type="text"
+                        value={it.unit}
+                        onChange={(e) =>
+                          setAccItems((prev) =>
+                            prev.map((x) => (x.id === it.id ? { ...x, unit: e.target.value } : x))
+                          )
+                        }
+                        placeholder="একক"
+                        className="col-span-2 rounded-lg border border-slate-300 px-2 py-1.5 text-xs text-center"
+                      />
+                      <input
+                        type="text"
+                        inputMode="decimal"
                         value={it.amt}
                         onChange={(e) =>
                           setAccItems((prev) =>
@@ -2259,8 +2318,8 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
                             )
                           )
                         }
-                        placeholder="টাকা (0.00)"
-                        className="col-span-3 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
+                        placeholder="টাকা"
+                        className="col-span-2 rounded-lg border border-slate-300 px-2 py-1.5 text-xs text-right font-bold tabular-nums"
                       />
                       {accItems.length > 1 && (
                         <button

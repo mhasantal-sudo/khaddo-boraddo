@@ -126,7 +126,7 @@ function AccountsSignBlock({
   );
 }
 
-function useAccountsSheetPdf(
+export function useAccountsSheetPdf(
   defaultName: string,
   onNotify?: (ok: boolean, text: string) => void,
   officer?: OfficerProfileSettings,
@@ -193,6 +193,7 @@ function useAccountsSheetPdf(
               line-height: 1.22 !important;
             }
             ${scopeSelector} .no-print { display: none !important; }
+            ${scopeSelector} .pdf-print-only { display: inline !important; }
           `
           : fitOnePage
           ? `
@@ -206,6 +207,7 @@ function useAccountsSheetPdf(
             }
             ${scopeSelector} .mt-8 { margin-top: 14px !important; }
             ${scopeSelector} .no-print { display: none !important; }
+            ${scopeSelector} .pdf-print-only { display: inline !important; }
           `
           : `
             ${scopeSelector} * { box-sizing: border-box; }
@@ -219,6 +221,7 @@ function useAccountsSheetPdf(
               font-size: ${compactTablePx}px !important;
             }
             ${scopeSelector} .no-print { display: none !important; }
+            ${scopeSelector} .pdf-print-only { display: inline !important; }
           `;
 
       // Offscreen sandbox at exact targetW to measure true heights before building discrete A4 pages

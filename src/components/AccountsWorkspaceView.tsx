@@ -117,6 +117,7 @@ import {
   SalaryScheduleView,
   SurrenderView,
 } from './AccountsReportsViews';
+import { PurchaseRegisterView } from './PurchaseRegisterView';
 
 export type AccountsTabKey =
   | 'allocations'
@@ -323,7 +324,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   const [salaryEmpDedNotes, setSalaryEmpDedNotes] = useState<Record<string, string>>({});
   const [salaryEmpStamps, setSalaryEmpStamps] = useState<Record<string, string>>({});
 
-  const [activeRegisterTarget, setActiveRegisterTarget] = useState<'reg2' | 'cashbook' | string | null>(null);
+  const [activeRegisterTarget, setActiveRegisterTarget] = useState<'reg2' | 'cashbook' | 'purchase-reg' | string | null>(null);
   const [activeSchedule, setActiveSchedule] = useState<ScheduleKey | null>(null);
   const [activeReport, setActiveReport] = useState<ReportKey | null>(null);
 
@@ -2485,6 +2486,13 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                   onSaveNotesPrefix={onSaveNotesPrefix}
                   onNotify={notify}
                 />
+              ) : activeRegisterTarget === 'purchase-reg' ? (
+                <PurchaseRegisterView
+                  db={db}
+                  fy={normFy}
+                  onSaveNotesPrefix={onSaveNotesPrefix}
+                  onNotify={notify}
+                />
               ) : (
                 <Reg1View
                   db={db}
@@ -2511,6 +2519,22 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                   </span>
                   <span className="text-[10.5px] font-semibold text-slate-600 leading-tight">
                     সকল খাতের সারসংক্ষেপ
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveRegisterTarget('purchase-reg')}
+                  className="group flex flex-col items-center text-center gap-1.5 p-2 rounded-2xl hover:bg-blue-50/60 transition-colors cursor-pointer min-h-[110px]"
+                >
+                  <span className="h-14 w-14 sm:h-16 sm:w-16 rounded-full border border-[#1e3a8a] bg-[#1e3a8a] text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                    <ClipboardList className="h-6 w-6 sm:h-7 sm:w-7" />
+                  </span>
+                  <span className="text-xs font-bold text-slate-900 leading-snug">
+                    ক্রয় রেজিস্টার
+                  </span>
+                  <span className="text-[10.5px] font-semibold text-slate-600 leading-tight">
+                    খাতভিত্তিক পণ্য ও মেমো
                   </span>
                 </button>
 

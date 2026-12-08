@@ -193,8 +193,12 @@ export async function fetchCollabMe(): Promise<CollabAuthUser | null> {
   }
   try {
     const res = await collabFetch<{ ok: true; user: CollabAuthUser }>('GET', '/api/collab/me', undefined, true);
+    const prevJson = inMemoryCollabUser ? JSON.stringify(inMemoryCollabUser) : '';
+    const nextJson = JSON.stringify(res.user);
     inMemoryCollabUser = res.user;
-    notifySessionChange();
+    if (prevJson !== nextJson) {
+      notifySessionChange();
+    }
     return res.user;
   } catch {
     return null;

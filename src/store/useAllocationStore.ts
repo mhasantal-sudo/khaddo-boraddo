@@ -102,6 +102,10 @@ import {
   sortReg1RowsFifo,
 } from '../shared/accountsEngine';
 import {
+  PURCHASE_REG_NOTES_PREFIX,
+  collectBillMemoColKeys,
+} from '../shared/purchaseRegisterEngine';
+import {
   detectSalaryEntriesCorruption,
   repairCorruptedSalaryBillsInBundle,
   sameSalaryPersonName,
@@ -4905,10 +4909,27 @@ export function useAllocationStore() {
       const billId = bill.id || uid('abill');
       const cleanFy = bnToEnDigits(bill.fy).trim();
       const cleanCode = bnToEnDigits(bill.code).trim();
-      const cleanItems = (bill.items || []).map((i) => ({
-        desc: String(i.desc || ''),
-        amt: k2(accNum(i.amt)),
-      }));
+      const cleanItems = (bill.items || []).map((i) => {
+        const rawQty = Number((i as { qty?: unknown }).qty);
+        const qty = Number.isFinite(rawQty) && rawQty > 0 ? k2(rawQty) : undefined;
+        const unit = typeof (i as { unit?: unknown }).unit === 'string' ? String((i as { unit?: unknown }).unit).trim() : '';
+        const productName = typeof i.productName === 'string' ? i.productName.trim() : '';
+        const memoNo = typeof i.memoNo === 'string' ? i.memoNo.trim() : '';
+        const memoDate = i.memoDate ? normalizeAccountsDateStr(i.memoDate) : '';
+        const vendorName = typeof i.vendorName === 'string' ? i.vendorName.trim() : '';
+        const memoDesc = typeof i.memoDesc === 'string' ? i.memoDesc.trim() : '';
+        return {
+          desc: String(i.desc || ''),
+          amt: k2(accNum(i.amt)),
+          ...(qty !== undefined ? { qty } : {}),
+          ...(unit ? { unit } : {}),
+          ...(productName ? { productName } : {}),
+          ...(memoNo ? { memoNo } : {}),
+          ...(memoDate ? { memoDate } : {}),
+          ...(vendorName ? { vendorName } : {}),
+          ...(memoDesc ? { memoDesc } : {}),
+        };
+      });
       const cleanDeds = (bill.deds || []).map((d) => ({
         code: bnToEnDigits(d.code || '').trim(),
         name: String(d.name || ''),
@@ -5266,6 +5287,53 @@ export function useAllocationStore() {
           }
         }
 
+        // If a non-salary bill's items/quantities/memos were edited, clear stale cell qty overrides
+        // for its memos so the newly edited bill values appear live in Purchase Register.
+        let nextNotes = acc.notes;
+        if (billIdx >= 0 && !isSalaryBill) {
+          const prevBill = acc.bills[billIdx];
+          const prevItemsSig = JSON.stringify(
+            (prevBill.items || []).map((it) => ({
+              desc: it.desc || '',
+              qty: it.qty ?? null,
+              unit: it.unit || '',
+              productName: it.productName || '',
+              memoNo: it.memoNo || '',
+              memoDate: it.memoDate || '',
+              vendorName: it.vendorName || '',
+            }))
+          );
+          const nextItemsSig = JSON.stringify(
+            (finalBill.items || []).map((it) => ({
+              desc: it.desc || '',
+              qty: it.qty ?? null,
+              unit: it.unit || '',
+              productName: it.productName || '',
+              memoNo: it.memoNo || '',
+              memoDate: it.memoDate || '',
+              vendorName: it.vendorName || '',
+            }))
+          );
+          const metaChanged =
+            prevItemsSig !== nextItemsSig ||
+            String(prevBill.voucher || '') !== String(finalBill.voucher || '') ||
+            String(prevBill.payee || '') !== String(finalBill.payee || '');
+          if (metaChanged && cleanCode) {
+            const targetCols = new Set<string>([
+              billId,
+              ...collectBillMemoColKeys(prevBill),
+              ...collectBillMemoColKeys(finalBill),
+            ]);
+            const prefixes = Array.from(targetCols).map(
+              (colK) => `${PURCHASE_REG_NOTES_PREFIX}qty::${cleanCode}::${colK}::`
+            );
+            nextNotes = acc.notes.filter((n) => {
+              if (bnToEnDigits(n.fy).trim() !== cleanFy) return true;
+              return !prefixes.some((pf) => n.key.startsWith(pf));
+            });
+          }
+        }
+
         return {
           ...prev,
           accounts: {
@@ -5273,6 +5341,7 @@ export function useAllocationStore() {
             bills: nextBills,
             reg1: nextReg1,
             mexp: nextMexp,
+            notes: nextNotes,
           },
         };
       });
@@ -7843,9 +7912,19 @@ export function useAllocationStore() {
             const acc = ensureAccountsData(working.accounts, working.officer);
             const cleanFy = toLongAccountsFy(String(p.fy || sub.fy || ''), acc.settings.fy);
             const cleanCode = bnToEnDigits(String(p.code || '')).trim();
-            const rawItems = Array.isArray(p.items) ? (p.items as Array<{ desc?: string; amt?: number }>) : [];
+            const rawItems = Array.isArray(p.items) ? (p.items as Array<{ desc?: string; amt?: number; qty?: number; unit?: string }>) : [];
             const cleanItems = rawItems
-              .map((it) => ({ desc: String(it.desc || 'বিল বাবদ'), amt: k2(accNum(it.amt)) }))
+              .map((it) => {
+                const rawQty = Number(it.qty);
+                const qty = Number.isFinite(rawQty) && rawQty > 0 ? k2(rawQty) : undefined;
+                const unit = typeof it.unit === 'string' ? it.unit.trim() : '';
+                return {
+                  desc: String(it.desc || 'বিল বাবদ'),
+                  amt: k2(accNum(it.amt)),
+                  ...(qty !== undefined ? { qty } : {}),
+                  ...(unit ? { unit } : {}),
+                };
+              })
               .filter((it) => it.amt > 0);
             if (!cleanCode || cleanItems.length === 0) {
               failed.push({ id: sub.id, title: sub.summaryTitle, error: 'কোড বা বিলের পরিমাণ অসম্পূর্ণ।' });

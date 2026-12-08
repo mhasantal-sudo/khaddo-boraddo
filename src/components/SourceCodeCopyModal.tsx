@@ -13,11 +13,13 @@ import {
   X,
 } from 'lucide-react';
 import { DEFAULT_ANDROID_CONFIG } from '../shared/androidConfig';
+import { ENTRY_ANDROID_CONFIG } from '../entry-app/entryAndroidConfig';
 import { triggerBlobDownload } from '../shared/downloadUtils';
 import { getApiBaseOrigin, isInEmbeddedIframe } from '../shared/googleAuth';
 import {
   buildFilesZipFromList,
   fetchAndroidSourceFilesWithFallback,
+  fetchEntryAndroidSourceFilesWithFallback,
   fetchWebSourceFilesWithFallback,
   type SourceFileItem,
 } from '../shared/sourceBundleClient';
@@ -27,9 +29,12 @@ interface SourceCodeCopyModalProps {
   onClose: () => void;
   apkAppName?: string;
   apkPackageName?: string;
+  entryApkAppName?: string;
+  entryApkPackageName?: string;
+  initialScope?: CodeScope;
 }
 
-type CodeScope = 'web' | 'android';
+type CodeScope = 'web' | 'android' | 'entry-android';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -70,10 +75,14 @@ export const SourceCodeCopyModal: React.FC<SourceCodeCopyModalProps> = ({
   onClose,
   apkAppName = DEFAULT_ANDROID_CONFIG.appName,
   apkPackageName = DEFAULT_ANDROID_CONFIG.packageName,
+  entryApkAppName = ENTRY_ANDROID_CONFIG.appName,
+  entryApkPackageName = ENTRY_ANDROID_CONFIG.packageName,
+  initialScope = 'web',
 }) => {
-  const [scope, setScope] = useState<CodeScope>('web');
+  const [scope, setScope] = useState<CodeScope>(initialScope);
   const [webFiles, setWebFiles] = useState<SourceFileItem[]>([]);
   const [androidFiles, setAndroidFiles] = useState<SourceFileItem[]>([]);
+  const [entryAndroidFiles, setEntryAndroidFiles] = useState<SourceFileItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -84,6 +93,12 @@ export const SourceCodeCopyModal: React.FC<SourceCodeCopyModalProps> = ({
     total: number;
   } | null>(null);
   const cancelBatchDownloadRef = useRef(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setScope(initialScope);
+    }
+  }, [isOpen, initialScope]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -102,10 +117,18 @@ export const SourceCodeCopyModal: React.FC<SourceCodeCopyModalProps> = ({
           if (!cancelled) {
             setWebFiles(files);
           }
-        } else {
+        } else if (scope === 'android') {
           const files = await fetchAndroidSourceFilesWithFallback(apkAppName, apkPackageName);
           if (!cancelled) {
             setAndroidFiles(files);
+          }
+        } else {
+          const files = await fetchEntryAndroidSourceFilesWithFallback(
+            entryApkAppName,
+            entryApkPackageName
+          );
+          if (!cancelled) {
+            setEntryAndroidFiles(files);
           }
         }
       } catch (err) {
@@ -125,9 +148,22 @@ export const SourceCodeCopyModal: React.FC<SourceCodeCopyModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, scope, webFiles.length, apkAppName, apkPackageName]);
+  }, [
+    isOpen,
+    scope,
+    webFiles.length,
+    apkAppName,
+    apkPackageName,
+    entryApkAppName,
+    entryApkPackageName,
+  ]);
 
-  const activeFiles = scope === 'web' ? webFiles : androidFiles;
+  const activeFiles =
+    scope === 'web'
+      ? webFiles
+      : scope === 'android'
+        ? androidFiles
+        : entryAndroidFiles;
 
   const filteredFiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -176,14 +212,24 @@ export const SourceCodeCopyModal: React.FC<SourceCodeCopyModalProps> = ({
   const combinedTxtFileName =
     scope === 'web'
       ? 'khaddo-stock-web-all-code.txt'
-      : 'khaddo-stock-android-all-code.txt';
-  const directTxtPath = `${apiBaseOrigin}/api/download-source-txt?scope=${scope}&appName=${encodeURIComponent(
-    apkAppName
-  )}&packageName=${encodeURIComponent(apkPackageName)}`;
-  const fullTxtUrl = `${serverBase}/api/download-source-txt?scope=${scope}&appName=${encodeURIComponent(
-    apkAppName
-  )}&packageName=${encodeURIComponent(apkPackageName)}`;
-  const fullZipUrl = `${serverBase}/api/download-source-zip`;
+      : scope === 'entry-android'
+        ? 'khaddo-entry-android-all-code.txt'
+        : 'khaddo-stock-android-all-code.txt';
+  const txtScopeParam = scope === 'web' ? 'web' : 'android';
+  const directTxtPath = `${apiBaseOrigin}/api/download-source-txt?scope=${txtScopeParam}&appName=${encodeURIComponent(
+    scope === 'entry-android' ? entryApkAppName : apkAppName
+  )}&packageName=${encodeURIComponent(
+    scope === 'entry-android' ? entryApkPackageName : apkPackageName
+  )}`;
+  const fullTxtUrl = `${serverBase}/api/download-source-txt?scope=${txtScopeParam}&appName=${encodeURIComponent(
+    scope === 'entry-android' ? entryApkAppName : apkAppName
+  )}&packageName=${encodeURIComponent(
+    scope === 'entry-android' ? entryApkPackageName : apkPackageName
+  )}`;
+  const fullZipUrl =
+    scope === 'entry-android'
+      ? `${serverBase}/api/entry-app/download-source-zip`
+      : `${serverBase}/api/download-source-zip`;
 
   const handleCopyAll = async () => {
     if (filteredFiles.length === 0) return;
@@ -210,7 +256,9 @@ export const SourceCodeCopyModal: React.FC<SourceCodeCopyModalProps> = ({
     const zipName =
       scope === 'web'
         ? 'khaddo-boraddo-web-source.zip'
-        : 'khaddo-boraddo-android-source.zip';
+        : scope === 'entry-android'
+          ? 'khaddo-entry-android-source.zip'
+          : 'khaddo-boraddo-android-source.zip';
     triggerBlobDownload(blob, zipName);
     markCopied('DOWNLOAD_ZIP');
   };
@@ -267,28 +315,39 @@ export const SourceCodeCopyModal: React.FC<SourceCodeCopyModalProps> = ({
         </div>
 
         <div className="px-4 sm:px-5 py-3 border-b border-slate-200 bg-white space-y-2.5 shrink-0">
-          <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100 border border-slate-200">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 p-1 rounded-xl bg-slate-100 border border-slate-200">
             <button
               type="button"
               onClick={() => setScope('web')}
-              className={`min-h-[38px] rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              className={`min-h-[38px] rounded-lg px-2 text-xs font-bold transition-colors cursor-pointer ${
                 scope === 'web'
                   ? 'bg-white text-[#E2136E] shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              ওয়েব অ্যাপের সকল কোড ({webFiles.length || 'সব ফাইল'})
+              ওয়েব সোর্স ({webFiles.length || 'সব ফাইল'})
             </button>
             <button
               type="button"
               onClick={() => setScope('android')}
-              className={`min-h-[38px] rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              className={`min-h-[38px] rounded-lg px-2 text-xs font-bold transition-colors cursor-pointer ${
                 scope === 'android'
                   ? 'bg-white text-[#E2136E] shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Android APK ও GitHub Actions ({androidFiles.length || '১৮টি ফাইল'})
+              মূল অ্যাপ APK ({androidFiles.length || '১৮টি ফাইল'})
+            </button>
+            <button
+              type="button"
+              onClick={() => setScope('entry-android')}
+              className={`min-h-[38px] rounded-lg px-2 text-xs font-bold transition-colors cursor-pointer ${
+                scope === 'entry-android'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-emerald-800 hover:bg-emerald-50'
+              }`}
+            >
+              এন্ট্রি ইউজার APK ({entryAndroidFiles.length || '১৮টি ফাইল'})
             </button>
           </div>
 

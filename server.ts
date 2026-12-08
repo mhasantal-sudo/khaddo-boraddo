@@ -28,6 +28,13 @@ import {
   type AndroidAppConfig,
 } from './src/shared/androidConfig.ts';
 import {
+  ENTRY_ANDROID_CONFIG,
+  ENTRY_TARGET_URL,
+  generateEntryGitHubActionsWorkflow,
+  generateEntryMainActivityKt,
+  generateEntryProjectReadme,
+} from './src/entry-app/entryAndroidConfig.ts';
+import {
   isDoPending,
   normalizeExternalDoList,
 } from './src/shared/externalDoSync.ts';
@@ -73,7 +80,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const isProduction = process.env.NODE_ENV === 'production';
+const distDir = path.join(__dirname, 'dist');
+const hasProdDist = fs.existsSync(path.join(distDir, 'index.html'));
+const isProduction =
+  process.env.NODE_ENV === 'production' ||
+  (hasProdDist && process.env.NODE_ENV !== 'development');
 const EXTERNAL_DO_DATA_FILE = path.join(__dirname, 'data', 'external-dos.json');
 
 function loadServerExternalDos(): DeliveryOrder[] {
@@ -150,6 +161,7 @@ function packageWebSourceIntoZip(zip: JSZip, baseDir: string, prefix = '') {
     'tsconfig.json',
     'vite.config.ts',
     'index.html',
+    'entry.html',
     'server.ts',
     'metadata.json',
     'firebase-applet-config.json',
@@ -247,11 +259,36 @@ function packageAndroidProjectIntoZip(
   }
 }
 
+function packageEntryAndroidProjectIntoZip(
+  zip: JSZip,
+  prefix: string,
+  config: AndroidAppConfig,
+  distDir: string,
+  hasDist: boolean
+) {
+  packageAndroidProjectIntoZip(zip, prefix, config, distDir, hasDist);
+  const joinZip = (p: string) => (prefix ? `${prefix}/${p}` : p);
+  const pkgPath = config.packageName.replace(/\./g, '/');
+  zip.file(joinZip('README.md'), generateEntryProjectReadme(config));
+  zip.file(
+    joinZip('.github/workflows/build-apk.yml'),
+    generateEntryGitHubActionsWorkflow(config)
+  );
+  zip.file(
+    joinZip(`app/src/main/java/${pkgPath}/MainActivity.kt`),
+    generateEntryMainActivityKt(config)
+  );
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
   app.use(express.json({ limit: '35mb' }));
   app.use(express.urlencoded({ extended: true, limit: '35mb' }));
+
+  app.get(['/health', '/healthz', '/_ah/health'], (_req, res) => {
+    res.status(200).json({ ok: true, status: 'healthy' });
+  });
 
   // CORS & routes for Gemini AI endpoints (OCR, Letter Templates/Drafting, Voice Commands)
   app.use('/api/ai', (req, res, next) => {
@@ -1252,6 +1289,7 @@ async function startServer() {
       'tsconfig.json',
       'vite.config.ts',
       'index.html',
+      'entry.html',
       'server.ts',
       'metadata.json',
       'firebase-applet-config.json',
@@ -1573,6 +1611,225 @@ async function startServer() {
       res.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'GitHub-এ কোড পুশ করা যায়নি।';
+      res.status(400).json({ ok: false, error: message });
+    }
+  });
+
+  // =========================================================================
+  // Standalone Entry App APK, Source & GitHub Export (/api/entry-app/*)
+  // Completely isolated from Main App (/api/build-android-project, /api/push-to-github)
+  // =========================================================================
+  app.use(
+    [
+      '/api/entry-app/build-android-project',
+      '/api/entry-app/download-source-zip',
+      '/api/entry-app/android-source-files',
+      '/api/entry-app/push-to-github',
+    ],
+    (req, res, next) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+      next();
+    }
+  );
+
+  const buildEntryAndroidConfig = (incoming: Partial<AndroidAppConfig>): AndroidAppConfig => ({
+    ...ENTRY_ANDROID_CONFIG,
+    ...incoming,
+    targetUrl: ENTRY_TARGET_URL,
+    versionCode: Number(incoming.versionCode ?? ENTRY_ANDROID_CONFIG.versionCode),
+    bundleOfflineAssets: true,
+  });
+
+  const collectEntryAndroidSourceFiles = (incoming: Partial<AndroidAppConfig>) => {
+    const config = buildEntryAndroidConfig(incoming);
+    const pkgPath = config.packageName.replace(/\./g, '/');
+    const rawList: Array<{ path: string; category: string; content: string }> = [
+      { path: 'README.md', category: 'Root & Gradle', content: generateEntryProjectReadme(config) },
+      { path: 'settings.gradle.kts', category: 'Root & Gradle', content: generateSettingsGradleKts(config) },
+      { path: 'build.gradle.kts', category: 'Root & Gradle', content: generateRootBuildGradleKts() },
+      { path: 'gradle.properties', category: 'Root & Gradle', content: generateGradleProperties() },
+      { path: 'gradle/wrapper/gradle-wrapper.properties', category: 'Root & Gradle', content: generateGradleWrapperProperties() },
+      { path: '.github/workflows/build-apk.yml', category: 'GitHub Actions', content: generateEntryGitHubActionsWorkflow(config) },
+      { path: 'app/build.gradle.kts', category: 'Android App', content: generateAppBuildGradleKts(config) },
+      { path: 'app/proguard-rules.pro', category: 'Android App', content: '# Custom ProGuard rules\n' },
+      { path: 'app/src/main/AndroidManifest.xml', category: 'Android App', content: generateAndroidManifestXml(config) },
+      { path: `app/src/main/java/${pkgPath}/MainActivity.kt`, category: 'Android Kotlin', content: generateEntryMainActivityKt(config) },
+      { path: 'app/src/main/res/layout/activity_main.xml', category: 'Android Resources', content: generateActivityMainXml() },
+      { path: 'app/src/main/res/values/strings.xml', category: 'Android Resources', content: generateStringsXml(config) },
+      { path: 'app/src/main/res/values/colors.xml', category: 'Android Resources', content: generateColorsXml(config) },
+      { path: 'app/src/main/res/values/themes.xml', category: 'Android Resources', content: generateThemesXml() },
+      { path: 'app/src/main/res/xml/file_paths.xml', category: 'Android Resources', content: generateFilePathsXml() },
+      { path: 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml', category: 'Android Resources', content: generateAdaptiveIconXml() },
+      { path: 'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml', category: 'Android Resources', content: generateAdaptiveIconXml() },
+      { path: 'app/src/main/res/drawable/ic_launcher_foreground.xml', category: 'Android Resources', content: generateAdaptiveForegroundXml(config) },
+    ];
+    return rawList.map((f) => ({
+      ...f,
+      size: Buffer.byteLength(f.content, 'utf-8'),
+    }));
+  };
+
+  app.post('/api/entry-app/android-source-files', (req, res) => {
+    try {
+      const incoming = (req.body || {}) as Partial<AndroidAppConfig>;
+      const files = collectEntryAndroidSourceFiles(incoming);
+      const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+      res.json({ ok: true, totalFiles: files.length, totalBytes, files });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'এন্ট্রি অ্যাপের Android সোর্স ফাইল তৈরি করা যায়নি।',
+      });
+    }
+  });
+
+  const handleEntryAndroidProjectZip = async (
+    incoming: Partial<AndroidAppConfig>,
+    res: express.Response
+  ) => {
+    const distDir = path.join(__dirname, 'dist');
+    const hasDist = fs.existsSync(path.join(distDir, 'entry.html'));
+    const config = buildEntryAndroidConfig(incoming);
+    const errors = validateAndroidConfig(config);
+    if (errors.length > 0) {
+      res.status(400).json({ error: errors.join(' ') });
+      return;
+    }
+    try {
+      const zip = new JSZip();
+      packageEntryAndroidProjectIntoZip(zip, '', config, distDir, hasDist);
+      packageWebSourceIntoZip(zip, __dirname, 'web-source');
+      const buffer = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Disposition', 'attachment; filename="khaddo-entry-android-apk.zip"');
+      res.send(buffer);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to package Entry Android project';
+      res.status(500).json({ error: message });
+    }
+  };
+
+  app.get('/api/entry-app/build-android-project', async (req, res) => {
+    const incoming: Partial<AndroidAppConfig> = {};
+    if (typeof req.query.appName === 'string' && req.query.appName.trim()) {
+      incoming.appName = req.query.appName.trim();
+    }
+    if (typeof req.query.packageName === 'string' && req.query.packageName.trim()) {
+      incoming.packageName = req.query.packageName.trim();
+    }
+    await handleEntryAndroidProjectZip(incoming, res);
+  });
+
+  app.post('/api/entry-app/build-android-project', async (req, res) => {
+    const incoming = (req.body || {}) as Partial<AndroidAppConfig>;
+    await handleEntryAndroidProjectZip(incoming, res);
+  });
+
+  app.get('/api/entry-app/download-source-zip', async (req, res) => {
+    try {
+      const zip = new JSZip();
+      const distDir = path.join(__dirname, 'dist');
+      const hasDist = fs.existsSync(path.join(distDir, 'entry.html'));
+      const config = buildEntryAndroidConfig({
+        ...(typeof req.query.appName === 'string' && req.query.appName.trim()
+          ? { appName: req.query.appName.trim() }
+          : {}),
+        ...(typeof req.query.packageName === 'string' && req.query.packageName.trim()
+          ? { packageName: req.query.packageName.trim() }
+          : {}),
+      });
+      packageWebSourceIntoZip(zip, __dirname, '');
+      packageEntryAndroidProjectIntoZip(zip, 'android', config, distDir, hasDist);
+      zip.file('.github/workflows/build-apk.yml', generateEntryGitHubActionsWorkflow(config));
+      zip.file('README.md', generateEntryProjectReadme(config));
+      const buffer = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Disposition', 'attachment; filename="khaddo-entry-full-source.zip"');
+      res.send(buffer);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to package Entry source code';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/entry-app/push-to-github', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        token?: string;
+        repository?: string;
+        branch?: string;
+        commitMessage?: string;
+        autoCreateRepo?: boolean;
+        isPrivateRepo?: boolean;
+        appName?: string;
+        packageName?: string;
+      };
+      const token = typeof body.token === 'string' ? body.token.trim() : '';
+      const repository = typeof body.repository === 'string' ? body.repository.trim() : '';
+      if (!token) {
+        res.status(400).json({ ok: false, error: 'GitHub Personal Access Token দিন।' });
+        return;
+      }
+      if (!repository) {
+        res.status(400).json({ ok: false, error: 'GitHub রিপোজিটরির নাম বা লিংক দিন।' });
+        return;
+      }
+      const distDir = path.join(__dirname, 'dist');
+      const config = buildEntryAndroidConfig({
+        ...(typeof body.appName === 'string' && body.appName.trim()
+          ? { appName: body.appName.trim() }
+          : {}),
+        ...(typeof body.packageName === 'string' && body.packageName.trim()
+          ? { packageName: body.packageName.trim() }
+          : {}),
+      });
+      const zip = new JSZip();
+      packageWebSourceIntoZip(zip, __dirname, '');
+      packageEntryAndroidProjectIntoZip(zip, 'android', config, distDir, false);
+      zip.file('.github/workflows/build-apk.yml', generateEntryGitHubActionsWorkflow(config));
+      zip.file('README.md', generateEntryProjectReadme(config));
+      const entries = Object.values(zip.files).filter((entry) => !entry.dir);
+      const files: GitHubFileEntry[] = await Promise.all(
+        entries.map(async (entry) => {
+          const buf = await entry.async('nodebuffer');
+          return {
+            path: entry.name,
+            base64Content: buf.toString('base64'),
+          };
+        })
+      );
+      const result = await pushFilesToGitHub({
+        token,
+        repository,
+        branch: typeof body.branch === 'string' ? body.branch : undefined,
+        commitMessage:
+          typeof body.commitMessage === 'string'
+            ? body.commitMessage
+            : 'Update Khaddo Boraddo standalone Entry App (com.foodalloc.entry)',
+        autoCreateRepo: body.autoCreateRepo !== false,
+        isPrivateRepo: Boolean(body.isPrivateRepo),
+        cleanTree: true,
+        files,
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'GitHub-এ এন্ট্রি অ্যাপ পুশ করা যায়নি।';
       res.status(400).json({ ok: false, error: message });
     }
   });
@@ -1913,10 +2170,26 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    app.get(['/entry', '/entry/'], async (req, res, next) => {
+      try {
+        const rawHtml = fs.readFileSync(path.join(__dirname, 'entry.html'), 'utf-8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+      } catch (err) {
+        next(err);
+      }
+    });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));
+    app.get(['/entry', '/entry/'], (_req, res) => {
+      const entryFile = path.join(distDir, 'entry.html');
+      if (fs.existsSync(entryFile)) {
+        res.sendFile(entryFile);
+      } else {
+        res.status(404).send('Entry build output not found. Run npm run build first.');
+      }
+    });
     app.use((_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
@@ -1927,9 +2200,24 @@ async function startServer() {
     });
   }
 
+  httpServer.on('error', (err) => {
+    console.error('HTTP server failed to bind/listen:', err);
+    process.exit(1);
+  });
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = () => {
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

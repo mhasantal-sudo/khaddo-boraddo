@@ -321,7 +321,7 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
     const branchMeta = RBAC_BRANCH_META.find((b) => b.key === sub.branch);
     const rows = Array.isArray(p.rows) ? (p.rows as Array<Record<string, unknown>>) : null;
     const accItems = Array.isArray(p.items)
-      ? (p.items as Array<{ desc?: string; amt?: number }>)
+      ? (p.items as Array<{ desc?: string; amt?: number; qty?: number; unit?: string }>)
       : null;
 
     const pairs: Array<[string, string]> = [
@@ -451,8 +451,15 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                   key={idx}
                   className="px-3 py-1.5 text-xs flex items-center justify-between gap-2"
                 >
-                  <span className="font-semibold text-slate-800">{it.desc || 'বিবরণ'}</span>
-                  <span className="font-bold text-slate-900 tabular-nums">
+                  <span className="font-semibold text-slate-800">
+                    {it.desc || 'বিবরণ'}
+                    {it.qty && Number(it.qty) > 0 ? (
+                      <span className="ml-1.5 text-[11px] font-bold text-indigo-700">
+                        ({toBnDigits(it.qty)} {it.unit || 'টি'})
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="font-bold text-slate-900 tabular-nums shrink-0">
                     {formatBnMoney(Number(it.amt || 0))} টাকা
                   </span>
                 </div>

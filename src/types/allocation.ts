@@ -794,6 +794,13 @@ export interface AccountsReg1Row {
 export interface AccountsBillItem {
   desc: string;
   amt: number;
+  qty?: number;
+  unit?: string;
+  productName?: string;
+  memoNo?: string;
+  memoDate?: string;
+  vendorName?: string;
+  memoDesc?: string;
 }
 
 export interface AccountsBillDeduction {

@@ -105,7 +105,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
   const [editSalaryRows, setEditSalaryRows] = useState<
     Array<{ code: string; name: string; amtStr: string }>
   >([]);
-  const [editItems, setEditItems] = useState<Array<{ desc: string; amtStr: string }>>([]);
+  const [editItems, setEditItems] = useState<Array<{ desc: string; amtStr: string; qtyStr: string; unit: string }>>([]);
   const [editDeds, setEditDeds] = useState<
     Array<{ code: string; name: string; amtStr: string; manual?: boolean }>
   >([]);
@@ -332,10 +332,15 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
       setEditSalaryRows([]);
       setEditEmpEntries([]);
       const items = (b.items && b.items.length > 0 ? b.items : [{ desc: '', amt: 0 }]).map(
-        (it) => ({
-          desc: it.desc || '',
-          amtStr: accNum(it.amt) > 0 ? formatEditableMoneyStr(it.amt) : '0',
-        })
+        (it) => {
+          const q = accNum(it.qty);
+          return {
+            desc: it.desc || '',
+            amtStr: accNum(it.amt) > 0 ? formatEditableMoneyStr(it.amt) : '0',
+            qtyStr: q > 0 ? (Number.isInteger(q) ? String(q) : String(Math.round(q * 100) / 100)) : '',
+            unit: String(it.unit || ''),
+          };
+        }
       );
       setEditItems(items);
     }
@@ -572,10 +577,16 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
       };
     }
 
-    const cleanItems: AccountsBillItem[] = editItems.map((it) => ({
-      desc: it.desc.trim(),
-      amt: k2(Math.max(0, accNum(it.amtStr))),
-    }));
+    const cleanItems: AccountsBillItem[] = editItems.map((it) => {
+      const q = accNum(it.qtyStr);
+      const cleanUnit = it.unit.trim();
+      return {
+        desc: it.desc.trim(),
+        amt: k2(Math.max(0, accNum(it.amtStr))),
+        ...(q > 0 ? { qty: k2(q) } : {}),
+        ...(cleanUnit ? { unit: cleanUnit } : {}),
+      };
+    });
 
     return {
       ...activeBill,
@@ -1198,7 +1209,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
                     <button
                       type="button"
                       onClick={() =>
-                        setEditItems((prev) => [...prev, { desc: '', amtStr: '0' }])
+                        setEditItems((prev) => [...prev, { desc: '', amtStr: '0', qtyStr: '', unit: '' }])
                       }
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-[11px] font-bold cursor-pointer"
                     >
@@ -1208,7 +1219,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
                   </div>
                   <div className="space-y-1.5">
                     {editItems.map((it, idx) => (
-                      <div key={idx} className="flex items-center gap-2">
+                      <div key={idx} className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
                         <input
                           type="text"
                           value={it.desc}
@@ -1220,7 +1231,35 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
                             )
                           }
                           placeholder="খরচের বিবরণ"
-                          className="flex-1 min-h-[34px] rounded-lg border border-slate-300 px-2.5 py-1"
+                          className="flex-1 min-w-[160px] min-h-[34px] rounded-lg border border-slate-300 px-2.5 py-1"
+                        />
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={it.qtyStr}
+                          onChange={(e) =>
+                            setEditItems((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, qtyStr: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder="পরিমাণ"
+                          title="পণ্যের সংখ্যা"
+                          className="w-16 min-h-[34px] rounded-lg border border-slate-300 px-1.5 py-1 text-center font-bold tabular-nums"
+                        />
+                        <input
+                          type="text"
+                          value={it.unit}
+                          onChange={(e) =>
+                            setEditItems((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, unit: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder="একক"
+                          className="w-16 min-h-[34px] rounded-lg border border-slate-300 px-1.5 py-1 text-center text-xs"
                         />
                         <input
                           type="text"
@@ -1233,7 +1272,7 @@ export const AccountsBillWithdrawalView: React.FC<AccountsBillWithdrawalViewProp
                               )
                             )
                           }
-                          className="w-28 min-h-[34px] rounded-lg border border-slate-300 px-2 py-1 text-right font-bold tabular-nums"
+                          className="w-24 min-h-[34px] rounded-lg border border-slate-300 px-2 py-1 text-right font-bold tabular-nums"
                         />
                         {editItems.length > 1 && (
                           <button

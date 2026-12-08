@@ -23,6 +23,7 @@ import {
   Search,
   ShieldCheck,
   Sliders,
+  Smartphone,
   Sparkles,
   Trash2,
   Upload,
@@ -97,6 +98,8 @@ import {
 import { AdminAccessPanel } from './AdminAccessPanel';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { SourceCodeCopyModal } from './SourceCodeCopyModal';
+import { ENTRY_ANDROID_CONFIG } from '../entry-app/entryAndroidConfig';
+import { EntryApkExportModal } from '../entry-app/EntryApkExportModal';
 
 export type SettingsTabKey = 'sheets' | 'templates' | 'officer' | 'master' | 'admin' | 'android';
 
@@ -550,6 +553,8 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
   const [apkDownloading, setApkDownloading] = useState(false);
   const [sourceZipDownloading, setSourceZipDownloading] = useState(false);
   const [showSourceModal, setShowSourceModal] = useState(false);
+  const [sourceModalScope, setSourceModalScope] = useState<'web' | 'android' | 'entry-android'>('web');
+  const [showEntryApkExportModal, setShowEntryApkExportModal] = useState(false);
   const [zipDownloadStatus, setZipDownloadStatus] = useState<{
     ok: boolean;
     text: string;
@@ -4597,7 +4602,10 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
 
             <button
               type="button"
-              onClick={() => setShowSourceModal(true)}
+              onClick={() => {
+                setSourceModalScope('web');
+                setShowSourceModal(true);
+              }}
               className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 px-4 py-2 font-bold text-white cursor-pointer"
             >
               <FileCode2 className="h-4 w-4 text-rose-400" />
@@ -5087,6 +5095,85 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
             </div>
           </div>
 
+          {/* DEDICATED ENTRY USER APP CODE, APK & GITHUB PUSH SECTION */}
+          <div className="rounded-2xl border-2 border-emerald-400 bg-gradient-to-br from-emerald-50 via-white to-teal-50 p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <div className="h-10 w-10 rounded-xl bg-emerald-700 text-white flex items-center justify-center shrink-0">
+                  <Smartphone className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h4 className="text-sm sm:text-base font-extrabold text-emerald-950">
+                      স্বতন্ত্র এন্ট্রি ইউজার অ্যাপ — আলাদা কোড, APK ও GitHub পুশ
+                    </h4>
+                    <span className="rounded-md bg-emerald-700 text-white px-2 py-0.5 text-[10px] font-mono font-bold">
+                      {ENTRY_ANDROID_CONFIG.packageName}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-700 mt-1 leading-relaxed">
+                    ৩ শাখার (উপজেলা, এলএসডি ও অর্থ) এন্ট্রি অপারেটরদের জন্য সম্পূর্ণ আলাদা APK ও GitHub রিপোজিটরি (<code className="font-mono font-bold">khaddo-boraddo-entry</code>)। আপনার ফোনে আগে থেকে ইনস্টল করা মূল অ্যাপ থেকে যে যে অ্যাক্সেস দেওয়া হবে, তা এই এন্ট্রি অ্যাপে স্বয়ংক্রিয়ভাবে চালু ও প্রদর্শিত হবে।
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setShowEntryApkExportModal(true)}
+                className="min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 px-4 py-2 text-xs sm:text-sm font-extrabold text-white cursor-pointer shadow-sm"
+              >
+                <Upload className="h-4 w-4" />
+                <span>GitHub-এ এন্ট্রি অ্যাপ পুশ ও APK বানান</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSourceModalScope('entry-android');
+                  setShowSourceModal(true);
+                }}
+                className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 px-4 py-2 text-xs font-extrabold text-white cursor-pointer"
+              >
+                <FileCode2 className="h-4 w-4 text-emerald-400" />
+                <span>এন্ট্রি ইউজারের আলাদা কোড দেখুন ও কপি</span>
+              </button>
+
+              <a
+                href={`${apiBaseOrigin}/api/entry-app/build-android-project?appName=${encodeURIComponent(
+                  ENTRY_ANDROID_CONFIG.appName
+                )}&packageName=${encodeURIComponent(ENTRY_ANDROID_CONFIG.packageName)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-emerald-400 bg-white hover:bg-emerald-50 px-3.5 py-2 text-xs font-extrabold text-emerald-950"
+              >
+                <Download className="h-4 w-4 text-emerald-700" />
+                <span>এন্ট্রি APK প্রজেক্ট (.zip)</span>
+              </a>
+
+              <a
+                href={`${apiBaseOrigin}/api/entry-app/download-source-zip?scope=full`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3.5 py-2 text-xs font-bold text-slate-800"
+              >
+                <Download className="h-4 w-4" />
+                <span>এন্ট্রি সোর্স (.zip)</span>
+              </a>
+
+              <a
+                href={`${serverBase}/entry.html`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 px-3.5 py-2 text-xs font-bold text-indigo-950"
+              >
+                <ExternalLink className="h-4 w-4 text-indigo-700" />
+                <span>এন্ট্রি অ্যাপ ওয়েব খুলুন (/entry.html)</span>
+              </a>
+            </div>
+          </div>
+
           <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-slate-800 space-y-1.5">
             <div className="font-extrabold text-amber-950">
               GitHub-এ বিল্ড এরর (✗) এড়িয়ে সঠিকভাবে APK বানানোর নিয়ম:
@@ -5125,6 +5212,16 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
         onClose={() => setShowSourceModal(false)}
         apkAppName={apkAppName}
         apkPackageName={apkPackage}
+        initialScope={sourceModalScope}
+      />
+
+      <EntryApkExportModal
+        open={showEntryApkExportModal}
+        onClose={() => setShowEntryApkExportModal(false)}
+        onOpenCodeViewer={() => {
+          setSourceModalScope('entry-android');
+          setShowSourceModal(true);
+        }}
       />
     </div>
   );
