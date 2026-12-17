@@ -524,19 +524,27 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
         if (validIso) setUnoDate(validIso);
 
         const extracted = ocrRes.allocations || [];
+        let matchedProjCount = 0;
         if (extracted.length > 0) {
           setDraftByProject((prev) => {
             const next = { ...prev };
             for (const row of extracted) {
               let bestItem: EnrichedPendingProject | null = null;
               let bestScore = 0;
+              const candProjName = (row.projectName || '').trim() || (row.recipientName || '').trim();
               for (const ep of allPendingProjects) {
                 const p = ep.project;
                 const noBonus =
-                  row.projectNo && normMemoNo(row.projectNo) === normMemoNo(p.projectNo) ? 80 : 0;
+                  row.projectNo &&
+                  normMemoNo(bnToEnDigits(row.projectNo)) === normMemoNo(bnToEnDigits(p.projectNo))
+                    ? 80
+                    : 0;
                 const sc =
                   noBonus +
-                  scoreMatch(row.projectName, p.projectName) +
+                  Math.max(
+                    scoreMatch(candProjName, p.projectName),
+                    scoreMatch(row.projectName || '', p.projectName)
+                  ) +
                   scoreMatch(row.recipientName, p.presidentName) * 0.6 +
                   (scoreMatch(row.unionName, p.unionName) >= 40 ? 20 : 0);
                 if (sc > bestScore) {
@@ -544,7 +552,8 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                   bestItem = ep;
                 }
               }
-              if (bestItem && bestScore >= 30) {
+              if (bestItem && bestScore >= 25) {
+                matchedProjCount += 1;
                 const qtyVal =
                   row.allocationQtyMt > 0 ? round3(row.allocationQtyMt) : bestItem.pendingQty;
                 next[bestItem.project.id] = {
@@ -553,7 +562,12 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                   presidentName:
                     (row.recipientName || '').trim() || bestItem.project.presidentName || '',
                   qty: qtyVal.toFixed(3),
-                  comment: prev[bestItem.project.id]?.comment || '',
+                  comment:
+                    prev[bestItem.project.id]?.comment ||
+                    ((row.projectName || '').trim() &&
+                    scoreMatch(row.projectName, bestItem.project.projectName) < 60
+                      ? row.projectName.trim()
+                      : ''),
                 };
               }
             }
@@ -561,7 +575,13 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
           });
         }
 
-        setFeedback({ ok: true, text: 'পত্রের তথ্য বসানো হয়েছে। যাচাই করে সংরক্ষণ করুন।' });
+        setFeedback({
+          ok: true,
+          text:
+            extracted.length > 0 && matchedProjCount === 0
+              ? `স্মারক বসানো হয়েছে, তবে স্ক্যান করা প্রকল্প (${(extracted[0]?.projectName || extracted[0]?.recipientName || '').slice(0, 60)}) পেন্ডিং ডিসি তালিকায় পাওয়া যায়নি। ডিসি ধাপে প্রকল্প যোগ করে আবার স্ক্যান করুন।`
+              : 'পত্রের তথ্য বসানো হয়েছে। যাচাই করে সংরক্ষণ করুন।',
+        });
       };
 
       const scannedUnoMemo = (ocrRes.memoNo || '').trim();

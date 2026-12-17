@@ -55,9 +55,24 @@ export function logoutCollabSession(): void {
   notifySessionChange();
 }
 
+function isCollabWarmupHtml(rawText: string): boolean {
+  const lower = (rawText || '').toLowerCase();
+  return (
+    lower.includes('starting server...') ||
+    lower.includes('please wait while your application starts') ||
+    lower.includes('cookie check')
+  );
+}
+
 function parseJsonStrict<T>(rawText: string, status: number, transportError?: string): T {
   const trimmed = (rawText || '').trim();
   if (trimmed.startsWith('<')) {
+    if (
+      trimmed.toLowerCase().includes('starting server...') ||
+      trimmed.toLowerCase().includes('please wait while your application starts')
+    ) {
+      throw new Error('মূল সার্ভার এখন চালু হচ্ছে। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।');
+    }
     throw new Error(
       isAndroidWebViewOrigin()
         ? 'APK থেকে সার্ভারের সাথে সংযোগ অনুমোদিত হয়নি (সাইন-ইন/কুকি-চেক পেজ এসেছে)। মূল অ্যাপের Share App ("Anyone with link") চালু রাখুন এবং পুরনো APK হলে নতুন আপডেটেড APK ইনস্টল করুন।'
@@ -104,8 +119,18 @@ async function collabFetch<T>(
 
   const jsonBody = body !== undefined ? JSON.stringify(body) : '';
   if (isAndroidWebViewOrigin() && hasAndroidNativeHttpBridge()) {
-    const nativeRes = await callAndroidNativeHttp(method, url, jsonBody, headers);
-    return parseJsonStrict<T>(nativeRes.text, nativeRes.status, nativeRes.error);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const nativeRes = await callAndroidNativeHttp(method, url, jsonBody, headers);
+      if (
+        attempt < 2 &&
+        nativeRes.text.trim().startsWith('<') &&
+        isCollabWarmupHtml(nativeRes.text)
+      ) {
+        await new Promise((r) => window.setTimeout(r, 2200));
+        continue;
+      }
+      return parseJsonStrict<T>(nativeRes.text, nativeRes.status, nativeRes.error);
+    }
   }
 
   const controller = new AbortController();
@@ -116,6 +141,7 @@ async function collabFetch<T>(
     const res = await fetch(url, {
       method,
       headers,
+      cache: 'no-store',
       ...(body !== undefined ? { body: jsonBody } : {}),
       signal: controller.signal,
     });
@@ -351,6 +377,37 @@ export async function reviewSubmissions(params: {
     submissions: PendingEntrySubmission[];
   }>('POST', '/api/collab/submissions/review', params, true);
   return { updatedIds: res.updatedIds, submissions: res.submissions };
+}
+
+export async function rowActionSubmission(
+  submissionId: string,
+  params: {
+    action: 'save_edit' | 'approve_rows' | 'return_rows';
+    rowIndices?: number[];
+    reviewNote?: string;
+    category?: AllocationCategory;
+    memoNo?: string;
+    entryDate?: string;
+    summaryTitle?: string;
+    summaryQtyOrAmt?: string;
+    payload?: Record<string, unknown>;
+  }
+): Promise<{
+  submission: PendingEntrySubmission;
+  createdSplit?: PendingEntrySubmission;
+  submissions: PendingEntrySubmission[];
+}> {
+  const res = await collabFetch<{
+    ok: true;
+    submission: PendingEntrySubmission;
+    createdSplit?: PendingEntrySubmission;
+    submissions: PendingEntrySubmission[];
+  }>('POST', `/api/collab/submissions/${encodeURIComponent(submissionId)}/row-action`, params, true);
+  return {
+    submission: res.submission,
+    ...(res.createdSplit ? { createdSplit: res.createdSplit } : {}),
+    submissions: res.submissions,
+  };
 }
 
 export async function deleteSubmission(submissionId: string): Promise<void> {

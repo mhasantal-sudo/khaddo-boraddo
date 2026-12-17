@@ -84,6 +84,7 @@ import {
   reconcileChallansAndDOs,
   recoverMissingChallansFromDOs,
   sortChallansCleanly,
+  syncDeletedTombstonesDelta,
   writeAllocationDatabaseToAppsScript,
   writeAllocationDatabaseToOAuthSheet,
 } from '../shared/allocSheetsSync';
@@ -164,11 +165,16 @@ import {
 } from '../shared/googleAuth';
 import { extractSpreadsheetId, GoogleAuthExpiredError } from '../shared/googleSheetsSync';
 import {
+  flushNativePhoneStorageWrites,
   loadDurableDbRecord,
+  loadDurableDeletedKeys,
   loadDurableSnapshots,
+  loadDurableSyncBaseline,
   loadDurableSyncMeta,
   saveDurableDbRecord,
+  saveDurableDeletedKeys,
   saveDurableSnapshots,
+  saveDurableSyncBaseline,
   saveDurableSyncMeta,
 } from '../shared/offlineDbStorage';
 import {
@@ -184,6 +190,32 @@ export function buildSharedMasterReferenceBundle(
   db: AllocationDatabase
 ): SharedMasterReferenceBundle {
   const acc = ensureAccountsData(db.accounts, db.officer);
+  const {
+    signatureImageUrl: _omitSig,
+    lockPin: _omitPin,
+    reportSignatureHeightPx: _omitRepSigH,
+    registerSignatureHeightPx: _omitRegSigH,
+    ...safeOfficerDisplay
+  } = db.officer || DEFAULT_OFFICER_PROFILE;
+  void _omitSig;
+  void _omitPin;
+  void _omitRepSigH;
+  void _omitRegSigH;
+
+  const unsignedTemplates: Partial<Record<ReportTemplateId, ReportTemplateConfig>> = {};
+  if (db.templates) {
+    (Object.keys(db.templates) as ReportTemplateId[]).forEach((tplId) => {
+      const tpl = db.templates[tplId];
+      if (tpl) {
+        unsignedTemplates[tplId] = {
+          ...tpl,
+          showSignature: false,
+          showCopySignature: false,
+        };
+      }
+    });
+  }
+
   return {
     updatedAt: new Date().toISOString(),
     officeLine1: db.officer.officeLine1 || 'উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়',
@@ -200,6 +232,10 @@ export function buildSharedMasterReferenceBundle(
     unions: db.officer.unions || [],
     defaultFiscalYear: db.officer.defaultFiscalYear,
     customFiscalYears: db.officer.customFiscalYears,
+    officerDisplay: safeOfficerDisplay,
+    templates: unsignedTemplates,
+    reportMemos: db.reportMemos || {},
+    allocOrderForms: db.allocOrderForms || {},
     ministryAllocations: (db.ministryAllocations || []).map((m) => ({
       id: m.id,
       category: m.category,
@@ -312,6 +348,7 @@ export function buildSharedMasterReferenceBundle(
       dealerAllocationId: d.dealerAllocationId,
       projectNo: d.projectNo,
     })),
+    challans: db.challans || [],
     lsdReceiptSectors: db.lsdReceiptSectors || [...DEFAULT_LSD_RECEIPT_SECTORS],
     lsdKhamars: (db.lsdKhamars || []).map((k) => ({
       id: k.id,
@@ -329,11 +366,14 @@ export function buildSharedMasterReferenceBundle(
       initialQty: k.initialQty,
       shortfallQty: k.shortfallQty,
     })),
+    lsdDeliveries: db.lsdDeliveries || [],
+    lsdEmptyBags: db.lsdEmptyBags || [],
     lsdSettings: db.lsdSettings || { ...DEFAULT_LSD_SETTINGS },
     accountsSectors: acc.sectors,
     accountsTaxRates: acc.taxRates,
     accountsPayMaster: acc.payMaster,
     accountsFy: acc.settings.fy,
+    accounts: acc,
   };
 }
 
@@ -344,6 +384,7 @@ const STORAGE_SHEETS_KEY = 'khaddo_boraddo_sheets_v1';
 const STORAGE_PENDING_PUSH_KEY = 'khaddo_boraddo_pending_push_v1';
 const STORAGE_SNAPSHOTS_KEY = 'khaddo_boraddo_snapshots_v1';
 const STORAGE_DELETED_CHALLAN_KEYS_KEY = 'khaddo_boraddo_deleted_challans_v1';
+const STORAGE_DELETED_SYNC_KEYS_KEY = 'khaddo_boraddo_deleted_sync_keys_v1';
 const STORAGE_MANUAL_CHALLAN_LOCKS_KEY = 'khaddo_boraddo_manual_challan_locks_v1';
 const STORAGE_SYNCED_BASELINE_KEY = 'khaddo_boraddo_synced_baseline_v1';
 const LEGACY_GRAIN_SHEETS_KEY = 'khaddo_stock_gsheets_config_v1';
@@ -369,11 +410,15 @@ function loadSyncedBaselineMap(): Record<string, string> | null {
 }
 
 function saveSyncedBaselineMap(map: Record<string, string>): void {
+  void saveDurableSyncBaseline(map);
   try {
     if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(STORAGE_SYNCED_BASELINE_KEY, JSON.stringify(map));
+    const serialized = JSON.stringify(map);
+    if (serialized.length <= 450_000) {
+      localStorage.setItem(STORAGE_SYNCED_BASELINE_KEY, serialized);
+    }
   } catch {
-    // ignore quota errors
+    // ignore quota errors; durable IndexedDB + Android filesDir already stored full baseline
   }
 }
 
@@ -422,15 +467,23 @@ function hasDatabaseContent(db: AllocationDatabase | null | undefined): boolean 
 
 function persistActiveDbToLocalStorage(db: AllocationDatabase): boolean {
   if (typeof localStorage === 'undefined') return false;
-  const serialized = JSON.stringify(db);
   try {
+    const serialized = JSON.stringify(db);
+    // Avoid blocking Android WebView's 5MB localStorage when durable IndexedDB + filesDir already stores full DB
+    if (serialized.length > 2_600_000) {
+      return false;
+    }
     localStorage.setItem(STORAGE_DB_KEY, serialized);
     return true;
   } catch {
     try {
       localStorage.removeItem(STORAGE_SNAPSHOTS_KEY);
-      localStorage.setItem(STORAGE_DB_KEY, serialized);
-      return true;
+      const serialized = JSON.stringify(db);
+      if (serialized.length <= 2_600_000) {
+        localStorage.setItem(STORAGE_DB_KEY, serialized);
+        return true;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -450,20 +503,12 @@ function loadInitialSnapshots(): AllocationDbSnapshot[] {
 }
 
 function persistSnapshots(list: AllocationDbSnapshot[]): void {
-  const full = list.slice(0, 12);
-  void saveDurableSnapshots(full);
-  if (typeof localStorage === 'undefined') return;
-  let trimmed = full.slice(0, 2);
-  while (trimmed.length > 0) {
-    try {
-      localStorage.setItem(STORAGE_SNAPSHOTS_KEY, JSON.stringify(trimmed));
-      return;
-    } catch {
-      trimmed = trimmed.slice(0, trimmed.length - 1);
-    }
-  }
+  // Store snapshots strictly in non-blocking IndexedDB + native phone storage (never stall main thread with 5MB localStorage)
+  void saveDurableSnapshots(list.slice(0, 12));
   try {
-    localStorage.removeItem(STORAGE_SNAPSHOTS_KEY);
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_SNAPSHOTS_KEY)) {
+      localStorage.removeItem(STORAGE_SNAPSHOTS_KEY);
+    }
   } catch {
     // ignore
   }
@@ -481,13 +526,39 @@ function loadDeletedChallanKeys(): Set<string> {
   }
 }
 
-function persistDeletedChallanKeys(keys: Set<string>): void {
+function loadDeletedSyncKeys(): Set<string> {
+  try {
+    if (typeof localStorage === 'undefined') return new Set();
+    const raw = localStorage.getItem(STORAGE_DELETED_SYNC_KEYS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function persistDeletedChallanKeys(keys: Set<string>, syncKeys?: Set<string>): void {
+  void saveDurableDeletedKeys({
+    deletedSyncKeys: syncKeys ? Array.from(syncKeys) : [],
+    deletedChallanKeys: Array.from(keys),
+  });
   try {
     if (typeof localStorage === 'undefined') return;
     if (keys.size === 0) {
       localStorage.removeItem(STORAGE_DELETED_CHALLAN_KEYS_KEY);
     } else {
       localStorage.setItem(STORAGE_DELETED_CHALLAN_KEYS_KEY, JSON.stringify(Array.from(keys)));
+    }
+    if (syncKeys) {
+      if (syncKeys.size === 0) {
+        localStorage.removeItem(STORAGE_DELETED_SYNC_KEYS_KEY);
+      } else {
+        const serialized = JSON.stringify(Array.from(syncKeys));
+        if (serialized.length <= 250_000) {
+          localStorage.setItem(STORAGE_DELETED_SYNC_KEYS_KEY, serialized);
+        }
+      }
     }
   } catch {
     // ignore
@@ -1185,11 +1256,8 @@ export function useAllocationStore() {
     localRevisionRef.current = syncedRevisionRef.current + 1;
     saveLocalRevision(localRevisionRef.current);
   }
-  const lastSyncedDbJsonRef = useRef<string>(
-    loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current
-      ? ''
-      : JSON.stringify(db)
-  );
+  const lsMirrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lsMirrorPendingDbRef = useRef<AllocationDatabase | null>(null);
   const autoPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryAttemptRef = useRef<number>(0);
@@ -1198,8 +1266,24 @@ export function useAllocationStore() {
   const touchedMainChallansRef = useRef(false);
   const hadNonEmptyDbRef = useRef(hasDatabaseContent(db));
   const deletedChallanKeysRef = useRef<Set<string>>(loadDeletedChallanKeys());
+  const deletedSyncKeysRef = useRef<Set<string>>(loadDeletedSyncKeys());
   const baselineMapRef = useRef<Record<string, string> | null>(loadSyncedBaselineMap());
+  const snapshotsRef = useRef<AllocationDbSnapshot[]>(snapshots);
   const idbHydrationPromiseRef = useRef<Promise<void> | null>(null);
+  const initialRemotePullDoneRef = useRef(false);
+
+  const flushLocalStorageMirror = useCallback(() => {
+    if (lsMirrorTimerRef.current) {
+      clearTimeout(lsMirrorTimerRef.current);
+      lsMirrorTimerRef.current = null;
+    }
+    const pendingDb = lsMirrorPendingDbRef.current;
+    if (pendingDb) {
+      lsMirrorPendingDbRef.current = null;
+      persistActiveDbToLocalStorage(pendingDb);
+    }
+    flushNativePhoneStorageWrites();
+  }, []);
 
   const setDb = useCallback(
     (
@@ -1216,12 +1300,22 @@ export function useAllocationStore() {
       if (!opts?.skipBump) {
         localRevisionRef.current += 1;
         saveLocalRevision(localRevisionRef.current);
+        if (!opts?.markClean) {
+          const tombstoneChanged = syncDeletedTombstonesDelta(
+            prev,
+            next,
+            deletedSyncKeysRef.current,
+            deletedChallanKeysRef.current
+          );
+          if (tombstoneChanged) {
+            persistDeletedChallanKeys(deletedChallanKeysRef.current, deletedSyncKeysRef.current);
+          }
+        }
       }
       const isClean = Boolean(opts?.markClean);
       if (isClean) {
         syncedRevisionRef.current = localRevisionRef.current;
         saveSyncedRevision(syncedRevisionRef.current);
-        lastSyncedDbJsonRef.current = JSON.stringify(next);
         savePendingPushFlag(false);
         setHasPendingSheetSync(false);
         retryAttemptRef.current = 0;
@@ -1230,7 +1324,7 @@ export function useAllocationStore() {
         setHasPendingSheetSync(true);
         retryAttemptRef.current = 0;
       }
-      persistActiveDbToLocalStorage(next);
+      // Write immediately to non-blocking IndexedDB + native phone storage; mirror to localStorage off the main tap path
       void saveDurableDbRecord(next, localRevisionRef.current);
       void saveDurableSyncMeta({
         pendingPush: !isClean && (loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current),
@@ -1288,6 +1382,7 @@ export function useAllocationStore() {
         return prev;
       }
       const next = [snap, ...prev].slice(0, 12);
+      snapshotsRef.current = next;
       persistSnapshots(next);
       return next;
     });
@@ -1301,6 +1396,10 @@ export function useAllocationStore() {
   }, [db]);
 
   useEffect(() => {
+    snapshotsRef.current = snapshots;
+  }, [snapshots]);
+
+  useEffect(() => {
     sheetsConfigRef.current = sheetsConfig;
   }, [sheetsConfig]);
 
@@ -1309,25 +1408,94 @@ export function useAllocationStore() {
   }, [googleAccessToken]);
 
   useEffect(() => {
-    persistActiveDbToLocalStorage(db);
-    void saveDurableDbRecord(db, localRevisionRef.current);
+    lsMirrorPendingDbRef.current = db;
+    if (lsMirrorTimerRef.current) {
+      clearTimeout(lsMirrorTimerRef.current);
+    }
+    lsMirrorTimerRef.current = setTimeout(() => {
+      lsMirrorTimerRef.current = null;
+      const target = lsMirrorPendingDbRef.current;
+      if (!target) return;
+      lsMirrorPendingDbRef.current = null;
+      const wIdle = (window as unknown as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => void })
+        .requestIdleCallback;
+      if (typeof wIdle === 'function') {
+        wIdle(() => persistActiveDbToLocalStorage(target), { timeout: 1200 });
+      } else {
+        persistActiveDbToLocalStorage(target);
+      }
+    }, 520);
+    return () => {
+      if (lsMirrorTimerRef.current) {
+        clearTimeout(lsMirrorTimerRef.current);
+        lsMirrorTimerRef.current = null;
+      }
+    };
   }, [db]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const onHiddenOrLeave = () => {
+      if (document.visibilityState === 'hidden') {
+        flushLocalStorageMirror();
+      }
+    };
+    window.addEventListener('pagehide', flushLocalStorageMirror);
+    window.addEventListener('beforeunload', flushLocalStorageMirror);
+    document.addEventListener('visibilitychange', onHiddenOrLeave);
+    return () => {
+      flushLocalStorageMirror();
+      window.removeEventListener('pagehide', flushLocalStorageMirror);
+      window.removeEventListener('beforeunload', flushLocalStorageMirror);
+      document.removeEventListener('visibilitychange', onHiddenOrLeave);
+    };
+  }, [flushLocalStorageMirror]);
 
   useEffect(() => {
     if (!idbHydrationPromiseRef.current) {
       idbHydrationPromiseRef.current = (async () => {
         try {
-          const [idbRec, idbMeta, idbSnaps] = await Promise.all([
+          const [idbRec, idbMeta, idbSnaps, idbBaseline, idbDeleted] = await Promise.all([
             loadDurableDbRecord(),
             loadDurableSyncMeta(),
             loadDurableSnapshots(),
+            loadDurableSyncBaseline(),
+            loadDurableDeletedKeys(),
           ]);
+
+          if (idbBaseline && (!baselineMapRef.current || Object.keys(idbBaseline).length >= Object.keys(baselineMapRef.current).length)) {
+            baselineMapRef.current = idbBaseline;
+          } else if (baselineMapRef.current) {
+            void saveDurableSyncBaseline(baselineMapRef.current);
+          }
+
+          if (idbDeleted) {
+            let mergedDeleted = false;
+            for (const k of idbDeleted.deletedSyncKeys) {
+              if (k && !deletedSyncKeysRef.current.has(k)) {
+                deletedSyncKeysRef.current.add(k);
+                mergedDeleted = true;
+              }
+            }
+            for (const ck of idbDeleted.deletedChallanKeys) {
+              if (ck && !deletedChallanKeysRef.current.has(ck)) {
+                deletedChallanKeysRef.current.add(ck);
+                mergedDeleted = true;
+              }
+            }
+            if (mergedDeleted) {
+              persistDeletedChallanKeys(deletedChallanKeysRef.current, deletedSyncKeysRef.current);
+            }
+          }
 
           if (idbSnaps.length > 0) {
             setSnapshots((prev) => {
-              if (idbSnaps.length >= prev.length) return idbSnaps;
-              const seen = new Set(prev.map((s) => s.id));
-              return [...prev, ...idbSnaps.filter((s) => !seen.has(s.id))].slice(0, 12);
+              const nextSnaps =
+                idbSnaps.length >= prev.length
+                  ? idbSnaps
+                  : [...prev, ...idbSnaps.filter((s) => !new Set(prev.map((x) => x.id)).has(s.id))].slice(0, 12);
+              snapshotsRef.current = nextSnaps;
+              return nextSnaps;
             });
           }
 
@@ -1353,16 +1521,17 @@ export function useAllocationStore() {
               const pending =
                 Boolean(idbMeta?.pendingPush) ||
                 loadPendingPushFlag() ||
-                localRevisionRef.current > resolvedSyncedRev;
+                localRevisionRef.current > resolvedSyncedRev ||
+                deletedSyncKeysRef.current.size > 0 ||
+                deletedChallanKeysRef.current.size > 0;
               savePendingPushFlag(pending);
               setHasPendingSheetSync(pending);
-              lastSyncedDbJsonRef.current = pending ? '' : JSON.stringify(restored);
               hadNonEmptyDbRef.current = hadNonEmptyDbRef.current || hasDatabaseContent(restored);
               dbRef.current = restored;
-              persistActiveDbToLocalStorage(restored);
+              lsMirrorPendingDbRef.current = restored;
+              flushLocalStorageMirror();
               setDbState(restored);
             } else {
-              // Ensure IndexedDB catches up with fresh localStorage state
               if (idbMeta) {
                 if (idbMeta.syncedRevision > syncedRevisionRef.current) {
                   syncedRevisionRef.current = idbMeta.syncedRevision;
@@ -1371,7 +1540,6 @@ export function useAllocationStore() {
                 if (idbMeta.pendingPush && !loadPendingPushFlag()) {
                   savePendingPushFlag(true);
                   setHasPendingSheetSync(true);
-                  lastSyncedDbJsonRef.current = '';
                 }
               }
               void saveDurableDbRecord(dbRef.current, localRevisionRef.current);
@@ -1389,7 +1557,7 @@ export function useAllocationStore() {
         }
       })();
     }
-  }, []);
+  }, [flushLocalStorageMirror]);
 
   useEffect(() => {
     try {
@@ -1416,13 +1584,21 @@ export function useAllocationStore() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (localStorage.getItem('khaddo_boraddo_seed_loaded') === '1') return;
+    if (hasDatabaseContent(dbRef.current) || hadNonEmptyDbRef.current) {
+      localStorage.setItem('khaddo_boraddo_seed_loaded', '1');
+      return;
+    }
     fetch('/web-seed.json')
       .then((r) => (r.ok ? r.json() : null))
       .then((seed) => {
         if (!seed || typeof seed !== 'object') return;
+        if (hasDatabaseContent(dbRef.current) || hadNonEmptyDbRef.current) {
+          localStorage.setItem('khaddo_boraddo_seed_loaded', '1');
+          return;
+        }
         if (seed.db && typeof seed.db === 'object') {
           setDb(
-            (prev) => ({ ...prev, ...seed.db }),
+            (prev) => (hasDatabaseContent(prev) ? prev : { ...prev, ...seed.db }),
             { markClean: true, skipBump: true }
           );
         }
@@ -2600,8 +2776,10 @@ export function useAllocationStore() {
 
       touchedMainChallansRef.current = true;
       if (normNo) {
-        deletedChallanKeysRef.current.delete(`${normNo}::${input.challanType}`);
-        persistDeletedChallanKeys(deletedChallanKeysRef.current);
+        const ck = `${normNo}::${input.challanType}`;
+        deletedChallanKeysRef.current.delete(ck);
+        deletedSyncKeysRef.current.delete(`chl:${ck}`);
+        persistDeletedChallanKeys(deletedChallanKeysRef.current, deletedSyncKeysRef.current);
       }
 
       // Preserve same-row pairing (sourceRowId / dealerAllocationId) when linking tax challan to an existing DO or main challan
@@ -2687,7 +2865,9 @@ export function useAllocationStore() {
       if (target) {
         const delKey = targetNorm ? `${targetNorm}::${target.challanType}` : `id::${target.id}`;
         deletedChallanKeysRef.current.add(delKey);
-        persistDeletedChallanKeys(deletedChallanKeysRef.current);
+        deletedSyncKeysRef.current.add(`chl:${delKey}`);
+        if (target.id) deletedSyncKeysRef.current.add(`chl:${target.id}`);
+        persistDeletedChallanKeys(deletedChallanKeysRef.current, deletedSyncKeysRef.current);
       }
       const cleanedDos = target
         ? prev.doIssues.map((d) => {
@@ -5632,7 +5812,7 @@ export function useAllocationStore() {
         });
         const repairedAcc = recoverAndRepairSalaryBills(
           ensureAccountsData(res.accounts, curDb.officer),
-          loadInitialSnapshots()
+          snapshotsRef.current
         ).accounts;
         setDb((prev) => ({
           ...prev,
@@ -5842,7 +6022,7 @@ export function useAllocationStore() {
             ...nextDb,
             accounts: recoverAndRepairSalaryBills(
               ensureAccountsData(nextDb.accounts, nextDb.officer),
-              loadInitialSnapshots()
+              snapshotsRef.current
             ).accounts,
           };
         }
@@ -5853,7 +6033,7 @@ export function useAllocationStore() {
 
         touchedMainChallansRef.current = true;
         setDb(nextDb);
-        lastSyncedDbJsonRef.current = '';
+        savePendingPushFlag(true);
 
         const accCount =
           (nextDb.accounts?.reg1?.length || 0) +
@@ -6088,24 +6268,28 @@ export function useAllocationStore() {
           (d) => Boolean(cfg.lastSyncAt) && Boolean(d.createdAt) && d.createdAt > (cfg.lastSyncAt || '')
         );
         const isDirtyByFlagOrRev =
-          loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current;
-        const isDirtyByJson =
-          lastSyncedDbJsonRef.current !== '' &&
-          JSON.stringify(curDb) !== lastSyncedDbJsonRef.current;
+          loadPendingPushFlag() ||
+          localRevisionRef.current > syncedRevisionRef.current ||
+          deletedSyncKeysRef.current.size > 0 ||
+          deletedChallanKeysRef.current.size > 0;
         const hadUnsyncedLocal =
           isDirtyByFlagOrRev ||
           hasNewerLocalLsd ||
-          isDirtyByJson ||
           (!cfg.lastSyncAt && hasDatabaseContent(curDb));
 
         let needsPushBack = false;
-        if (hadUnsyncedLocal && hasDatabaseContent(curDb)) {
+        if (!hasDatabaseContent(nextDb) && hasDatabaseContent(curDb)) {
+          // NEVER allow an empty remote sheet to wipe existing phone/local data
+          nextDb = curDb;
+          needsPushBack = true;
+        } else if (hadUnsyncedLocal && hasDatabaseContent(curDb)) {
           const mergeRes = mergeAllocationDatabasesThreeWay(
             curDb,
             nextDb,
             baselineMapRef.current,
             {
               deletedChallanKeys: deletedChallanKeysRef.current,
+              deletedSyncKeys: deletedSyncKeysRef.current,
               respectLocalDeletions: isDirtyByFlagOrRev,
               preferRemoteOnBothModified: false,
             }
@@ -6123,7 +6307,7 @@ export function useAllocationStore() {
         if (nextDb.accounts) {
           const pullRepairRes = recoverAndRepairSalaryBills(
             ensureAccountsData(nextDb.accounts, nextDb.officer),
-            snapshots
+            snapshotsRef.current
           );
           if (pullRepairRes.recoveredOrRepairedCount > 0) {
             nextDb = { ...nextDb, accounts: pullRepairRes.accounts };
@@ -6140,11 +6324,11 @@ export function useAllocationStore() {
         const nextBaseline = buildSyncBaselineMap(nextDb);
         baselineMapRef.current = nextBaseline;
         saveSyncedBaselineMap(nextBaseline);
+        initialRemotePullDoneRef.current = true;
 
         if (needsPushBack) {
           touchedMainChallansRef.current = true;
           setDb(nextDb);
-          lastSyncedDbJsonRef.current = '';
         } else {
           touchedMainChallansRef.current = false;
           setDb(nextDb, { markClean: true });
@@ -6302,6 +6486,7 @@ export function useAllocationStore() {
                 baselineMapRef.current,
                 {
                   deletedChallanKeys: deletedChallanKeysRef.current,
+                  deletedSyncKeys: deletedSyncKeysRef.current,
                   respectLocalDeletions: true,
                   preferRemoteOnBothModified: false,
                 }
@@ -6324,7 +6509,6 @@ export function useAllocationStore() {
           }
         }
 
-        const snapshotJson = JSON.stringify(curDb);
         const pushStartRevision = localRevisionRef.current;
         const writeOpts = {
           skipChallansTab: false,
@@ -6378,15 +6562,12 @@ export function useAllocationStore() {
         pushSucceeded = true;
         syncedRevisionRef.current = Math.max(syncedRevisionRef.current, pushStartRevision);
         saveSyncedRevision(syncedRevisionRef.current);
-        lastSyncedDbJsonRef.current = snapshotJson;
 
         const pushedBaseline = buildSyncBaselineMap(curDb);
         baselineMapRef.current = pushedBaseline;
         saveSyncedBaselineMap(pushedBaseline);
 
-        const hasMidFlightEdits =
-          localRevisionRef.current > pushStartRevision ||
-          JSON.stringify(dbRef.current) !== snapshotJson;
+        const hasMidFlightEdits = localRevisionRef.current > pushStartRevision;
 
         if (hasMidFlightEdits) {
           savePendingPushFlag(true);
@@ -6395,11 +6576,13 @@ export function useAllocationStore() {
         } else {
           touchedMainChallansRef.current = false;
           deletedChallanKeysRef.current.clear();
-          persistDeletedChallanKeys(deletedChallanKeysRef.current);
+          deletedSyncKeysRef.current.clear();
+          persistDeletedChallanKeys(deletedChallanKeysRef.current, deletedSyncKeysRef.current);
           savePendingPushFlag(false);
           setHasPendingSheetSync(false);
           retryAttemptRef.current = 0;
         }
+        initialRemotePullDoneRef.current = true;
         void saveDurableSyncMeta({
           pendingPush: hasMidFlightEdits,
           syncedRevision: syncedRevisionRef.current,
@@ -6451,8 +6634,8 @@ export function useAllocationStore() {
         if (pushSucceeded && pendingAutoPushRef.current) {
           pendingAutoPushRef.current = false;
           if (
-            localRevisionRef.current > syncedRevisionRef.current ||
-            JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current
+            loadPendingPushFlag() ||
+            localRevisionRef.current > syncedRevisionRef.current
           ) {
             setTimeout(() => {
               void pushToGoogleSheet();
@@ -6738,8 +6921,7 @@ export function useAllocationStore() {
       );
       const pendingLocal =
         loadPendingPushFlag() ||
-        localRevisionRef.current > syncedRevisionRef.current ||
-        JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
+        localRevisionRef.current > syncedRevisionRef.current;
 
       if (pendingLocal && (finalTargetId || finalGasUrl) && isConfirmed) {
         const pushRes = await pushToGoogleSheet(finalGasUrl, finalTargetId, accessToken);
@@ -6782,7 +6964,10 @@ export function useAllocationStore() {
 
       const cfg = sheetsConfigRef.current;
       const hasDirtyOffline =
-        loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current;
+        loadPendingPushFlag() ||
+        localRevisionRef.current > syncedRevisionRef.current ||
+        deletedSyncKeysRef.current.size > 0 ||
+        deletedChallanKeysRef.current.size > 0;
       if (hasDirtyOffline) {
         setHasPendingSheetSync(true);
       }
@@ -6791,8 +6976,9 @@ export function useAllocationStore() {
         return;
       }
 
-      // If unsynced offline edits exist, pull & merge remote safely (preferring local edits) BEFORE pushing so Web & APK stay in parity.
+      // If unsynced offline edits/deletions exist, pull & merge safely first then push once without double pre-pull.
       if (hasDirtyOffline) {
+        let pulledSuccessfully = false;
         if (
           cfg.autoSync !== false &&
           (cfg.spreadsheetId ||
@@ -6800,13 +6986,14 @@ export function useAllocationStore() {
             cfg.challanSpreadsheetId ||
             cfg.challanAppsScriptUrl)
         ) {
-          await syncFromGoogleSheet(
+          const pullRes = await syncFromGoogleSheet(
             cfg.spreadsheetId,
             cfg.challanSpreadsheetId,
             cfg.challanAppsScriptUrl,
             undefined,
             cfg.appsScriptUrl
           );
+          pulledSuccessfully = pullRes.ok;
         }
         const targetId = extractSpreadsheetId(cfg.spreadsheetId);
         const gasUrl = String(cfg.appsScriptUrl || '').trim();
@@ -6815,7 +7002,12 @@ export function useAllocationStore() {
         const hasData = hasDatabaseContent(dbRef.current) || hadNonEmptyDbRef.current;
         const isConfirmed = hasEffectiveWriteConfirmation(cfg, targetId, gasUrl, hasData);
         if (cfg.autoSync !== false && canWrite && isConfirmed && hasData) {
-          await pushToGoogleSheet();
+          await pushToGoogleSheet(
+            undefined,
+            undefined,
+            undefined,
+            pulledSuccessfully ? { skipPrePull: true } : undefined
+          );
         }
         return;
       }
@@ -6869,10 +7061,8 @@ export function useAllocationStore() {
       return;
     }
 
-    const currentJson = JSON.stringify(dbRef.current);
     const isDirty =
-      localRevisionRef.current > syncedRevisionRef.current ||
-      currentJson !== lastSyncedDbJsonRef.current;
+      loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current;
 
     if (isDirty) {
       savePendingPushFlag(true);
@@ -6899,10 +7089,8 @@ export function useAllocationStore() {
     }
     autoPushTimerRef.current = setTimeout(() => {
       autoPushTimerRef.current = null;
-      const latestJson = JSON.stringify(dbRef.current);
       const stillDirty =
-        localRevisionRef.current > syncedRevisionRef.current ||
-        latestJson !== lastSyncedDbJsonRef.current;
+        loadPendingPushFlag() || localRevisionRef.current > syncedRevisionRef.current;
       if (!stillDirty) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (isPushingRef.current) {
@@ -6949,14 +7137,15 @@ export function useAllocationStore() {
     if (!canWrite || !isConfirmed || !hasData) return;
 
     const scheduleRetry = () => {
-      const delays = [12000, 25000, 45000, 60000];
+      const delays = [4000, 10000, 20000, 35000];
       const delay = delays[Math.min(retryAttemptRef.current, delays.length - 1)];
       retryPushTimerRef.current = setTimeout(async () => {
         retryPushTimerRef.current = null;
         const stillDirty =
           loadPendingPushFlag() ||
           localRevisionRef.current > syncedRevisionRef.current ||
-          JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
+          deletedSyncKeysRef.current.size > 0 ||
+          deletedChallanKeysRef.current.size > 0;
         if (!stillDirty) return;
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
           scheduleRetry();
@@ -7000,9 +7189,10 @@ export function useAllocationStore() {
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    const flushPendingPush = () => {
+    const flushPendingPush = (allowPullWhenClean = false) => {
       const cfg = sheetsConfigRef.current;
       if (cfg.autoSync === false) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const targetId = extractSpreadsheetId(cfg.spreadsheetId);
       const gasUrl = String(cfg.appsScriptUrl || '').trim();
       const token = tokenRef.current || getGoogleAccessToken();
@@ -7012,9 +7202,27 @@ export function useAllocationStore() {
       const isDirty =
         loadPendingPushFlag() ||
         localRevisionRef.current > syncedRevisionRef.current ||
-        JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
-      if (!hasData || !canWrite || !isConfirmed || !isDirty) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        deletedSyncKeysRef.current.size > 0 ||
+        deletedChallanKeysRef.current.size > 0;
+
+      if (!isDirty) {
+        if (
+          allowPullWhenClean &&
+          !initialRemotePullDoneRef.current &&
+          (targetId || gasUrl || cfg.challanSpreadsheetId || cfg.challanAppsScriptUrl)
+        ) {
+          void syncFromGoogleSheet(
+            cfg.spreadsheetId,
+            cfg.challanSpreadsheetId,
+            cfg.challanAppsScriptUrl,
+            undefined,
+            cfg.appsScriptUrl
+          );
+        }
+        return;
+      }
+
+      if (!hasData || !canWrite || !isConfirmed) return;
       if (autoPushTimerRef.current) {
         clearTimeout(autoPushTimerRef.current);
         autoPushTimerRef.current = null;
@@ -7025,27 +7233,37 @@ export function useAllocationStore() {
       }
       void pushToGoogleSheet();
     };
-    const onReconnectOrFocus = () => {
+    const onOnline = () => {
       retryAttemptRef.current = 0;
-      flushPendingPush();
+      flushPendingPush(true);
+    };
+    const onFocus = () => {
+      retryAttemptRef.current = 0;
+      flushPendingPush(false);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         retryAttemptRef.current = 0;
+        flushPendingPush(false);
+      } else {
+        flushLocalStorageMirror();
       }
-      flushPendingPush();
     };
-    window.addEventListener('online', onReconnectOrFocus);
-    window.addEventListener('focus', onReconnectOrFocus);
-    window.addEventListener('pagehide', flushPendingPush);
+    const onPageHide = () => {
+      flushLocalStorageMirror();
+      flushPendingPush(false);
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('pagehide', onPageHide);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      window.removeEventListener('online', onReconnectOrFocus);
-      window.removeEventListener('focus', onReconnectOrFocus);
-      window.removeEventListener('pagehide', flushPendingPush);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [pushToGoogleSheet]);
+  }, [flushLocalStorageMirror, pushToGoogleSheet, syncFromGoogleSheet]);
 
   const sheetSyncState: SheetSyncUiState = useMemo(() => {
     const targetId = extractSpreadsheetId(sheetsConfig.spreadsheetId);
@@ -7440,26 +7658,21 @@ export function useAllocationStore() {
             const dcMemo = String(p.dcMemo || sub.memoNo || '').trim();
             const dcMemoDate = String(p.dcMemoDate || sub.entryDate || todayIsoDate()).trim();
             const qty = Number(p.allocationQty) || 0;
+            const rawRows = Array.isArray(p.rows) ? (p.rows as Array<Record<string, unknown>>) : [];
+            const gHint = cat === 'কার্নেল' ? 'কার্নেল' : undefined;
+            const existingDc = working.dcAllocations.find(
+              (d) => d.category === cat && isSameOrLikelyMemo(d.dcMemo, dcMemo)
+            );
             if (!mMemo) {
               const latestMin = working.ministryAllocations.find((m) => m.category === cat);
               if (latestMin) mMemo = latestMin.memoNo;
             }
-            if (!mMemo || !dcMemo || qty <= 0) {
+            if (!existingDc && (!mMemo || !dcMemo || qty <= 0)) {
               failed.push({ id: sub.id, title: sub.summaryTitle, error: 'মন্ত্রণালয়/ডিসি স্মারক বা পরিমাণ অসম্পূর্ণ।' });
               continue;
             }
-            if (working.dcAllocations.some((d) => d.category === cat && isSameOrLikelyMemo(d.dcMemo, dcMemo))) {
+            if (existingDc && rawRows.length === 0) {
               failed.push({ id: sub.id, title: sub.summaryTitle, error: `ডিসি স্মারক "${dcMemo}" আগেই আছে।` });
-              continue;
-            }
-            const gHint = cat === 'কার্নেল' ? 'কার্নেল' : undefined;
-            const rem = computeWorkingMinRemaining(cat, mMemo);
-            if (qty > rem + qtyToleranceByGrain(gHint)) {
-              failed.push({
-                id: sub.id,
-                title: sub.summaryTitle,
-                error: `মন্ত্রণালয় অবশিষ্ট ব্যালেন্স (${formatBnQty(rem, gHint)} মে.টন) এর চেয়ে বেশি।`,
-              });
               continue;
             }
             let scannedId: string | undefined;
@@ -7474,28 +7687,38 @@ export function useAllocationStore() {
                 pages: sub.scannedPages,
               });
             }
-            working.dcAllocations = [
-              {
-                id: uid('dc'),
-                category: cat,
-                ministryMemo: mMemo,
-                dcMemo,
-                dcMemoDate,
-                allocationQty: roundByGrain(qty, gHint),
-                comment: String(p.comment || '').trim() || undefined,
-                ...(scannedId ? { scannedLetterId: scannedId } : {}),
-                createdAt: nowIso,
-              },
-              ...working.dcAllocations,
-            ];
-            const rawRows = Array.isArray(p.rows) ? (p.rows as Array<Record<string, unknown>>) : [];
+            if (!existingDc) {
+              const rem = computeWorkingMinRemaining(cat, mMemo);
+              if (qty > rem + qtyToleranceByGrain(gHint)) {
+                failed.push({
+                  id: sub.id,
+                  title: sub.summaryTitle,
+                  error: `মন্ত্রণালয় অবশিষ্ট ব্যালেন্স (${formatBnQty(rem, gHint)} মে.টন) এর চেয়ে বেশি।`,
+                });
+                continue;
+              }
+              working.dcAllocations = [
+                {
+                  id: uid('dc'),
+                  category: cat,
+                  ministryMemo: mMemo,
+                  dcMemo,
+                  dcMemoDate,
+                  allocationQty: roundByGrain(qty, gHint),
+                  comment: String(p.comment || '').trim() || undefined,
+                  ...(scannedId ? { scannedLetterId: scannedId } : {}),
+                  createdAt: nowIso,
+                },
+                ...working.dcAllocations,
+              ];
+            }
             if (rawRows.length > 0) {
               const prjs: ProjectEntry[] = rawRows
                 .filter((r) => Number(r.allocationQty) > 0)
                 .map((r) => ({
                   id: uid('prj'),
                   category: cat,
-                  dcMemo,
+                  dcMemo: existingDc ? existingDc.dcMemo : dcMemo,
                   projectNo: String(r.projectNo || '').trim() || '১',
                   projectName: String(r.projectName || '').trim() || 'প্রকল্প',
                   presidentName: String(r.presidentName || r.recipientName || '').trim(),

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Building2,
@@ -69,7 +69,9 @@ import {
 } from './shared/bnUtils';
 import { ensureAccountsData, listAvailableFys } from './shared/accountsEngine';
 import {
+  adminLoginWithGoogleToken,
   fetchCollabMe,
+  fetchCollabStatus,
   fetchSubmissions,
   getCollabAuthUser,
   logoutCollabSession,
@@ -93,9 +95,11 @@ import { CategoryEntryView, type EntryStageKey } from './components/CategoryEntr
 import { DOWorkspaceView, type DOTabKey } from './components/DOWorkspaceView';
 import { DashboardView } from './components/DashboardView';
 import { EntryUserLoginModal } from './components/EntryUserLoginModal';
-import { EntryUserWorkspace } from './components/EntryUserWorkspace';
+import { EntryPortalShell } from './entry-app/EntryPortalShell';
+import { enforceStrictUnsignedDb } from './entry-app/entryDbBuilder';
 import { LsdWorkspaceView, type LsdTabKey } from './components/LsdWorkspaceView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { PendingApprovalQueueView } from './components/PendingApprovalQueueView';
 import { PendingProjectsWorkspace } from './components/PendingProjectsWorkspace';
@@ -326,6 +330,7 @@ function loadSavedUiNavState(): SavedUiNavState {
 }
 
 function MainApplication() {
+  const isOnline = useOnlineStatus();
   const store = useAllocationStore();
   const initialUiNav = useMemo(() => loadSavedUiNavState(), []);
 
@@ -433,25 +438,29 @@ function MainApplication() {
   const [collabUser, setCollabUser] = useState<CollabAuthUser | null>(() => getCollabAuthUser());
   const [collabSubmissions, setCollabSubmissions] = useState<PendingEntrySubmission[]>([]);
   const [collabLoading, setCollabLoading] = useState(false);
+  const [serverPendingCount, setServerPendingCount] = useState(0);
   const [entryLoginOpen, setEntryLoginOpen] = useState(false);
   const [pendingQueueOpen, setPendingQueueOpen] = useState(false);
   const [pendingQueueBranch, setPendingQueueBranch] = useState<'all' | RbacBranch>('all');
+  const lastCollabRevisionRef = useRef<string>('');
+  const prevPendingTotalRef = useRef<number | null>(null);
+  const autoUnlockAttemptedTokenRef = useRef<string | null>(null);
 
-  const refreshCollabSubmissions = async () => {
+  const refreshCollabSubmissions = useCallback(async (silent = false) => {
     if (!getCollabAuthUser()) {
       setCollabSubmissions([]);
       return;
     }
-    setCollabLoading(true);
+    if (!silent) setCollabLoading(true);
     try {
       const list = await fetchSubmissions();
       setCollabSubmissions(list);
     } catch {
       // ignore if unauthenticated or offline
     } finally {
-      setCollabLoading(false);
+      if (!silent) setCollabLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     const unsub = subscribeCollabSession((user) => {
@@ -467,6 +476,25 @@ function MainApplication() {
     return () => unsub();
   }, []);
 
+  // Automatically unlock Admin collab session using active Google Sign-In token
+  useEffect(() => {
+    if (collabUser) return;
+    if (!store.hasGoogleToken) {
+      autoUnlockAttemptedTokenRef.current = null;
+      return;
+    }
+    const gToken = getGoogleAccessToken();
+    if (!gToken || autoUnlockAttemptedTokenRef.current === gToken) return;
+    autoUnlockAttemptedTokenRef.current = gToken;
+    void adminLoginWithGoogleToken(gToken)
+      .then((user) => {
+        setCollabUser(user);
+      })
+      .catch(() => {
+        // Admin may use passcode or separate account; keep silent
+      });
+  }, [collabUser, store.hasGoogleToken]);
+
   useEffect(() => {
     if (collabUser?.role === 'admin') {
       void refreshCollabSubmissions();
@@ -474,6 +502,51 @@ function MainApplication() {
       setCollabSubmissions([]);
     }
   }, [collabUser]);
+
+  // Real-time background sync (every 5s + window focus/visibility) so Entry User submissions appear immediately
+  useEffect(() => {
+    let active = true;
+    const checkStatusAndSync = async () => {
+      if (!active) return;
+      try {
+        const st = await fetchCollabStatus();
+        if (!active) return;
+        setServerPendingCount(st.pendingCount || 0);
+        const rev = st.revision || `${st.pendingCount}:${st.entryUserCount}`;
+        const revChanged = rev !== lastCollabRevisionRef.current;
+        if (revChanged) {
+          lastCollabRevisionRef.current = rev;
+        }
+        const curUser = getCollabAuthUser();
+        if (curUser?.role === 'admin' && (revChanged || pendingQueueOpen)) {
+          await refreshCollabSubmissions(true);
+        }
+      } catch {
+        // ignore transient offline checks
+      }
+    };
+
+    void checkStatusAndSync();
+    const onWake = () => {
+      if (document.visibilityState === 'visible') {
+        void checkStatusAndSync();
+      }
+    };
+    window.addEventListener('focus', onWake);
+    document.addEventListener('visibilitychange', onWake);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void checkStatusAndSync();
+      }
+    }, 5000);
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onWake);
+      window.clearInterval(intervalId);
+    };
+  }, [collabUser?.id, collabUser?.role, pendingQueueOpen]);
 
   useEffect(() => {
     if (collabUser?.role !== 'admin') return;
@@ -497,8 +570,22 @@ function MainApplication() {
       else if (s.branch === 'lsd') lsd += 1;
       else if (s.branch === 'accounts') accounts += 1;
     }
-    return { total, upazila, lsd, accounts };
-  }, [collabSubmissions]);
+    const visibleTotal = collabUser?.role === 'admin' ? total : Math.max(total, serverPendingCount);
+    return { total: visibleTotal, upazila, lsd, accounts };
+  }, [collabSubmissions, collabUser?.role, serverPendingCount]);
+
+  // Announce newly arrived Entry User submissions in Main App header toast
+  useEffect(() => {
+    const cur = collabPendingCounts.total;
+    if (prevPendingTotalRef.current === null) {
+      prevPendingTotalRef.current = cur;
+      return;
+    }
+    if (cur > prevPendingTotalRef.current) {
+      setSyncNotice(`নতুন এন্ট্রি জমা পড়েছে — মোট ${toBnDigits(cur)}টি অনুমোদনের অপেক্ষায় আছে।`);
+    }
+    prevPendingTotalRef.current = cur;
+  }, [collabPendingCounts.total]);
 
   useEffect(() => {
     if (!moduleMenuOpen) return;
@@ -529,9 +616,11 @@ function MainApplication() {
     const nextIdx =
       direction === 'next' ? (idx + 1) % order.length : (idx - 1 + order.length) % order.length;
     const nextMod = order[nextIdx];
-    setAppModule(nextMod);
-    setSearchOpen(false);
-    setModuleMenuOpen(false);
+    startTransition(() => {
+      setAppModule(nextMod);
+      setSearchOpen(false);
+      setModuleMenuOpen(false);
+    });
     setSyncNotice(`${labels[nextMod]} খোলা হয়েছে`);
     window.setTimeout(() => setSyncNotice(null), 1800);
   };
@@ -813,22 +902,31 @@ function MainApplication() {
   }, [searchQuery]);
 
   const handleOpenPendingWorkspace = () => {
-    setSelectedEntryCat(null);
-    setLockedEntryStage(null);
-    setEntryJumpMemo(null);
-    setShowPendingWorkspace(true);
-    setSection('entry');
+    startTransition(() => {
+      setSelectedEntryCat(null);
+      setLockedEntryStage(null);
+      setEntryJumpMemo(null);
+      setShowPendingWorkspace(true);
+      setSection('entry');
+    });
   };
 
   const handleOpenCategoryFromDashboard = (cat: AllocationCategory) => {
-    setShowPendingWorkspace(false);
-    setEntryJumpMemo(null);
-    setLockedEntryStage(null);
-    setSelectedEntryCat(cat);
-    setSection('entry');
+    startTransition(() => {
+      setShowPendingWorkspace(false);
+      setEntryJumpMemo(null);
+      setLockedEntryStage(null);
+      setSelectedEntryCat(cat);
+      setSection('entry');
+    });
   };
 
   const handleQuickRefresh = async () => {
+    if (!isOnline) {
+      setSyncNotice('অফলাইন মোডে আছেন — সব তথ্য ফোনে সেভ রয়েছে, নেট পেলেই স্বয়ংক্রিয়ভাবে শিটে সিঙ্ক হবে।');
+      window.setTimeout(() => setSyncNotice(null), 3500);
+      return;
+    }
     const hadPendingBefore = store.hasPendingSheetSync;
     // Always pull & merge Google Sheet first so direct entries/edits in the Sheet are NEVER wiped out
     const pullRes = await store.syncFromGoogleSheet();
@@ -867,17 +965,19 @@ function MainApplication() {
   };
 
   const handleSwitchSection = (target: MainSection) => {
-    setTemplateEditReturnTo(null);
-    setShowPendingWorkspace(false);
-    setEntryJumpMemo(null);
-    setSection(target);
-    if (target === 'entry') {
-      setSelectedEntryCat(null);
-      setLockedEntryStage(null);
-    } else if (target === 'do') {
-      setDoInitialCategory('ALL');
-      setDoLockedCategory(null);
-    }
+    startTransition(() => {
+      setTemplateEditReturnTo(null);
+      setShowPendingWorkspace(false);
+      setEntryJumpMemo(null);
+      setSection(target);
+      if (target === 'entry') {
+        setSelectedEntryCat(null);
+        setLockedEntryStage(null);
+      } else if (target === 'do') {
+        setDoInitialCategory('ALL');
+        setDoLockedCategory(null);
+      }
+    });
   };
 
   const appContextSummary = useMemo(() => {
@@ -1155,12 +1255,22 @@ function MainApplication() {
     }
   }, [moduleTheme.themeColorHex]);
 
+  const embeddedEntryMasterRef = useMemo(
+    () => (collabUser?.role === 'entry_user' ? buildSharedMasterReferenceBundle(store.db) : null),
+    [collabUser?.role, store.db]
+  );
+  const embeddedEntrySafeDb = useMemo(
+    () => (collabUser?.role === 'entry_user' ? enforceStrictUnsignedDb(store.db) : undefined),
+    [collabUser?.role, store.db]
+  );
+
   if (collabUser?.role === 'entry_user') {
     return (
       <>
-        <EntryUserWorkspace
+        <EntryPortalShell
           user={collabUser}
-          localFallbackDb={store.db}
+          masterRef={embeddedEntryMasterRef}
+          localFallbackDb={embeddedEntrySafeDb}
           onLogout={() => {
             void logoutCollabSession();
           }}
@@ -1444,7 +1554,7 @@ function MainApplication() {
               <button
                 type="button"
                 onClick={() => {
-                  setPendingQueueBranch(appModule);
+                  setPendingQueueBranch('all');
                   setPendingQueueOpen(true);
                   void refreshCollabSubmissions();
                 }}
@@ -1506,9 +1616,11 @@ function MainApplication() {
                           role="option"
                           aria-selected={active}
                           onClick={() => {
-                            setAppModule(m.key);
-                            setSearchOpen(false);
-                            setModuleMenuOpen(false);
+                            startTransition(() => {
+                              setAppModule(m.key);
+                              setSearchOpen(false);
+                              setModuleMenuOpen(false);
+                            });
                           }}
                           className={`w-full min-h-[38px] flex items-center justify-between rounded-xl px-3 py-2 text-xs font-bold transition-colors cursor-pointer ${
                             active
@@ -1584,7 +1696,16 @@ function MainApplication() {
             {(store.sheetSyncState !== 'unlinked' ||
               countAllocationDatabaseRecords(store.db) > 0) && (
               <div className="flex items-center gap-1.5">
-                {store.sheetSyncState === 'syncing' ? (
+                {!isOnline ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-white/20 border border-white/25 px-2.5 py-0.5 text-[10.5px] font-bold text-white">
+                    <CheckCircle2 className="h-3 w-3 text-emerald-200" />
+                    <span>
+                      {store.hasPendingSheetSync
+                        ? 'অফলাইন · ফোনে সেভ আছে (নেট পেলে সিঙ্ক হবে)'
+                        : 'অফলাইন · ফোনে সংরক্ষিত'}
+                    </span>
+                  </span>
+                ) : store.sheetSyncState === 'syncing' ? (
                   <span className="inline-flex items-center gap-1 rounded-full bg-white/20 px-2.5 py-0.5 text-[10.5px] font-bold text-white">
                     <RefreshCw className="h-3 w-3 animate-spin" />
                     <span>শিটে সেভ হচ্ছে...</span>
@@ -1694,7 +1815,7 @@ function MainApplication() {
                   <button
                     key={item.key}
                     type="button"
-                    onClick={() => setLsdTab(item.key)}
+                    onClick={() => startTransition(() => setLsdTab(item.key))}
                     className={`min-h-[30px] inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-bold transition-all cursor-pointer ${
                       active
                         ? `bg-white ${moduleTheme.accentText} shadow-sm`
@@ -1723,7 +1844,7 @@ function MainApplication() {
                   <button
                     key={item.key}
                     type="button"
-                    onClick={() => setAccountsTab(item.key)}
+                    onClick={() => startTransition(() => setAccountsTab(item.key))}
                     className={`min-h-[30px] inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-bold transition-all cursor-pointer ${
                       active
                         ? `bg-white ${moduleTheme.accentText} shadow-sm`
@@ -1745,11 +1866,12 @@ function MainApplication() {
         <div
           className={`app-print-canvas bg-white rounded-t-2xl sm:rounded-3xl ${moduleTheme.canvasShadow} border ${moduleTheme.canvasBorder} min-h-[calc(100vh-110px)] p-4 sm:p-6 transition-colors duration-300`}
         >
-          {(store.sheetSyncState === 'needs_write_confirm' ||
-            store.sheetSyncState === 'needs_auth' ||
-            store.sheetSyncState === 'error' ||
-            (store.sheetSyncState === 'unlinked' &&
-              countAllocationDatabaseRecords(store.db) > 0)) &&
+          {isOnline &&
+            (store.sheetSyncState === 'needs_write_confirm' ||
+              store.sheetSyncState === 'needs_auth' ||
+              store.sheetSyncState === 'error' ||
+              (store.sheetSyncState === 'unlinked' &&
+                countAllocationDatabaseRecords(store.db) > 0)) &&
             (appModule !== 'upazila' || section !== 'settings') && (
               <div
                 className={`no-print mb-4 rounded-2xl border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
@@ -2178,17 +2300,19 @@ function MainApplication() {
                                     key={`${stageTab.key}-${catMeta.id}`}
                                     type="button"
                                     onClick={() => {
-                                      setActiveStage(stageTab.key);
-                                      if (stageTab.key === 'do') {
-                                        setDoInitialCategory(catMeta.category);
-                                        setDoLockedCategory(catMeta.category);
-                                        setDoTab('do-issue');
-                                        setSection('do');
-                                      } else {
-                                        setLockedEntryStage(stageTab.key);
-                                        setSelectedEntryCat(catMeta.category);
-                                        setSection('entry');
-                                      }
+                                      startTransition(() => {
+                                        setActiveStage(stageTab.key);
+                                        if (stageTab.key === 'do') {
+                                          setDoInitialCategory(catMeta.category);
+                                          setDoLockedCategory(catMeta.category);
+                                          setDoTab('do-issue');
+                                          setSection('do');
+                                        } else {
+                                          setLockedEntryStage(stageTab.key);
+                                          setSelectedEntryCat(catMeta.category);
+                                          setSection('entry');
+                                        }
+                                      });
                                     }}
                                     className="group flex flex-col items-center text-center gap-1.5 p-1.5 pt-3 rounded-2xl hover:bg-rose-50/60 transition-colors cursor-pointer min-h-[100px]"
                                   >
@@ -2735,7 +2859,7 @@ function MainApplication() {
                 <button
                   key={item.key}
                   type="button"
-                  onClick={() => setLsdTab(item.key)}
+                  onClick={() => startTransition(() => setLsdTab(item.key))}
                   className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 transition-colors cursor-pointer ${
                     active
                       ? `${moduleTheme.accentText} ${moduleTheme.mobileActiveBg} shadow-sm`
@@ -2762,7 +2886,7 @@ function MainApplication() {
                 <button
                   key={item.key}
                   type="button"
-                  onClick={() => setAccountsTab(item.key)}
+                  onClick={() => startTransition(() => setAccountsTab(item.key))}
                   className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-1 transition-colors cursor-pointer ${
                     active
                       ? `${moduleTheme.accentText} ${moduleTheme.mobileActiveBg} shadow-sm`

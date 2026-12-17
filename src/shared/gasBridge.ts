@@ -192,7 +192,7 @@ export function callAndroidNativeHttp(
         pendingMap.delete(reqId);
         resolve({ ok: false, status: 0, text: '', error: 'সংযোগের সময়সীমা শেষ হয়েছে।' });
       }
-    }, 125000);
+    }, 140000);
 
     pendingMap.set(reqId, (res) => {
       window.clearTimeout(timeout);

@@ -1555,21 +1555,53 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           if (ocrRes.memoNo) setDcMemo(ocrRes.memoNo.trim());
           if (validIso) setDcDate(validIso);
           let nextQty = roundByGrain(Number(ocrRes.allocationQtyMt) || 0, dcGrainHint);
+          const looksLikeProjectText = (s: string) =>
+            /(রাস্তা|সড়ক|মাটি|সংস্কার|মেরামত|কালভার্ট|ব্রিজ|সেতু|মসজিদ|মাদ্রাসা|স্কুল|বিদ্যালয়|মন্দির|গির্জা|ঈদগাহ|কবরস্থান|শ্মশান|নির্মাণ|উন্নয়ন|প্রকল্প|খাল|পুকুর|হাট|বাজার|আশ্রয়ণ|মাঠ|হল|ঘর|সোলার|নলকূপ|ড্রেন)/i.test(
+              s || ''
+            );
           if (meta.supportsProjects && !editingDcId && (ocrRes.allocations || []).length > 0) {
-            const parsedProjects: ProjectDraft[] = ocrRes.allocations.map((a, idx) => ({
-              projectNo: (a.projectNo || '').trim() || toBnDigits(String(idx + 1)),
-              projectName: (a.projectName || '').trim(),
-              presidentName: (a.recipientName || '').trim(),
-              unionName: matchKnownUnionName(a.unionName || '', a.projectName || ''),
-              allocationQty:
-                a.allocationQtyMt > 0 ? formatEnQtyStr(a.allocationQtyMt, dcGrainHint) : '',
-            }));
+            const parsedProjects: ProjectDraft[] = ocrRes.allocations.map((a, idx) => {
+              let projName = (a.projectName || '').trim();
+              let presName = (a.recipientName || '').trim();
+              if (!projName) {
+                if (looksLikeProjectText(presName)) {
+                  projName = presName;
+                  presName = '';
+                } else if (ocrRes.allocations.length === 1 && looksLikeProjectText(ocrRes.comment || '')) {
+                  projName = (ocrRes.comment || '').trim();
+                }
+              }
+              return {
+                projectNo: (a.projectNo || '').trim() || toBnDigits(String(idx + 1)),
+                projectName: projName,
+                presidentName: presName,
+                unionName: matchKnownUnionName(a.unionName || '', projName),
+                allocationQty:
+                  a.allocationQtyMt > 0 ? formatEnQtyStr(a.allocationQtyMt, dcGrainHint) : '',
+              };
+            });
             setProjectDrafts(parsedProjects);
             const projSum = roundByGrain(
               parsedProjects.reduce((s, p) => s + parseNum(p.allocationQty), 0),
               dcGrainHint
             );
             if (nextQty <= 0 && projSum > 0) nextQty = projSum;
+          } else if (
+            meta.supportsProjects &&
+            !editingDcId &&
+            (ocrRes.comment || '').trim() &&
+            looksLikeProjectText(ocrRes.comment || '') &&
+            nextQty > 0
+          ) {
+            setProjectDrafts([
+              {
+                projectNo: '১',
+                projectName: (ocrRes.comment || '').trim(),
+                presidentName: '',
+                unionName: matchKnownUnionName('', ocrRes.comment || ''),
+                allocationQty: formatEnQtyStr(nextQty, dcGrainHint),
+              },
+            ]);
           }
           if (nextQty > 0) setDcQty(formatEnQtyStr(nextQty, dcGrainHint));
         } else if (slot === 'ucf') {
@@ -1735,43 +1767,110 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           const extractedRows = ocrRes.allocations || [];
           if (extractedRows.length > 0) {
             if (meta.supportsProjects) {
-              setUnoBatchQty((prev) => {
-                const next = { ...prev };
-                for (const row of extractedRows) {
-                  let bestId = '';
-                  let bestScore = 0;
-                  for (const ep of enrichedPendingProjects) {
-                    const p = ep.project;
-                    const noMatch =
-                      row.projectNo &&
-                      normMemoNo(row.projectNo) === normMemoNo(p.projectNo)
-                        ? 80
-                        : 0;
-                    const sc =
-                      noMatch +
-                      scoreNameMatch(row.projectName, p.projectName) +
-                      scoreNameMatch(row.recipientName, p.presidentName) * 0.6 +
-                      (scoreNameMatch(row.unionName, p.unionName) >= 40 ? 20 : 0);
-                    if (sc > bestScore) {
-                      bestScore = sc;
-                      bestId = p.id;
-                    }
-                  }
-                  const matchedEp = enrichedPendingProjects.find((x) => x.project.id === bestId);
-                  if (matchedEp && bestScore >= 30) {
-                    const kHint = isSubKernel ? 'কার্নেল' : undefined;
-                    const qtyVal =
-                      row.allocationQtyMt > 0 ? roundByGrain(row.allocationQtyMt, kHint) : matchedEp.pendingQty;
-                    next[matchedEp.project.id] = {
-                      selected: true,
-                      qty: formatEnQtyStr(qtyVal, kHint),
-                      presidentName:
-                        row.recipientName.trim() || matchedEp.project.presidentName || '',
-                    };
+              const kHint = isSubKernel ? 'কার্নেল' : undefined;
+              const looksLikeProjectText = (s: string) =>
+                /(রাস্তা|সড়ক|মাটি|সংস্কার|মেরামত|কালভার্ট|ব্রিজ|সেতু|মসজিদ|মাদ্রাসা|স্কুল|বিদ্যালয়|মন্দির|গির্জা|ঈদগাহ|কবরস্থান|শ্মশান|নির্মাণ|উন্নয়ন|প্রকল্প|খাল|পুকুর|হাট|বাজার|আশ্রয়ণ|মাঠ|হল|ঘর|সোলার|নলকূপ|ড্রেন)/i.test(
+                  s || ''
+                );
+              const normalizedRows = extractedRows.map((row, idx) => {
+                let pName = (row.projectName || '').trim();
+                let rName = (row.recipientName || '').trim();
+                if (!pName) {
+                  if (looksLikeProjectText(rName)) {
+                    pName = rName;
+                    rName = '';
+                  } else if (extractedRows.length === 1 && looksLikeProjectText(ocrRes.comment || '')) {
+                    pName = (ocrRes.comment || '').trim();
                   }
                 }
-                return next;
+                return {
+                  ...row,
+                  projectName: pName,
+                  recipientName: rName,
+                  projectNo: (row.projectNo || '').trim() || (pName ? toBnDigits(String(idx + 1)) : ''),
+                };
               });
+
+              // Candidate pending projects: prefer active source memo, else scan across all DC projects in category
+              const searchPendingPool =
+                enrichedPendingProjects.length > 0
+                  ? enrichedPendingProjects.map((ep) => ({
+                      project: ep.project,
+                      pendingQty: ep.pendingQty,
+                    }))
+                  : db.projects
+                      .filter((p) => p.category === selectedCategory)
+                      .map((p) => ({ project: p, pendingQty: p.allocationQty }));
+
+              const matchedUpdates: Record<
+                string,
+                { selected: boolean; qty: string; presidentName?: string }
+              > = {};
+              let matchedCount = 0;
+              let autoMatchedDcMemo = '';
+
+              for (const row of normalizedRows) {
+                let bestId = '';
+                let bestDcMemo = '';
+                let bestScore = 0;
+                let bestPendingQty = 0;
+                let bestPres = '';
+                for (const ep of searchPendingPool) {
+                  const p = ep.project;
+                  const noMatch =
+                    row.projectNo &&
+                    normMemoNo(bnToEnDigits(row.projectNo)) === normMemoNo(bnToEnDigits(p.projectNo))
+                      ? 80
+                      : 0;
+                  const sc =
+                    noMatch +
+                    scoreNameMatch(row.projectName, p.projectName) +
+                    scoreNameMatch(row.recipientName, p.presidentName) * 0.6 +
+                    (scoreNameMatch(row.unionName, p.unionName) >= 40 ? 20 : 0);
+                  if (sc > bestScore) {
+                    bestScore = sc;
+                    bestId = p.id;
+                    bestDcMemo = p.dcMemo;
+                    bestPendingQty = ep.pendingQty;
+                    bestPres = p.presidentName || '';
+                  }
+                }
+                if (bestId && bestScore >= 25) {
+                  matchedCount += 1;
+                  if (!autoMatchedDcMemo && bestDcMemo) autoMatchedDcMemo = bestDcMemo;
+                  const qtyVal =
+                    row.allocationQtyMt > 0 ? roundByGrain(row.allocationQtyMt, kHint) : bestPendingQty;
+                  matchedUpdates[bestId] = {
+                    selected: true,
+                    qty: formatEnQtyStr(qtyVal, kHint),
+                    presidentName: row.recipientName.trim() || bestPres || '',
+                  };
+                }
+              }
+
+              if (matchedCount > 0) {
+                if (!subSourceMemo && autoMatchedDcMemo) {
+                  setSubSourceMemo(autoMatchedDcMemo);
+                  setInspectedSubSourceMemo(autoMatchedDcMemo);
+                }
+                setUnoBatchQty((prev) => ({ ...prev, ...matchedUpdates }));
+                scrollToSubTab('project');
+              } else {
+                setUnoManualRows(
+                  normalizedRows.map((row, idx) => ({
+                    id: `um-${Date.now()}-${idx}`,
+                    unionName: matchKnownUnionName(
+                      row.unionName || '',
+                      `${row.projectName} ${row.recipientName}`
+                    ),
+                    recipientName: row.recipientName || row.projectName,
+                    projectNo: row.projectNo,
+                    projectName: row.projectName,
+                    qty: row.allocationQtyMt > 0 ? formatEnQtyStr(row.allocationQtyMt, kHint) : '',
+                  }))
+                );
+                scrollToSubTab('manual');
+              }
             } else if (activeSubTab === 'manual') {
               const kHint = isSubKernel ? 'কার্নেল' : undefined;
               setUnoManualRows(
@@ -2329,18 +2428,28 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         precision: dcOcrPrecision,
       });
 
+      const looksLikeProj = (s: string) =>
+        /(রাস্তা|সড়ক|মাটি|সংস্কার|মেরামত|কালভার্ট|ব্রিজ|সেতু|মসজিদ|মাদ্রাসা|স্কুল|বিদ্যালয়|মন্দির|গির্জা|ঈদগাহ|কবরস্থান|শ্মশান|নির্মাণ|উন্নয়ন|প্রকল্প|খাল|পুকুর|হাট|বাজার|আশ্রয়ণ|মাঠ|হল|ঘর|সোলার|নলকূপ|ড্রেন)/i.test(
+          s || ''
+        );
       const scannedProjects: ProjectDraft[] = (res.projects || [])
-        .filter((p) => (p.projectName || '').trim() || (p.projectNo || '').trim())
         .map((p, idx) => {
+          let projName = (p.projectName || '').trim();
+          let presName = (p.presidentName || '').trim();
+          if (!projName && looksLikeProj(presName)) {
+            projName = presName;
+            presName = '';
+          }
           const qtyVal = round3(Number(p.allocationQtyMt) || 0);
           return {
             projectNo: (p.projectNo || '').trim() || toBnDigits(String(idx + 1)),
-            projectName: (p.projectName || '').trim(),
-            presidentName: (p.presidentName || '').trim(),
-            unionName: matchKnownUnionName(p.unionName || '', p.projectName || ''),
+            projectName: projName,
+            presidentName: presName,
+            unionName: matchKnownUnionName(p.unionName || '', projName),
             allocationQty: qtyVal > 0 ? qtyVal.toFixed(3) : '',
           };
-        });
+        })
+        .filter((p) => p.projectName || p.presidentName || parseNum(p.allocationQty) > 0);
 
       if (scannedProjects.length === 0) {
         const noProjMsg =
@@ -8688,8 +8797,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                         </div>
                       )}
 
-                      {/* SLIDE 2 (UNO non-project only): অন্যান্য আলাদা এন্ট্রি (VGF / VWB) */}
-                      {!isDealerOrEpFlow && !meta.supportsProjects && (
+                      {/* SLIDE 2 (UNO non-project, or fallback when UNO project letter scanned with projectName): অন্যান্য / স্ক্যানকৃত প্রকল্প এন্ট্রি */}
+                      {!isDealerOrEpFlow &&
+                        (!meta.supportsProjects ||
+                          unoManualRows.some((r) => Boolean(r.projectName.trim()))) && (
                         <div
                           className={`w-full shrink-0 snap-center snap-always space-y-4 ${
                             activeSubTab === 'manual'
@@ -8853,7 +8964,24 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                     </button>
                                   </div>
 
-                                  {/* Line 2: Recipient / Institution Name */}
+                                  {/* Line 2: Project Name (when project category / populated) + Recipient Name */}
+                                  {(meta.supportsProjects || row.projectName.trim().length > 0) && (
+                                    <input
+                                      type="text"
+                                      value={row.projectName}
+                                      onChange={(e) =>
+                                        setUnoManualRows((prev) =>
+                                          prev.map((x) =>
+                                            x.id === row.id
+                                              ? { ...x, projectName: e.target.value }
+                                              : x
+                                          )
+                                        )
+                                      }
+                                      placeholder="প্রকল্পের নাম / কাজের বিবরণ *"
+                                      className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 focus:outline-none focus:border-[#E2136E]"
+                                    />
+                                  )}
                                   <input
                                     type="text"
                                     value={row.recipientName}
@@ -8866,7 +8994,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                         )
                                       )
                                     }
-                                    placeholder="প্রাপক / মসজিদ / এতিমখানা / প্রতিষ্ঠানের নাম *"
+                                    placeholder={
+                                      meta.supportsProjects
+                                        ? 'সভাপতি / বাস্তবায়নকারীর নাম *'
+                                        : 'প্রাপক / মসজিদ / এতিমখানা / প্রতিষ্ঠানের নাম *'
+                                    }
                                     className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 focus:outline-none focus:border-[#E2136E]"
                                   />
                                 </div>

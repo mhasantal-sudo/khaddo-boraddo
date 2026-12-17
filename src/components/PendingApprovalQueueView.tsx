@@ -1,14 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   CheckSquare,
   Clock,
+  Edit3,
   FileImage,
   FileText,
   KeyRound,
   RefreshCw,
   RotateCcw,
+  Save,
   ShieldCheck,
   Square,
   Trash2,
@@ -28,6 +31,7 @@ import {
   adminLoginWithPasscode,
   deleteSubmission,
   reviewSubmissions,
+  rowActionSubmission,
 } from '../shared/collabClient';
 import { formatBnDate, formatBnMoney, formatBnQty, toBnDigits } from '../shared/bnUtils';
 
@@ -63,6 +67,20 @@ const STATUS_BADGE: Record<PendingEntrySubmission['status'], { label: string; cl
   approved: { label: 'অনুমোদিত', cls: 'bg-emerald-100 text-emerald-900 border-emerald-300' },
 };
 
+function summarizeRowsLabel(
+  entryKind: PendingEntrySubmission['entryKind'],
+  rows: Array<Record<string, unknown>>,
+  fallback: string
+): string {
+  if (rows.length === 0) return fallback;
+  if (entryKind === 'acc_bill') {
+    const total = rows.reduce((s, r) => s + (Number(r.amt) || 0), 0);
+    return `${toBnDigits(rows.length)}টি আইটেম · ${formatBnMoney(total)} টাকা`;
+  }
+  const totalMt = rows.reduce((s, r) => s + (Number(r.allocationQty) || 0), 0);
+  return `${toBnDigits(rows.length)}টি রো · ${formatBnQty(totalMt)} মে.টন`;
+}
+
 export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> = ({
   open,
   onClose,
@@ -83,9 +101,30 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
   const [activePageIdx, setActivePageIdx] = useState(0);
   const [zoomScale, setZoomScale] = useState(1);
 
+  // Batch submission return prompt (left list)
   const [returnOpen, setReturnOpen] = useState(false);
+  const [batchReturnMode, setBatchReturnMode] = useState(false);
   const [returnNote, setReturnNote] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Row-level state inside activeItem
+  const [selectedRowIndices, setSelectedRowIndices] = useState<number[]>([]);
+  const [editingRowIdx, setEditingRowIdx] = useState<number | null>(null);
+  const [rowDraft, setRowDraft] = useState<Record<string, unknown>>({});
+  const [editingSingle, setEditingSingle] = useState(false);
+  const [singleDraft, setSingleDraft] = useState<{
+    memoNo: string;
+    entryDate: string;
+    category: string;
+    qtyOrAmt: string;
+    partyName: string;
+    secondaryInfo: string;
+    comment: string;
+  } | null>(null);
+
+  // Row-level return note modal/inline state
+  const [rowReturnTarget, setRowReturnTarget] = useState<number[] | null>(null);
+  const [rowReturnNote, setRowReturnNote] = useState('');
 
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -101,10 +140,30 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
       setSelectedIds([]);
       setFeedback(null);
       setReturnOpen(false);
+      setBatchReturnMode(false);
       setReturnNote('');
       setConfirmDeleteId(null);
+      setSelectedRowIndices([]);
+      setEditingRowIdx(null);
+      setEditingSingle(false);
+      setRowReturnTarget(null);
+      setRowReturnNote('');
     }
   }, [open, initialBranchFilter]);
+
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+
+  useEffect(() => {
+    if (!open || collabUser?.role !== 'admin') return;
+    void onRefreshRef.current();
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void onRefreshRef.current();
+      }
+    }, 8000);
+    return () => window.clearInterval(id);
+  }, [open, collabUser?.role]);
 
   const counts = useMemo(() => {
     const byBranchPending: Record<RbacBranch, number> = { upazila: 0, lsd: 0, accounts: 0 };
@@ -153,8 +212,16 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
     setActivePageIdx(0);
     setZoomScale(1);
     setReturnOpen(false);
+    setBatchReturnMode(false);
     setReturnNote('');
     setConfirmDeleteId(null);
+    setSelectedRowIndices([]);
+    setEditingRowIdx(null);
+    setRowDraft({});
+    setEditingSingle(false);
+    setSingleDraft(null);
+    setRowReturnTarget(null);
+    setRowReturnNote('');
   }, [activeId]);
 
   if (!open) return null;
@@ -262,8 +329,9 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
     }
   };
 
-  const handleReturnItem = async (item: PendingEntrySubmission) => {
-    const cleanNote = returnNote.trim();
+  const handleReturnItems = async (items: PendingEntrySubmission[], note: string) => {
+    const cleanNote = note.trim();
+    if (items.length === 0) return;
     if (!cleanNote) {
       setFeedback({ type: 'err', text: 'সংশোধনের কারণ বা নির্দেশনা লিখুন।' });
       return;
@@ -271,18 +339,20 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
     setBusy(true);
     setFeedback(null);
     try {
+      const ids = items.map((s) => s.id);
       await reviewSubmissions({
-        ids: [item.id],
+        ids,
         action: 'return',
         reviewNote: cleanNote,
       });
       setReturnOpen(false);
+      setBatchReturnMode(false);
       setReturnNote('');
-      setSelectedIds((prev) => prev.filter((id) => id !== item.id));
+      setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
       await onRefresh();
       setFeedback({
         type: 'ok',
-        text: `এন্ট্রিটি সংশোধনের নির্দেশনাসহ ${item.submittedByName}-এর কাছে ফেরত পাঠানো হয়েছে।`,
+        text: `${toBnDigits(ids.length)}টি এন্ট্রি সংশোধনের নির্দেশনাসহ ফেরত পাঠানো হয়েছে।`,
       });
     } catch (err) {
       setFeedback({
@@ -313,164 +383,997 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
     }
   };
 
-  const selectedPendingItems = pendingInFiltered.filter((s) => selectedIds.includes(s.id));
+  // Multi-row extraction helper
+  const getMultiRowMeta = (sub: PendingEntrySubmission) => {
+    const p = sub.payload || {};
+    if (Array.isArray(p.rows)) {
+      return {
+        arrayKey: 'rows' as const,
+        rows: p.rows as Array<Record<string, unknown>>,
+      };
+    }
+    if (sub.entryKind === 'acc_bill' && Array.isArray(p.items)) {
+      return {
+        arrayKey: 'items' as const,
+        rows: p.items as Array<Record<string, unknown>>,
+      };
+    }
+    return null;
+  };
 
-  const renderPayloadDetailRows = (sub: PendingEntrySubmission) => {
+  const startEditRow = (idx: number, row: Record<string, unknown>) => {
+    setEditingRowIdx(idx);
+    setRowDraft({ ...row });
+  };
+
+  const handleSaveRowEdit = async (sub: PendingEntrySubmission) => {
+    if (editingRowIdx === null) return;
+    const meta = getMultiRowMeta(sub);
+    if (!meta) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const nextArr = meta.rows.map((r, i) => (i === editingRowIdx ? { ...r, ...rowDraft } : r));
+      const nextPayload = { ...sub.payload, [meta.arrayKey]: nextArr };
+      await rowActionSubmission(sub.id, {
+        action: 'save_edit',
+        payload: nextPayload,
+        summaryQtyOrAmt: summarizeRowsLabel(sub.entryKind, nextArr, sub.summaryQtyOrAmt),
+      });
+      setEditingRowIdx(null);
+      setRowDraft({});
+      await onRefresh();
+      setFeedback({
+        type: 'ok',
+        text: `রো নং ${toBnDigits(editingRowIdx + 1)} সম্পাদনা করে সংরক্ষণ করা হয়েছে।`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'রো সম্পাদনা সংরক্ষণ ব্যর্থ হয়েছে।',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApproveSelectedRows = async (
+    sub: PendingEntrySubmission,
+    indices: number[],
+    editedRowIdx?: number,
+    editedRowValues?: Record<string, unknown>
+  ) => {
+    const meta = getMultiRowMeta(sub);
+    if (!meta || indices.length === 0) return;
+
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const idxSet = new Set(indices);
+      const updatedRows = meta.rows.map((r, i) =>
+        editedRowIdx === i && editedRowValues ? { ...r, ...editedRowValues } : r
+      );
+      const selectedRows = updatedRows.filter((_, i) => idxSet.has(i));
+      if (selectedRows.length === 0) return;
+
+      const selectedTotalMt = selectedRows.reduce(
+        (s, r) => s + (Number(r.allocationQty) || 0),
+        0
+      );
+      const partialSubmission: PendingEntrySubmission = {
+        ...sub,
+        summaryTitle:
+          selectedRows.length < updatedRows.length
+            ? `${sub.summaryTitle} (${toBnDigits(selectedRows.length)}টি রো)`
+            : sub.summaryTitle,
+        summaryQtyOrAmt: summarizeRowsLabel(sub.entryKind, selectedRows, sub.summaryQtyOrAmt),
+        payload: {
+          ...sub.payload,
+          ...(sub.entryKind === 'dc' && !sub.payload?.allocationQty
+            ? { allocationQty: selectedTotalMt }
+            : {}),
+          [meta.arrayKey]: selectedRows,
+        },
+      };
+
+      const applyRes = await onApplyBatchToMainDb([partialSubmission]);
+      if (applyRes.appliedIds.length === 0) {
+        const failMsg = applyRes.failed.map((f) => f.error).join(' ') || 'মূল রেজিস্টারে সেভ ব্যর্থ।';
+        setFeedback({ type: 'err', text: failMsg });
+        return;
+      }
+
+      const fullPayloadAfterEdit = { ...sub.payload, [meta.arrayKey]: updatedRows };
+      await rowActionSubmission(sub.id, {
+        action: 'approve_rows',
+        rowIndices: indices,
+        payload: fullPayloadAfterEdit,
+      });
+
+      setSelectedRowIndices((prev) => prev.filter((i) => !idxSet.has(i)));
+      if (editedRowIdx !== undefined) {
+        setEditingRowIdx(null);
+        setRowDraft({});
+      }
+      await onRefresh();
+      setFeedback({
+        type: 'ok',
+        text: `${toBnDigits(selectedRows.length)}টি রো অনুমোদন হয়ে মূল রেজিস্টার ও শিটে যুক্ত হয়েছে।`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'নির্বাচিত রো সেভ করা যায়নি।',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmRowReturn = async (sub: PendingEntrySubmission) => {
+    const cleanNote = rowReturnNote.trim();
+    if (!rowReturnTarget || rowReturnTarget.length === 0) return;
+    if (!cleanNote) {
+      setFeedback({ type: 'err', text: 'ফেরত পাঠানোর কারণ লিখুন।' });
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await rowActionSubmission(sub.id, {
+        action: 'return_rows',
+        rowIndices: rowReturnTarget,
+        reviewNote: cleanNote,
+      });
+      setSelectedRowIndices((prev) => prev.filter((i) => !rowReturnTarget.includes(i)));
+      setRowReturnTarget(null);
+      setRowReturnNote('');
+      await onRefresh();
+      setFeedback({
+        type: 'ok',
+        text: `${toBnDigits(rowReturnTarget.length)}টি রো সংশোধনের জন্য ইউজারের কাছে ফেরত পাঠানো হয়েছে।`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'রো ফেরত পাঠানো যায়নি।',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startSingleEdit = (sub: PendingEntrySubmission) => {
+    const p = sub.payload || {};
+    const qtyOrAmt =
+      sub.entryKind === 'challan'
+        ? String(p.depositedAmount ?? p.recordedAmount ?? '')
+        : sub.entryKind === 'acc_allot'
+          ? String(p.allot ?? '')
+          : sub.entryKind === 'acc_salary'
+            ? String(p.grossAmount ?? '')
+            : sub.entryKind === 'lsd_empty_bag'
+              ? String(p.bags ?? '')
+              : sub.entryKind === 'lsd_khamar'
+                ? String(p.initialQty ?? '')
+                : sub.entryKind === 'lsd_delivery'
+                  ? String(p.totalRequestedQty ?? '')
+                  : sub.entryKind === 'lsd_shortfall'
+                    ? String(p.shortfallQty ?? '')
+                    : String(p.allocationQty ?? '');
+    const partyName = String(
+      p.dealerName || p.recipientName || p.employeeName || p.payee || p.khamarNo || ''
+    );
+    const secondaryInfo = String(
+      p.ministryMemo || p.sourceMemo || p.bankName || p.lsdName || p.code || p.godownNo || ''
+    );
+    setEditingSingle(true);
+    setSingleDraft({
+      memoNo: String(
+        sub.memoNo || p.memoNo || p.challanNo || p.doNo || p.allotNo || p.khamarNo || ''
+      ),
+      entryDate: String(sub.entryDate || ''),
+      category: String(sub.category || p.category || ''),
+      qtyOrAmt,
+      partyName,
+      secondaryInfo,
+      comment: String(p.comment || p.note || p.shortfallNote || p.sourceOrNote || ''),
+    });
+  };
+
+  const saveSingleEdit = async (sub: PendingEntrySubmission, andApprove = false) => {
+    if (!singleDraft) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const p: Record<string, unknown> = { ...(sub.payload || {}) };
+      const numVal = Number(singleDraft.qtyOrAmt) || 0;
+      const cleanMemo = singleDraft.memoNo.trim();
+      const cleanDate = singleDraft.entryDate.trim();
+      const cleanCat = singleDraft.category.trim();
+
+      if (cleanCat) p.category = cleanCat;
+      if (sub.entryKind === 'ministry') {
+        p.memoNo = cleanMemo;
+        p.memoDate = cleanDate;
+        p.allocationQty = numVal;
+      } else if (sub.entryKind === 'challan') {
+        p.challanNo = cleanMemo;
+        p.challanDate = cleanDate;
+        p.dealerName = singleDraft.partyName.trim();
+        p.bankName = singleDraft.secondaryInfo.trim() || p.bankName;
+        p.depositedAmount = numVal;
+        p.recordedAmount = numVal;
+        p.note = singleDraft.comment.trim();
+      } else if (sub.entryKind === 'do') {
+        p.doNo = cleanMemo;
+        p.issueDate = cleanDate;
+        p.recipientName = singleDraft.partyName.trim();
+        p.lsdName = singleDraft.secondaryInfo.trim() || p.lsdName;
+        p.allocationQty = numVal;
+      } else if (sub.entryKind === 'lsd_khamar') {
+        p.khamarNo = cleanMemo || singleDraft.partyName.trim();
+        p.receiptDate = cleanDate;
+        p.initialQty = numVal;
+        p.godownNo = singleDraft.secondaryInfo.trim() || p.godownNo;
+      } else if (sub.entryKind === 'lsd_delivery') {
+        p.doNo = cleanMemo;
+        p.deliveryDate = cleanDate;
+        p.recipientName = singleDraft.partyName.trim();
+        p.totalRequestedQty = numVal;
+        p.note = singleDraft.comment.trim();
+      } else if (sub.entryKind === 'lsd_empty_bag') {
+        p.entryDate = cleanDate;
+        p.godownNo = singleDraft.secondaryInfo.trim() || p.godownNo;
+        p.bags = Math.round(numVal);
+        p.sourceOrNote = singleDraft.comment.trim();
+      } else if (sub.entryKind === 'lsd_shortfall') {
+        p.shortfallDate = cleanDate;
+        p.shortfallQty = numVal;
+        p.shortfallNote = singleDraft.comment.trim();
+      } else if (sub.entryKind === 'acc_allot') {
+        p.allotNo = cleanMemo;
+        p.code = singleDraft.secondaryInfo.trim() || p.code;
+        p.allot = numVal;
+      } else if (sub.entryKind === 'acc_salary') {
+        p.employeeName = singleDraft.partyName.trim();
+        p.code = singleDraft.secondaryInfo.trim() || p.code;
+        p.grossAmount = numVal;
+      }
+      if (singleDraft.comment.trim() && !p.note && !p.shortfallNote && !p.sourceOrNote) {
+        p.comment = singleDraft.comment.trim();
+      }
+
+      const qtyLabel =
+        sub.entryKind === 'challan' || sub.entryKind === 'acc_allot' || sub.entryKind === 'acc_salary'
+          ? `${formatBnMoney(numVal)} টাকা`
+          : sub.entryKind === 'lsd_empty_bag'
+            ? `${toBnDigits(Math.round(numVal))} বস্তা`
+            : `${formatBnQty(numVal)} মে.টন`;
+
+      const editedSub: PendingEntrySubmission = {
+        ...sub,
+        ...(cleanCat ? { category: cleanCat as PendingEntrySubmission['category'] } : {}),
+        memoNo: cleanMemo,
+        entryDate: cleanDate,
+        summaryQtyOrAmt: qtyLabel,
+        payload: p,
+      };
+
+      await rowActionSubmission(sub.id, {
+        action: 'save_edit',
+        ...(cleanCat ? { category: cleanCat as PendingEntrySubmission['category'] } : {}),
+        memoNo: cleanMemo,
+        entryDate: cleanDate,
+        summaryQtyOrAmt: qtyLabel,
+        payload: p,
+      });
+
+      setEditingSingle(false);
+      setSingleDraft(null);
+
+      if (andApprove) {
+        const applyRes = await onApplyBatchToMainDb([editedSub]);
+        if (applyRes.appliedIds.length > 0) {
+          await reviewSubmissions({ ids: [sub.id], action: 'approve' });
+          setSelectedIds((prev) => prev.filter((id) => id !== sub.id));
+          await onRefresh();
+          setFeedback({ type: 'ok', text: 'সম্পাদিত তথ্য মূল রেজিস্টার ও শিটে সেভ হয়েছে।' });
+          return;
+        }
+        setFeedback({
+          type: 'err',
+          text: applyRes.failed[0]?.error || 'মূল রেজিস্টারে সেভ ব্যর্থ হয়েছে।',
+        });
+        await onRefresh();
+        return;
+      }
+
+      await onRefresh();
+      setFeedback({ type: 'ok', text: 'তথ্য সম্পাদনা করে সংরক্ষণ করা হয়েছে।' });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'সম্পাদনা ব্যর্থ হয়েছে।',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const renderSheetRowTable = (sub: PendingEntrySubmission) => {
     const p = sub.payload || {};
     const kindMeta = RBAC_PERMISSION_LIST.find((k) => k.key === sub.entryKind);
     const branchMeta = RBAC_BRANCH_META.find((b) => b.key === sub.branch);
-    const rows = Array.isArray(p.rows) ? (p.rows as Array<Record<string, unknown>>) : null;
-    const accItems = Array.isArray(p.items)
-      ? (p.items as Array<{ desc?: string; amt?: number; qty?: number; unit?: string }>)
-      : null;
+    const multiMeta = getMultiRowMeta(sub);
+    const isPendingSub = sub.status === 'pending';
 
-    const pairs: Array<[string, string]> = [
+    // Top metadata summary chips
+    const headerFields: Array<[string, string]> = [
       ['শাখা ও ধরন', `${branchMeta?.label || sub.branch} · ${kindMeta?.label || sub.entryKind}`],
       ...(sub.category ? [['খাত', sub.category] as [string, string]] : []),
-      ...(sub.fy ? [['অর্থবছর', toBnDigits(sub.fy)] as [string, string]] : []),
-      ...(sub.memoNo ? [['স্মারক / নম্বর', toBnDigits(sub.memoNo)] as [string, string]] : []),
+      ...(sub.memoNo ? [['নিজ স্মারক / নং', toBnDigits(sub.memoNo)] as [string, string]] : []),
       ...(sub.entryDate ? [['তারিখ', formatBnDate(sub.entryDate)] as [string, string]] : []),
-      ...(p.sourceMemo
-        ? [['উৎস স্মারক', toBnDigits(String(p.sourceMemo))] as [string, string]]
-        : []),
-      ...(p.ministryMemo && sub.entryKind !== 'ministry'
-        ? [['মন্ত্রণালয় স্মারক', toBnDigits(String(p.ministryMemo))] as [string, string]]
+      ...(p.sourceMemo || p.ministryMemo
+        ? [['উৎস স্মারক', toBnDigits(String(p.sourceMemo || p.ministryMemo))] as [string, string]]
         : []),
       ...(p.grain ? [['খাদ্যশস্য', String(p.grain)] as [string, string]] : []),
-      ...(p.allocationQty
-        ? [['মোট পরিমাণ', `${formatBnQty(Number(p.allocationQty), sub.category)} মে.টন`] as [string, string]]
-        : []),
-      ...(p.challanType
-        ? [['চালানের ধরন', String(p.challanType)] as [string, string]]
-        : []),
-      ...(p.dealerName
-        ? [['ডিলার / জমাদানকারী', String(p.dealerName)] as [string, string]]
-        : []),
-      ...(p.bankName ? [['ব্যাংক', String(p.bankName)] as [string, string]] : []),
-      ...(p.depositedAmount
-        ? [['জমাকৃত টাকা', `${formatBnMoney(Number(p.depositedAmount))} টাকা`] as [string, string]]
-        : []),
-      ...(p.doNo ? [['ডিও / ইনভয়েস নং', toBnDigits(String(p.doNo))] as [string, string]] : []),
-      ...(p.lsdName ? [['এলএসডি', String(p.lsdName)] as [string, string]] : []),
-      ...(p.recipientName
-        ? [['প্রাপক', String(p.recipientName)] as [string, string]]
-        : []),
-      ...(p.commodity ? [['পণ্য', String(p.commodity)] as [string, string]] : []),
-      ...(p.godownNo ? [['গোডাউন নং', toBnDigits(String(p.godownNo))] as [string, string]] : []),
-      ...(p.khamarNo ? [['খামাল নং', toBnDigits(String(p.khamarNo))] as [string, string]] : []),
-      ...(p.initialBags
-        ? [['বস্তার সংখ্যা', `${toBnDigits(Number(p.initialBags))} বস্তা (${String(p.bagType || '')})`] as [string, string]]
-        : []),
-      ...(p.initialQty
-        ? [['পরিমাণ', `${formatBnQty(Number(p.initialQty))} মে.টন`] as [string, string]]
-        : []),
-      ...(p.totalRequestedQty
-        ? [['বিতরণ পরিমাণ', `${formatBnQty(Number(p.totalRequestedQty))} মে.টন`] as [string, string]]
-        : []),
-      ...(p.bags ? [['খালি বস্তা', `${toBnDigits(Number(p.bags))} টি (${String(p.direction || '')})`] as [string, string]] : []),
-      ...(p.shortfallQty
-        ? [['গুদাম ঘাটতি', `${formatBnQty(Number(p.shortfallQty))} মে.টন`] as [string, string]]
-        : []),
-      ...(p.code ? [['অর্থনৈতিক কোড', toBnDigits(String(p.code))] as [string, string]] : []),
-      ...(p.allot
-        ? [['বরাদ্দের টাকা', `${formatBnMoney(Number(p.allot))} টাকা`] as [string, string]]
-        : []),
-      ...(p.voucher ? [['ভাউচার নং', toBnDigits(String(p.voucher))] as [string, string]] : []),
-      ...(p.payee ? [['প্রাপক / প্রতিষ্ঠান', String(p.payee)] as [string, string]] : []),
-      ...(p.totalAmount
-        ? [['মোট বিল', `${formatBnMoney(Number(p.totalAmount))} টাকা`] as [string, string]]
-        : []),
-      ...(p.vat ? [['মূসক (VAT)', `${formatBnMoney(Number(p.vat))} টাকা`] as [string, string]] : []),
-      ...(p.tax ? [['আয়কর (Tax)', `${formatBnMoney(Number(p.tax))} টাকা`] as [string, string]] : []),
-      ...(p.employeeName
-        ? [['কর্মচারী/কর্মকর্তা', `${String(p.employeeName)} (${String(p.salaryMonth || 'মাসিক')})`] as [string, string]]
-        : []),
-      ...(p.grossAmount
-        ? [['মোট বেতন', `${formatBnMoney(Number(p.grossAmount))} টাকা`] as [string, string]]
-        : []),
-      ...(p.comment || p.note || p.shortfallNote || p.sourceOrNote
-        ? [
-            [
-              'মন্তব্য / নোট',
-              String(p.comment || p.note || p.shortfallNote || p.sourceOrNote),
-            ] as [string, string],
-          ]
-        : []),
     ];
+
+    if (multiMeta && multiMeta.rows.length > 0) {
+      const rows = multiMeta.rows;
+      const isBill = sub.entryKind === 'acc_bill';
+      const isUcf = sub.entryKind === 'ucf';
+      const isProjectStage = sub.entryKind === 'dc' || sub.entryKind === 'uno';
+      const allChecked =
+        rows.length > 0 && rows.every((_, idx) => selectedRowIndices.includes(idx));
+
+      const toggleRow = (idx: number) => {
+        setSelectedRowIndices((prev) =>
+          prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx]
+        );
+      };
+
+      const toggleAllRows = () => {
+        if (allChecked) {
+          setSelectedRowIndices([]);
+        } else {
+          setSelectedRowIndices(rows.map((_, idx) => idx));
+        }
+      };
+
+      return (
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {headerFields.map(([k, v], i) => (
+              <div key={i} className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5">
+                <div className="text-[10px] font-bold text-slate-500">{k}</div>
+                <div className="text-xs font-extrabold text-slate-900 mt-0.5 break-words">{v}</div>
+              </div>
+            ))}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-xs">
+            <div className="px-3 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {isPendingSub && (
+                  <button
+                    type="button"
+                    onClick={toggleAllRows}
+                    className="inline-flex items-center gap-1.5 text-xs font-extrabold text-slate-800 cursor-pointer"
+                  >
+                    {allChecked ? (
+                      <CheckSquare className="h-4 w-4 text-[#E2136E]" />
+                    ) : (
+                      <Square className="h-4 w-4 text-slate-500" />
+                    )}
+                    <span>
+                      সব রো মার্ক করুন ({toBnDigits(selectedRowIndices.length)}/{toBnDigits(rows.length)})
+                    </span>
+                  </button>
+                )}
+                {!isPendingSub && (
+                  <span className="text-xs font-extrabold text-slate-800">
+                    শিট ডেটা তালিকা ({toBnDigits(rows.length)}টি রো)
+                  </span>
+                )}
+              </div>
+
+              {isPendingSub && selectedRowIndices.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleApproveSelectedRows(sub, selectedRowIndices)}
+                    className="min-h-[34px] inline-flex items-center gap-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1 text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>মার্ক করা রো একসাথে সেভ ({toBnDigits(selectedRowIndices.length)}টি)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setRowReturnTarget([...selectedRowIndices]);
+                      setRowReturnNote('');
+                    }}
+                    className="min-h-[34px] inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 px-3 py-1 text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>মার্ক করা রো একসাথে ফেরত</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {rowReturnTarget && rowReturnTarget.length > 0 && (
+              <div className="p-3 bg-amber-50 border-b border-amber-200 space-y-2">
+                <div className="text-xs font-extrabold text-amber-950">
+                  নির্বাচিত {toBnDigits(rowReturnTarget.length)}টি রো ইউজারের কাছে ফেরত পাঠানোর কারণ লিখুন:
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={rowReturnNote}
+                    onChange={(e) => setRowReturnNote(e.target.value)}
+                    placeholder="যেমন: প্রকল্পের নাম/পরিমাণ ভুল আছে, সংশোধন করে পুনরায় পাঠান..."
+                    className="flex-1 min-h-[38px] rounded-xl border border-amber-300 bg-white px-3 text-xs font-semibold outline-none focus:border-amber-600"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy || !rowReturnNote.trim()}
+                      onClick={() => void handleConfirmRowReturn(sub)}
+                      className="min-h-[38px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white px-3.5 text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                    >
+                      ফেরত পাঠান
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRowReturnTarget(null);
+                        setRowReturnNote('');
+                      }}
+                      className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 cursor-pointer"
+                    >
+                      বাতিল
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-[11px] font-extrabold text-slate-700">
+                  <tr>
+                    {isPendingSub && (
+                      <th className="px-2 py-2 w-8 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allChecked}
+                          onChange={toggleAllRows}
+                          aria-label="সব রো নির্বাচন"
+                          className="h-4 w-4 accent-[#E2136E] cursor-pointer"
+                        />
+                      </th>
+                    )}
+                    <th className="px-2 py-2 w-10 text-center">ক্রঃ</th>
+                    {isBill ? (
+                      <>
+                        <th className="px-2 py-2">বিবরণ / খাত</th>
+                        <th className="px-2 py-2 w-24 text-center">পরিমাণ</th>
+                        <th className="px-2 py-2 w-28 text-right">টাকা</th>
+                      </>
+                    ) : (
+                      <>
+                        <th className="px-2 py-2 min-w-[100px]">ইউনিয়ন</th>
+                        {isProjectStage && (
+                          <>
+                            <th className="px-2 py-2 w-20">প্রকল্প নং</th>
+                            <th className="px-2 py-2 min-w-[160px]">প্রকল্পের নাম / কাজ</th>
+                          </>
+                        )}
+                        <th className="px-2 py-2 min-w-[130px]">
+                          {isUcf ? 'ডিলার / প্রাপক' : 'সভাপতি / প্রাপক'}
+                        </th>
+                        {isUcf && (
+                          <>
+                            <th className="px-2 py-2 min-w-[100px]">বিক্রয় কেন্দ্র</th>
+                            <th className="px-2 py-2 w-16 text-center">কার্ড</th>
+                          </>
+                        )}
+                        <th className="px-2 py-2 w-28 text-right">পরিমাণ (মে.টন)</th>
+                      </>
+                    )}
+                    {isPendingSub && (
+                      <th className="px-2 py-2 w-44 text-center">প্রতি রো অ্যাকশন</th>
+                    )}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {rows.map((r, idx) => {
+                    const isChecked = selectedRowIndices.includes(idx);
+                    const isEditing = editingRowIdx === idx;
+                    return (
+                      <tr
+                        key={idx}
+                        className={`${
+                          isEditing
+                            ? 'bg-amber-50/70'
+                            : isChecked
+                              ? 'bg-rose-50/50'
+                              : 'hover:bg-slate-50/80'
+                        }`}
+                      >
+                        {isPendingSub && (
+                          <td className="px-2 py-2 text-center align-top">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleRow(idx)}
+                              aria-label={`রো ${idx + 1} নির্বাচন`}
+                              className="h-4 w-4 accent-[#E2136E] cursor-pointer mt-0.5"
+                            />
+                          </td>
+                        )}
+                        <td className="px-2 py-2 text-center font-bold text-slate-600 tabular-nums align-top">
+                          {toBnDigits(idx + 1)}
+                        </td>
+
+                        {isBill ? (
+                          isEditing ? (
+                            <>
+                              <td className="px-2 py-1.5">
+                                <input
+                                  type="text"
+                                  value={String(rowDraft.desc ?? '')}
+                                  onChange={(e) => setRowDraft((d) => ({ ...d, desc: e.target.value }))}
+                                  className="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs"
+                                />
+                              </td>
+                              <td className="px-2 py-1.5">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  value={String(rowDraft.qty ?? '')}
+                                  onChange={(e) => setRowDraft((d) => ({ ...d, qty: e.target.value }))}
+                                  className="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs text-center"
+                                />
+                              </td>
+                              <td className="px-2 py-1.5">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  value={String(rowDraft.amt ?? '')}
+                                  onChange={(e) => setRowDraft((d) => ({ ...d, amt: e.target.value }))}
+                                  className="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs text-right"
+                                />
+                              </td>
+                            </>
+                          ) : (
+                            <>
+                              <td className="px-2 py-2 font-semibold text-slate-900">
+                                {String(r.desc || 'বিবরণ')}
+                              </td>
+                              <td className="px-2 py-2 text-center tabular-nums text-slate-700">
+                                {r.qty ? `${toBnDigits(Number(r.qty))} ${String(r.unit || 'টি')}` : '-'}
+                              </td>
+                              <td className="px-2 py-2 text-right font-extrabold text-[#E2136E] tabular-nums">
+                                {formatBnMoney(Number(r.amt || 0))} ৳
+                              </td>
+                            </>
+                          )
+                        ) : isEditing ? (
+                          <>
+                            <td className="px-1.5 py-1.5 align-top">
+                              <input
+                                type="text"
+                                value={String(rowDraft.unionName ?? '')}
+                                onChange={(e) =>
+                                  setRowDraft((d) => ({ ...d, unionName: e.target.value }))
+                                }
+                                placeholder="ইউনিয়ন"
+                                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                              />
+                            </td>
+                            {isProjectStage && (
+                              <>
+                                <td className="px-1.5 py-1.5 align-top">
+                                  <input
+                                    type="text"
+                                    value={String(rowDraft.projectNo ?? '')}
+                                    onChange={(e) =>
+                                      setRowDraft((d) => ({ ...d, projectNo: e.target.value }))
+                                    }
+                                    placeholder="নং"
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                  />
+                                </td>
+                                <td className="px-1.5 py-1.5 align-top">
+                                  <input
+                                    type="text"
+                                    value={String(rowDraft.projectName ?? '')}
+                                    onChange={(e) =>
+                                      setRowDraft((d) => ({ ...d, projectName: e.target.value }))
+                                    }
+                                    placeholder="প্রকল্পের নাম"
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                  />
+                                </td>
+                              </>
+                            )}
+                            <td className="px-1.5 py-1.5 align-top">
+                              <input
+                                type="text"
+                                value={String(
+                                  rowDraft.recipientName ??
+                                    rowDraft.dealerName ??
+                                    rowDraft.presidentName ??
+                                    ''
+                                )}
+                                onChange={(e) =>
+                                  setRowDraft((d) => ({
+                                    ...d,
+                                    recipientName: e.target.value,
+                                    ...(isUcf ? { dealerName: e.target.value } : {}),
+                                    ...(sub.entryKind === 'dc'
+                                      ? { presidentName: e.target.value }
+                                      : {}),
+                                  }))
+                                }
+                                placeholder="প্রাপক"
+                                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                              />
+                            </td>
+                            {isUcf && (
+                              <>
+                                <td className="px-1.5 py-1.5 align-top">
+                                  <input
+                                    type="text"
+                                    value={String(rowDraft.salesCenter ?? '')}
+                                    onChange={(e) =>
+                                      setRowDraft((d) => ({ ...d, salesCenter: e.target.value }))
+                                    }
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                                  />
+                                </td>
+                                <td className="px-1.5 py-1.5 align-top">
+                                  <input
+                                    type="number"
+                                    value={String(rowDraft.cardCount ?? '')}
+                                    onChange={(e) =>
+                                      setRowDraft((d) => ({ ...d, cardCount: e.target.value }))
+                                    }
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-center"
+                                  />
+                                </td>
+                              </>
+                            )}
+                            <td className="px-1.5 py-1.5 align-top">
+                              <input
+                                type="number"
+                                step="0.001"
+                                value={String(rowDraft.allocationQty ?? '')}
+                                onChange={(e) =>
+                                  setRowDraft((d) => ({ ...d, allocationQty: e.target.value }))
+                                }
+                                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-right font-bold"
+                              />
+                            </td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="px-2 py-2 text-slate-800 font-semibold align-top">
+                              {String(r.unionName || '-')}
+                            </td>
+                            {isProjectStage && (
+                              <>
+                                <td className="px-2 py-2 text-slate-700 font-bold tabular-nums align-top">
+                                  {toBnDigits(String(r.projectNo || '-'))}
+                                </td>
+                                <td className="px-2 py-2 text-slate-900 font-semibold align-top">
+                                  {String(r.projectName || '-')}
+                                </td>
+                              </>
+                            )}
+                            <td className="px-2 py-2 text-slate-900 font-bold align-top">
+                              {String(
+                                r.recipientName || r.dealerName || r.presidentName || '-'
+                              )}
+                            </td>
+                            {isUcf && (
+                              <>
+                                <td className="px-2 py-2 text-slate-600 align-top">
+                                  {String(r.salesCenter || '-')}
+                                </td>
+                                <td className="px-2 py-2 text-center tabular-nums align-top">
+                                  {r.cardCount ? toBnDigits(Number(r.cardCount)) : '-'}
+                                </td>
+                              </>
+                            )}
+                            <td className="px-2 py-2 text-right font-extrabold text-[#E2136E] tabular-nums align-top whitespace-nowrap">
+                              {formatBnQty(Number(r.allocationQty || 0), sub.category)}
+                            </td>
+                          </>
+                        )}
+
+                        {isPendingSub && (
+                          <td className="px-2 py-1.5 text-center align-top whitespace-nowrap">
+                            {isEditing ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleSaveRowEdit(sub)}
+                                  title="সম্পাদনা সেভ"
+                                  className="min-h-[30px] inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white px-2 py-1 text-[11px] font-bold cursor-pointer"
+                                >
+                                  <Save className="h-3 w-3" />
+                                  <span>সেভ</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void handleApproveSelectedRows(sub, [idx], idx, rowDraft)
+                                  }
+                                  title="সম্পাদনাসহ অনুমোদন"
+                                  className="min-h-[30px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-2 py-1 text-[11px] font-bold cursor-pointer"
+                                >
+                                  <Check className="h-3 w-3" />
+                                  <span>অনুমোদন</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingRowIdx(null);
+                                    setRowDraft({});
+                                  }}
+                                  className="min-h-[30px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
+                                >
+                                  বাতিল
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => startEditRow(idx, r)}
+                                  title="এই রো এডিট করুন"
+                                  className="min-h-[30px] inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 px-2 py-1 text-[11px] font-bold cursor-pointer"
+                                >
+                                  <Edit3 className="h-3 w-3" />
+                                  <span>এডিট</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleApproveSelectedRows(sub, [idx])}
+                                  title="এই রো সেভ ও শিটে যুক্ত করুন"
+                                  className="min-h-[30px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-2 py-1 text-[11px] font-extrabold cursor-pointer disabled:opacity-50"
+                                >
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  <span>সেভ</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setRowReturnTarget([idx]);
+                                    setRowReturnNote('');
+                                  }}
+                                  title="এই রো ফেরত দিন"
+                                  className="min-h-[30px] inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 px-2 py-1 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  <span>ফেরত</span>
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // Single-row Sheet-equivalent table + inline editor
+    const primaryParty = String(
+      p.dealerName || p.recipientName || p.employeeName || p.payee || p.khamarNo || '-'
+    );
+    const secondaryCol = String(
+      p.ministryMemo || p.sourceMemo || p.bankName || p.lsdName || p.code || p.godownNo || '-'
+    );
+    const qtyOrAmtDisplay =
+      p.depositedAmount || p.allot || p.grossAmount
+        ? `${formatBnMoney(Number(p.depositedAmount || p.allot || p.grossAmount || 0))} টাকা`
+        : p.bags
+          ? `${toBnDigits(Number(p.bags))} বস্তা (${String(p.direction || '')})`
+          : `${formatBnQty(
+              Number(p.allocationQty || p.initialQty || p.totalRequestedQty || p.shortfallQty || 0),
+              sub.category
+            )} মে.টন`;
 
     return (
       <div className="space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          {pairs.map(([k, v], i) => (
-            <div key={i} className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
-              <div className="text-[10.5px] font-bold text-slate-500">{k}</div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          {headerFields.map(([k, v], i) => (
+            <div key={i} className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5">
+              <div className="text-[10px] font-bold text-slate-500">{k}</div>
               <div className="text-xs font-extrabold text-slate-900 mt-0.5 break-words">{v}</div>
             </div>
           ))}
         </div>
 
-        {rows && rows.length > 0 && (
-          <div className="rounded-xl border border-slate-200 overflow-hidden">
-            <div className="bg-slate-100 px-3 py-1.5 text-[11px] font-bold text-slate-700">
-              প্রাপক / প্রকল্প তালিকা ({toBnDigits(rows.length)}টি)
-            </div>
-            <div className="max-h-48 overflow-y-auto divide-y divide-slate-100">
-              {rows.map((r, idx) => (
-                <div
-                  key={idx}
-                  className="px-3 py-2 text-xs flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="font-bold text-slate-900 truncate">
-                      {toBnDigits(idx + 1)}.{' '}
-                      {String(r.recipientName || r.dealerName || r.projectName || r.unionName || 'প্রাপক')}
-                    </div>
-                    <div className="text-[11px] text-slate-500 truncate">
-                      {[r.unionName, r.salesCenter, r.projectNo ? `প্রকল্প #${r.projectNo}` : '']
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </div>
-                  </div>
-                  <div className="font-extrabold text-[#E2136E] shrink-0 tabular-nums">
-                    {formatBnQty(Number(r.allocationQty || 0), sub.category)} মে.টন
-                  </div>
-                </div>
-              ))}
-            </div>
+        <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+          <div className="bg-slate-100 px-3 py-2 text-xs font-extrabold text-slate-800 flex items-center justify-between">
+            <span>শিটে যা সেভ হবে (১টি এন্ট্রি রো)</span>
+            {isPendingSub && !editingSingle && (
+              <button
+                type="button"
+                onClick={() => startSingleEdit(sub)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-800 cursor-pointer"
+              >
+                <Edit3 className="h-3 w-3" />
+                <span>এডিট</span>
+              </button>
+            )}
           </div>
-        )}
 
-        {accItems && accItems.length > 0 && (
-          <div className="rounded-xl border border-slate-200 overflow-hidden">
-            <div className="bg-slate-100 px-3 py-1.5 text-[11px] font-bold text-slate-700">
-              বিলের খাতওয়ারি বিবরণ ({toBnDigits(accItems.length)}টি)
-            </div>
-            <div className="max-h-40 overflow-y-auto divide-y divide-slate-100">
-              {accItems.map((it, idx) => (
-                <div
-                  key={idx}
-                  className="px-3 py-1.5 text-xs flex items-center justify-between gap-2"
-                >
-                  <span className="font-semibold text-slate-800">
-                    {it.desc || 'বিবরণ'}
-                    {it.qty && Number(it.qty) > 0 ? (
-                      <span className="ml-1.5 text-[11px] font-bold text-indigo-700">
-                        ({toBnDigits(it.qty)} {it.unit || 'টি'})
-                      </span>
-                    ) : null}
-                  </span>
-                  <span className="font-bold text-slate-900 tabular-nums shrink-0">
-                    {formatBnMoney(Number(it.amt || 0))} টাকা
-                  </span>
+          {editingSingle && singleDraft ? (
+            <div className="p-3 space-y-2.5 bg-amber-50/40">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                    স্মারক / চালান / ডিও / খামাল নং
+                  </label>
+                  <input
+                    type="text"
+                    value={singleDraft.memoNo}
+                    onChange={(e) => setSingleDraft((d) => (d ? { ...d, memoNo: e.target.value } : d))}
+                    className="w-full min-h-[36px] rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-semibold"
+                  />
                 </div>
-              ))}
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">তারিখ</label>
+                  <input
+                    type="date"
+                    value={singleDraft.entryDate}
+                    onChange={(e) =>
+                      setSingleDraft((d) => (d ? { ...d, entryDate: e.target.value } : d))
+                    }
+                    className="w-full min-h-[36px] rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                    খাত / বিবরণ
+                  </label>
+                  <input
+                    type="text"
+                    value={singleDraft.category}
+                    onChange={(e) =>
+                      setSingleDraft((d) => (d ? { ...d, category: e.target.value } : d))
+                    }
+                    className="w-full min-h-[36px] rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                    প্রাপক / ডিলার / খামাল
+                  </label>
+                  <input
+                    type="text"
+                    value={singleDraft.partyName}
+                    onChange={(e) =>
+                      setSingleDraft((d) => (d ? { ...d, partyName: e.target.value } : d))
+                    }
+                    className="w-full min-h-[36px] rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                    উৎস / ব্যাংক / গোডাউন / কোড
+                  </label>
+                  <input
+                    type="text"
+                    value={singleDraft.secondaryInfo}
+                    onChange={(e) =>
+                      setSingleDraft((d) => (d ? { ...d, secondaryInfo: e.target.value } : d))
+                    }
+                    className="w-full min-h-[36px] rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                    পরিমাণ (মে.টন / টাকা / বস্তা)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    value={singleDraft.qtyOrAmt}
+                    onChange={(e) =>
+                      setSingleDraft((d) => (d ? { ...d, qtyOrAmt: e.target.value } : d))
+                    }
+                    className="w-full min-h-[36px] rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-extrabold"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingSingle(false);
+                    setSingleDraft(null);
+                  }}
+                  className="min-h-[36px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 cursor-pointer"
+                >
+                  বাতিল
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void saveSingleEdit(sub, false)}
+                  className="min-h-[36px] inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 text-xs font-extrabold cursor-pointer"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>এডিট সেভ করুন</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void saveSingleEdit(sub, true)}
+                  className="min-h-[36px] inline-flex items-center gap-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 text-xs font-extrabold cursor-pointer"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>সেভ ও শিটে অনুমোদন</span>
+                </button>
+              </div>
             </div>
-          </div>
-        )}
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-extrabold text-slate-700">
+                  <tr>
+                    <th className="px-3 py-2">স্মারক / নং</th>
+                    <th className="px-3 py-2">তারিখ</th>
+                    <th className="px-3 py-2">প্রাপক / ডিলার / খামাল</th>
+                    <th className="px-3 py-2">ব্যাংক / উৎস / কোড</th>
+                    <th className="px-3 py-2 text-right">পরিমাণ / টাকা</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td className="px-3 py-2.5 font-bold text-slate-900">
+                      {toBnDigits(sub.memoNo || '-')}
+                    </td>
+                    <td className="px-3 py-2.5 text-slate-700">
+                      {sub.entryDate ? formatBnDate(sub.entryDate) : '-'}
+                    </td>
+                    <td className="px-3 py-2.5 font-bold text-slate-900">{primaryParty}</td>
+                    <td className="px-3 py-2.5 text-slate-700">{secondaryCol}</td>
+                    <td className="px-3 py-2.5 text-right font-extrabold text-[#E2136E] tabular-nums">
+                      {qtyOrAmtDisplay}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       </div>
     );
   };
 
+  const selectedPendingItems = pendingInFiltered.filter((s) => selectedIds.includes(s.id));
   const activePages = activeItem?.scannedPages || [];
   const currentPage = activePages[activePageIdx] || activePages[0] || null;
 
@@ -502,7 +1405,7 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                 )}
               </h2>
               <p className="text-[11px] text-slate-300 mt-0.5">
-                ইউজারদের পাঠানো সব এন্ট্রি ও স্ক্যান করা কপি যাচাই করে একসাথে বা পৃথকভাবে অনুমোদন করুন অথবা সংশোধনের জন্য ফেরত দিন
+                স্ক্যানড ছবি ও শিটের প্রতি রো আলাদাভাবে যাচাই, এডিট, অনুমোদন বা ফেরত দিন
               </p>
             </div>
           </div>
@@ -603,8 +1506,8 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
           </div>
         ) : (
           <>
-            {/* Filters + Batch Action Bar */}
-            <div className="px-4 sm:px-6 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+            {/* Filters */}
+            <div className="px-4 sm:px-6 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
@@ -659,7 +1562,7 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
               </div>
             </div>
 
-            {/* Batch Select & Approve Strip (only on Pending tab) */}
+            {/* Batch Select, Bulk Approve & Bulk Return Strip (only on Pending tab) */}
             {statusFilter === 'pending' && pendingInFiltered.length > 0 && (
               <div className="px-4 sm:px-6 py-2 bg-amber-50/80 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
                 <button
@@ -673,30 +1576,78 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                     <Square className="h-4 w-4 text-slate-500" />
                   )}
                   <span>
-                    সব নির্বাচন করুন ({toBnDigits(selectedPendingItems.length)} /{' '}
+                    সব এন্ট্রি নির্বাচন করুন ({toBnDigits(selectedPendingItems.length)} /{' '}
                     {toBnDigits(pendingInFiltered.length)})
                   </span>
                 </button>
 
-                <button
-                  type="button"
-                  disabled={busy || selectedPendingItems.length === 0}
-                  onClick={() => void handleApproveItems(selectedPendingItems)}
-                  className="min-h-[36px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-1.5 text-xs font-extrabold shadow-xs cursor-pointer disabled:opacity-40"
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  <span>
-                    {busy
-                      ? 'প্রক্রিয়াধীন...'
-                      : `ব্যাচ অনুমোদন করুন (${toBnDigits(selectedPendingItems.length)}টি)`}
-                  </span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy || selectedPendingItems.length === 0}
+                    onClick={() => void handleApproveItems(selectedPendingItems)}
+                    className="min-h-[34px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-1 text-xs font-extrabold shadow-xs cursor-pointer disabled:opacity-40"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>একসাথে সেভ ({toBnDigits(selectedPendingItems.length)}টি)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || selectedPendingItems.length === 0}
+                    onClick={() => {
+                      setBatchReturnMode(true);
+                      setReturnOpen(true);
+                      setReturnNote('');
+                    }}
+                    className="min-h-[34px] inline-flex items-center gap-1.5 rounded-xl border border-amber-400 bg-white hover:bg-amber-100 text-amber-950 px-3.5 py-1 text-xs font-extrabold cursor-pointer disabled:opacity-40"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>একসাথে ফেরত ({toBnDigits(selectedPendingItems.length)}টি)</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {returnOpen && batchReturnMode && selectedPendingItems.length > 0 && (
+              <div className="mx-4 sm:mx-6 mt-2.5 rounded-2xl border border-amber-300 bg-amber-50 p-3 space-y-2 shrink-0">
+                <div className="text-xs font-extrabold text-amber-950">
+                  নির্বাচিত {toBnDigits(selectedPendingItems.length)}টি পেন্ডিং এন্ট্রি একসাথে ফেরত পাঠানোর কারণ লিখুন:
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={returnNote}
+                    onChange={(e) => setReturnNote(e.target.value)}
+                    placeholder="সংশোধনের নির্দেশনা লিখুন..."
+                    className="flex-1 min-h-[38px] rounded-xl border border-amber-300 bg-white px-3 text-xs outline-none focus:border-amber-600"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || !returnNote.trim()}
+                      onClick={() => void handleReturnItems(selectedPendingItems, returnNote)}
+                      className="min-h-[38px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white px-4 text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                    >
+                      একসাথে ফেরত পাঠান
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReturnOpen(false);
+                        setBatchReturnMode(false);
+                      }}
+                      className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 cursor-pointer"
+                    >
+                      বাতিল
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
 
             {feedback && (
               <div
-                className={`mx-4 sm:mx-6 mt-3 rounded-xl border px-3.5 py-2.5 text-xs font-bold flex items-center justify-between gap-2 shrink-0 ${
+                className={`mx-4 sm:mx-6 mt-2.5 rounded-xl border px-3.5 py-2 text-xs font-bold flex items-center justify-between gap-2 shrink-0 ${
                   feedback.type === 'ok'
                     ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
                     : 'border-rose-200 bg-rose-50 text-rose-900'
@@ -713,10 +1664,10 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
               </div>
             )}
 
-            {/* Main Split View: Left List + Right Side-by-Side Detail & Scanned Photo */}
+            {/* Main Split View: Left Queue + Right Detailed Row Table & Scanned Image */}
             <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
               {/* Left List */}
-              <div className="lg:col-span-5 border-b lg:border-b-0 lg:border-r border-slate-200 overflow-y-auto p-3 space-y-2 max-h-[34vh] lg:max-h-none bg-slate-50/40">
+              <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-slate-200 overflow-y-auto p-3 space-y-2 max-h-[30vh] lg:max-h-none bg-slate-50/40">
                 {filteredList.length === 0 ? (
                   <div className="py-12 text-center text-xs text-slate-500">
                     এই ফিল্টারে কোনো এন্ট্রি পাওয়া যায়নি।
@@ -727,17 +1678,18 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                     const isChecked = selectedIds.includes(item.id);
                     const bMeta = RBAC_BRANCH_META.find((b) => b.key === item.branch);
                     const sMeta = STATUS_BADGE[item.status];
+                    const itemRows = getMultiRowMeta(item);
                     return (
                       <div
                         key={item.id}
                         onClick={() => setActiveId(item.id)}
-                        className={`rounded-2xl border p-3 cursor-pointer transition-all ${
+                        className={`rounded-2xl border p-2.5 cursor-pointer transition-all ${
                           isActive
                             ? 'border-[#E2136E] bg-rose-50/50 shadow-xs'
                             : 'border-slate-200 bg-white hover:border-slate-300'
                         }`}
                       >
-                        <div className="flex items-start gap-2.5">
+                        <div className="flex items-start gap-2">
                           {item.status === 'pending' && (
                             <button
                               type="button"
@@ -757,7 +1709,7 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                           )}
 
                           <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                            <div className="flex flex-wrap items-center gap-1 mb-1">
                               <span
                                 className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${BRANCH_COLORS[item.branch]}`}
                               >
@@ -768,9 +1720,9 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                               >
                                 {sMeta.label}
                               </span>
-                              {item.editRevision > 1 && (
+                              {itemRows && itemRows.rows.length > 0 && (
                                 <span className="rounded-full bg-indigo-100 text-indigo-800 px-2 py-0.5 text-[10px] font-bold">
-                                  সংশোধিত ({toBnDigits(item.editRevision)})
+                                  {toBnDigits(itemRows.rows.length)}টি রো
                                 </span>
                               )}
                               {item.scannedPages.length > 0 && (
@@ -800,16 +1752,16 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                 )}
               </div>
 
-              {/* Right Side-by-Side Detail + Scanned Photo/PDF */}
-              <div className="lg:col-span-7 overflow-y-auto p-4 sm:p-5 space-y-4">
+              {/* Right Side-by-Side Detail + Sheet Row Table + Scanned Photo */}
+              <div className="lg:col-span-8 overflow-y-auto p-3.5 sm:p-5 space-y-4">
                 {!activeItem ? (
                   <div className="py-16 text-center text-xs text-slate-500">
                     বিস্তারিত দেখতে বাম পাশের তালিকা থেকে একটি এন্ট্রি নির্বাচন করুন।
                   </div>
                 ) : (
                   <>
-                    {/* Top Summary & Submitter */}
-                    <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 flex flex-wrap items-start justify-between gap-3">
+                    {/* Top Summary & Actions */}
+                    <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3 flex flex-wrap items-start justify-between gap-3">
                       <div>
                         <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
                           {activeItem.summaryTitle}
@@ -838,7 +1790,7 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                       </div>
                     )}
 
-                    {/* Action Bar */}
+                    {/* Full Submission Action Bar */}
                     <div className="flex flex-wrap items-center gap-2">
                       {activeItem.status === 'pending' && (
                         <>
@@ -846,20 +1798,24 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                             type="button"
                             disabled={busy}
                             onClick={() => void handleApproveItems([activeItem])}
-                            className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-xs font-extrabold shadow-xs cursor-pointer disabled:opacity-50"
+                            className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-1.5 text-xs font-extrabold shadow-xs cursor-pointer disabled:opacity-50"
                           >
                             <CheckCircle2 className="h-4 w-4" />
-                            <span>অনুমোদন ও শিটে যুক্ত করুন</span>
+                            <span>সম্পূর্ণটি অনুমোদন ও শিটে যুক্ত করুন</span>
                           </button>
 
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => setReturnOpen((v) => !v)}
-                            className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 px-3.5 py-2 text-xs font-extrabold cursor-pointer"
+                            onClick={() => {
+                              setBatchReturnMode(false);
+                              setReturnOpen((v) => !v);
+                              setReturnNote('');
+                            }}
+                            className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 px-3.5 py-1.5 text-xs font-extrabold cursor-pointer"
                           >
                             <RotateCcw className="h-4 w-4" />
-                            <span>সংশোধনের জন্য ফেরত দিন</span>
+                            <span>সম্পূর্ণটি ফেরত দিন</span>
                           </button>
                         </>
                       )}
@@ -888,7 +1844,7 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                           type="button"
                           disabled={busy}
                           onClick={() => setConfirmDeleteId(activeItem.id)}
-                          className="min-h-[42px] ml-auto inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 text-rose-700 px-3 py-2 text-xs font-bold cursor-pointer"
+                          className="min-h-[40px] ml-auto inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 text-rose-700 px-3 py-1.5 text-xs font-bold cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           <span>মুছুন</span>
@@ -896,7 +1852,7 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                       )}
                     </div>
 
-                    {returnOpen && activeItem.status === 'pending' && (
+                    {returnOpen && !batchReturnMode && activeItem.status === 'pending' && (
                       <div className="rounded-2xl border border-amber-300 bg-amber-50/80 p-3.5 space-y-2.5">
                         <label className="block text-xs font-extrabold text-amber-950">
                           কী সংশোধন করতে হবে তা লিখে ইউজারের কাছে ফেরত পাঠান:
@@ -919,7 +1875,7 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                           <button
                             type="button"
                             disabled={busy || !returnNote.trim()}
-                            onClick={() => void handleReturnItem(activeItem)}
+                            onClick={() => void handleReturnItems([activeItem], returnNote)}
                             className="rounded-xl bg-amber-600 hover:bg-amber-700 text-white px-4 py-1.5 text-xs font-extrabold cursor-pointer disabled:opacity-50"
                           >
                             ফেরত পাঠান
@@ -928,10 +1884,10 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                       </div>
                     )}
 
-                    {/* Structured Data Breakdown */}
-                    {renderPayloadDetailRows(activeItem)}
+                    {/* Sheet-equivalent Individual Rows Table (Edit / Save / Return per row + Bulk) */}
+                    {renderSheetRowTable(activeItem)}
 
-                    {/* Scanned Photo / PDF Side-by-Side Viewer */}
+                    {/* Scanned Photo / PDF Viewer */}
                     <div className="rounded-2xl border border-slate-200 overflow-hidden bg-slate-50">
                       <div className="px-3.5 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 text-xs font-extrabold text-slate-800">
@@ -994,10 +1950,10 @@ export const PendingApprovalQueueView: React.FC<PendingApprovalQueueViewProps> =
                             <iframe
                               src={currentPage.dataUrl}
                               title="সংযুক্ত PDF"
-                              className="w-full h-[420px] rounded-xl border border-slate-300 bg-white"
+                              className="w-full h-[400px] rounded-xl border border-slate-300 bg-white"
                             />
                           ) : currentPage ? (
-                            <div className="overflow-auto max-h-[460px] rounded-xl border border-slate-200 bg-slate-900/5 p-2 flex justify-center">
+                            <div className="overflow-auto max-h-[440px] rounded-xl border border-slate-200 bg-slate-900/5 p-2 flex justify-center">
                               <img
                                 src={currentPage.dataUrl}
                                 alt="সংযুক্ত স্ক্যান কপি"

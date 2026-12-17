@@ -9,6 +9,7 @@ import {
 import { bnToEnDigits, toBnDigits } from '../shared/bnUtils';
 import type { FrozenTr21Payload } from '../shared/officialArchiveUtils';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
+import { useUnsignedReport } from '../shared/unsignedReportContext';
 
 export interface Tr21A4PagesProps {
   data: FrozenTr21Payload;
@@ -17,6 +18,7 @@ export interface Tr21A4PagesProps {
 }
 
 export const Tr21A4Pages: React.FC<Tr21A4PagesProps> = ({ data, officer, hostRef }) => {
+  const isUnsigned = useUnsignedReport();
   const ocDigits = bnToEnDigits(data.officeId || '').replace(/\D/g, '').slice(0, 7);
   const grossTkPs = moneyTakaPaisaCells(data.grossTotal);
   const dedTkPs = moneyTakaPaisaCells(data.dedTotal);
@@ -379,58 +381,60 @@ export const Tr21A4Pages: React.FC<Tr21A4PagesProps> = ({ data, officer, hostRef
         </div>
 
         {/* Signatory Grid */}
-        <div className="grid grid-cols-2 gap-x-8 my-3 ml-3 text-[11.5px] leading-[24px]">
-          <div>
-            <div>* নিয়ন্ত্রণকারী/প্রতিস্বাক্ষরকারী কর্মকর্তার স্বাক্ষর</div>
-            <div className="border-b border-dotted border-black h-4 w-[90%] mb-1" />
+        {!isUnsigned && (
+          <div className="grid grid-cols-2 gap-x-8 my-3 ml-3 text-[11.5px] leading-[24px]">
             <div>
-              নাম <span className="inline-block border-b border-dotted border-black w-[210px]" />
+              <div>* নিয়ন্ত্রণকারী/প্রতিস্বাক্ষরকারী কর্মকর্তার স্বাক্ষর</div>
+              <div className="border-b border-dotted border-black h-4 w-[90%] mb-1" />
+              <div>
+                নাম <span className="inline-block border-b border-dotted border-black w-[210px]" />
+              </div>
+              <div>
+                পদবী <span className="inline-block border-b border-dotted border-black w-[210px]" />
+              </div>
+              <div className="mt-2">সিল</div>
+              <div>
+                স্থান <span className="inline-block border-b border-dotted border-black w-[210px]" />
+              </div>
+              <div>
+                তারিখ <span className="inline-block border-b border-dotted border-black w-[195px]" />
+              </div>
             </div>
-            <div>
-              পদবী <span className="inline-block border-b border-dotted border-black w-[210px]" />
-            </div>
-            <div className="mt-2">সিল</div>
-            <div>
-              স্থান <span className="inline-block border-b border-dotted border-black w-[210px]" />
-            </div>
-            <div>
-              তারিখ <span className="inline-block border-b border-dotted border-black w-[195px]" />
-            </div>
-          </div>
 
-          <div>
             <div>
-              বুঝে পেয়েছি{' '}
-              <span className="inline-block border-b border-dotted border-black w-[220px]" />
-            </div>
-            <div>
-              আয়ন কর্মকর্তার স্বাক্ষর{' '}
-              <span className="inline-block border-b border-dotted border-black w-[170px]" />
-            </div>
-            <div>
-              নাম{' '}
-              <span className="inline-block border-b border-dotted border-black w-[215px] text-center">
-                {data.signName}
-              </span>
-            </div>
-            <div>
-              পদবী{' '}
-              <span className="inline-block border-b border-dotted border-black w-[215px] text-center">
-                {data.signDesig}
-              </span>
-            </div>
-            <div className="mt-2">সিল</div>
-            <div>
-              স্থান{' '}
-              <span className="inline-block border-b border-dotted border-black w-[215px] text-center">
-                {data.signPlace}
-              </span>
-            </div>
-            <div>
-              তারিখ <span className="inline-block border-b border-dotted border-black w-[200px]" />
+              <div>
+                বুঝে পেয়েছি{' '}
+                <span className="inline-block border-b border-dotted border-black w-[220px]" />
+              </div>
+              <div>
+                আয়ন কর্মকর্তার স্বাক্ষর{' '}
+                <span className="inline-block border-b border-dotted border-black w-[170px]" />
+              </div>
+              <div>
+                নাম{' '}
+                <span className="inline-block border-b border-dotted border-black w-[215px] text-center">
+                  {data.signName}
+                </span>
+              </div>
+              <div>
+                পদবী{' '}
+                <span className="inline-block border-b border-dotted border-black w-[215px] text-center">
+                  {data.signDesig}
+                </span>
+              </div>
+              <div className="mt-2">সিল</div>
+              <div>
+                স্থান{' '}
+                <span className="inline-block border-b border-dotted border-black w-[215px] text-center">
+                  {data.signPlace}
+                </span>
+              </div>
+              <div>
+                তারিখ <span className="inline-block border-b border-dotted border-black w-[200px]" />
+              </div>
             </div>
           </div>
-        </div>
+        )}
 
         {/* Allocation vs Expenditure Small Tables */}
         <div className="grid grid-cols-2 gap-6 mt-1 text-[11.5px]">
@@ -511,57 +515,59 @@ export const Tr21A4Pages: React.FC<Tr21A4PagesProps> = ({ data, officer, hostRef
           <span className="inline-block border-b border-dotted border-black w-[260px]" />
         </div>
 
-        <div className="grid grid-cols-3 gap-5 mt-2 text-[11.5px] leading-[22px]">
-          <div>
-            <div className="border-t border-black w-[100px] mt-3 mb-0.5" />
-            <div>অডিটর (স্বাক্ষর)</div>
+        {!isUnsigned && (
+          <div className="grid grid-cols-3 gap-5 mt-2 text-[11.5px] leading-[22px]">
             <div>
-              নাম <span className="inline-block border-b border-dotted border-black w-[140px]" />
+              <div className="border-t border-black w-[100px] mt-3 mb-0.5" />
+              <div>অডিটর (স্বাক্ষর)</div>
+              <div>
+                নাম <span className="inline-block border-b border-dotted border-black w-[140px]" />
+              </div>
+              <div>
+                তাং <span className="inline-block border-b border-dotted border-black w-[125px]" />
+              </div>
+              <div>সিল</div>
             </div>
             <div>
-              তাং <span className="inline-block border-b border-dotted border-black w-[125px]" />
+              <div className="border-t border-black w-[100px] mt-3 mb-0.5" />
+              <div>সুপার (স্বাক্ষর)</div>
+              <div>
+                নাম <span className="inline-block border-b border-dotted border-black w-[140px]" />
+              </div>
+              <div>
+                তাং <span className="inline-block border-b border-dotted border-black w-[140px]" />
+              </div>
+              <div>সিল</div>
+              <div className="mt-2">
+                চেক নং <span className="inline-block border-b border-dotted border-black w-[160px]" />
+              </div>
             </div>
-            <div>সিল</div>
+            <div>
+              <div>নিরীক্ষা ও হিসাবরক্ষণ অফিসার (স্বাক্ষর)</div>
+              <div>
+                নাম <span className="inline-block border-b border-dotted border-black w-[160px]" />
+              </div>
+              <div>
+                তাং <span className="inline-block border-b border-dotted border-black w-[160px]" />
+              </div>
+              <div>
+                সিল <span className="inline-block border-b border-dotted border-black w-[140px]" />
+              </div>
+              <div className="mt-2">
+                তারিখ <span className="inline-block border-b border-dotted border-black w-[140px]" />
+              </div>
+              <div className="border-t border-black w-[100px] mt-3 mb-0.5" />
+              <div>চেক প্রদানকারীর স্বাক্ষর</div>
+              <div>
+                নাম <span className="inline-block border-b border-dotted border-black w-[180px]" />
+              </div>
+              <div>
+                তাং <span className="inline-block border-b border-dotted border-black w-[145px]" />
+              </div>
+              <div>সিল</div>
+            </div>
           </div>
-          <div>
-            <div className="border-t border-black w-[100px] mt-3 mb-0.5" />
-            <div>সুপার (স্বাক্ষর)</div>
-            <div>
-              নাম <span className="inline-block border-b border-dotted border-black w-[140px]" />
-            </div>
-            <div>
-              তাং <span className="inline-block border-b border-dotted border-black w-[140px]" />
-            </div>
-            <div>সিল</div>
-            <div className="mt-2">
-              চেক নং <span className="inline-block border-b border-dotted border-black w-[160px]" />
-            </div>
-          </div>
-          <div>
-            <div>নিরীক্ষা ও হিসাবরক্ষণ অফিসার (স্বাক্ষর)</div>
-            <div>
-              নাম <span className="inline-block border-b border-dotted border-black w-[160px]" />
-            </div>
-            <div>
-              তাং <span className="inline-block border-b border-dotted border-black w-[160px]" />
-            </div>
-            <div>
-              সিল <span className="inline-block border-b border-dotted border-black w-[140px]" />
-            </div>
-            <div className="mt-2">
-              তারিখ <span className="inline-block border-b border-dotted border-black w-[140px]" />
-            </div>
-            <div className="border-t border-black w-[100px] mt-3 mb-0.5" />
-            <div>চেক প্রদানকারীর স্বাক্ষর</div>
-            <div>
-              নাম <span className="inline-block border-b border-dotted border-black w-[180px]" />
-            </div>
-            <div>
-              তাং <span className="inline-block border-b border-dotted border-black w-[145px]" />
-            </div>
-            <div>সিল</div>
-          </div>
-        </div>
+        )}
 
         <div className="mt-auto text-[10px] leading-[1.35]">
           <div className="border-t border-black w-[36%] mb-1" />

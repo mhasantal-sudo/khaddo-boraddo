@@ -184,8 +184,8 @@
 
 .official-table--compact th,
 .official-table--compact td {
-  padding: var(--compact-pad-y, 2px) var(--compact-pad-x, 1.5px);
-  line-height: 1.22;
+  padding: var(--compact-pad-y, 3.5px) var(--compact-pad-x, 4px);
+  line-height: var(--compact-lh, 1.32);
   box-sizing: border-box;
 }
 
@@ -205,6 +205,25 @@
 .official-table th {
   page-break-inside: avoid;
   break-inside: avoid;
+}
+
+.pakkhik-balanced-sheet .official-table th,
+.pakkhik-balanced-sheet .official-table td {
+  padding: var(--pakkhik-pad-y, 3.5px) var(--pakkhik-pad-x, 4.5px) !important;
+  line-height: var(--pakkhik-lh, 1.32) !important;
+}
+
+[data-unsigned-mode="1"] [data-pdf-role="sign-footer"],
+[data-unsigned-mode="1"] [data-cb-role="sign"],
+[data-unsigned-mode="1"] [data-sign-block="1"],
+[data-unsigned-mode="1"] [data-signature-image="1"],
+[data-unsigned-mode="1"] img[alt="স্বাক্ষর"],
+[data-unsigned-mode="1"] img[alt="কর্মকর্তার স্বাক্ষর"] {
+  display: none !important;
+  opacity: 0 !important;
+  visibility: hidden !important;
+  height: 0 !important;
+  max-height: 0 !important;
 }
 
 .official-report-sheet {

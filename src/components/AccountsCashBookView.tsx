@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
+import { useUnsignedReport } from '../shared/unsignedReportContext';
 import type {
   AccountsBill,
   AccountsCashBookEntry,
@@ -2828,20 +2829,22 @@ export const AccountsCashBookView: React.FC<{
         </div>
 
         {/* Bottom Officer Signature */}
-        <div data-cb-role="sign" className="flex flex-wrap items-end justify-end gap-4 mt-8 pt-2 text-[11px]">
-          <div className="text-center leading-relaxed min-w-[160px]">
-            <div className="font-bold">ভারপ্রাপ্ত অফিসার</div>
-            {accounts.settings.signName && (
-              <div className="font-semibold text-slate-800 mt-0.5">
-                {accounts.settings.signName}
+        {!useUnsignedReport() && (
+          <div data-cb-role="sign" className="flex flex-wrap items-end justify-end gap-4 mt-8 pt-2 text-[11px]">
+            <div className="text-center leading-relaxed min-w-[160px]">
+              <div className="font-bold">ভারপ্রাপ্ত অফিসার</div>
+              {accounts.settings.signName && (
+                <div className="font-semibold text-slate-800 mt-0.5">
+                  {accounts.settings.signName}
+                </div>
+              )}
+              <div className="text-[10.5px] text-slate-700">
+                {accounts.settings.signDesig}
+                {accounts.settings.signPlace ? `, ${accounts.settings.signPlace}` : ''}
               </div>
-            )}
-            <div className="text-[10.5px] text-slate-700">
-              {accounts.settings.signDesig}
-              {accounts.settings.signPlace ? `, ${accounts.settings.signPlace}` : ''}
             </div>
           </div>
-        </div>
+        )}
         </div>
       </ReportZoomFrame>
     </div>

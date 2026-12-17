@@ -1,10 +1,13 @@
 import type {
+  AccountsDataBundle,
   AccountsPayMasterEntry,
   AccountsSector,
   AccountsTaxRate,
   AllocationCategory,
+  AllocOrderFormFields,
   CategoryRate,
   ChairmanEntry,
+  ChallanRecord,
   DCAllocation,
   DOBook,
   DOIssue,
@@ -14,13 +17,18 @@ import type {
   GrainType,
   LsdBagType,
   LsdCommodity,
+  LsdDeliveryItem,
+  LsdEmptyBagEntry,
   LsdKhamar,
   LsdReceiptSector,
   LsdSettings,
   MillerEntry,
   MinistryAllocation,
   OMSDealer,
+  OfficerProfileSettings,
   ProjectEntry,
+  ReportTemplateConfig,
+  ReportTemplateId,
   UNOSuballocation,
 } from './allocation';
 
@@ -152,6 +160,19 @@ export interface SharedMasterReferenceBundle {
   accountsTaxRates: Record<string, AccountsTaxRate>;
   accountsPayMaster: AccountsPayMasterEntry[];
   accountsFy: string;
+  officerDisplay?: Partial<
+    Omit<
+      OfficerProfileSettings,
+      'signatureImageUrl' | 'lockPin' | 'reportSignatureHeightPx' | 'registerSignatureHeightPx'
+    >
+  >;
+  templates?: Partial<Record<ReportTemplateId, ReportTemplateConfig>>;
+  reportMemos?: Record<string, { no: string; date: string }>;
+  allocOrderForms?: Record<string, AllocOrderFormFields>;
+  challans?: ChallanRecord[];
+  lsdDeliveries?: LsdDeliveryItem[];
+  lsdEmptyBags?: LsdEmptyBagEntry[];
+  accounts?: AccountsDataBundle;
 }
 
 export interface CollabAuthUser {
@@ -172,6 +193,7 @@ export interface CollabServerStatus {
   pendingCount: number;
   returnedCount: number;
   masterRefUpdatedAt: string | null;
+  revision?: string;
 }
 
 export interface UniversalSmartScanResult {

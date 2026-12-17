@@ -80,6 +80,11 @@ function emitSourceSnapshotPlugin(): Plugin {
         JSON.stringify({ ok: true, totalFiles: files.length, files }),
         'utf-8'
       );
+
+      const unusedAiStudioDistDir = path.join(distDir, 'assets', 'aistudio');
+      if (fs.existsSync(unusedAiStudioDistDir)) {
+        fs.rmSync(unusedAiStudioDistDir, { recursive: true, force: true });
+      }
     },
   };
 }
@@ -186,9 +191,13 @@ export default defineConfig(() => {
         '@': path.resolve(import.meta.dirname, '.'),
       },
     },
-    server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
-    },
+    server: (() => {
+      const hmrDisabled =
+        process.env.DISABLE_HMR === 'true' || Boolean(process.env.K_SERVICE);
+      return {
+        hmr: !hmrDisabled,
+        ...(hmrDisabled ? { ws: false as const, watch: null } : {}),
+      };
+    })(),
   };
 });

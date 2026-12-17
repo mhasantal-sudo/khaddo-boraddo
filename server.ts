@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
@@ -67,6 +68,7 @@ import {
   listEntryUsers,
   listSubmissionsForAuthUser,
   loginEntryUser,
+  processSubmissionRowAction,
   recordLoginFailure,
   resolveAuthUserFromToken,
   resubmitReturnedSubmission,
@@ -82,10 +84,39 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const distDir = path.join(__dirname, 'dist');
 const hasProdDist = fs.existsSync(path.join(distDir, 'index.html'));
+const isCloudRunLive = Boolean(
+  process.env.K_SERVICE && !process.env.K_SERVICE.startsWith('ais-dev-')
+);
+const isNpmStart = process.env.npm_lifecycle_event === 'start';
 const isProduction =
   process.env.NODE_ENV === 'production' ||
+  isCloudRunLive ||
+  isNpmStart ||
   (hasProdDist && process.env.NODE_ENV !== 'development');
-const EXTERNAL_DO_DATA_FILE = path.join(__dirname, 'data', 'external-dos.json');
+
+function resolveWritableDataFile(fileName: string): string {
+  const primary = path.join(__dirname, 'data', fileName);
+  try {
+    const dir = path.dirname(primary);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.accessSync(dir, fs.constants.W_OK);
+    return primary;
+  } catch {
+    const tmpDir = path.join(os.tmpdir(), 'khaddo-boraddo-data');
+    try {
+      if (!fs.existsSync(tmpDir)) {
+        fs.mkdirSync(tmpDir, { recursive: true });
+      }
+    } catch {
+      // ignore
+    }
+    return path.join(tmpDir, fileName);
+  }
+}
+
+const EXTERNAL_DO_DATA_FILE = resolveWritableDataFile('external-dos.json');
 
 function loadServerExternalDos(): DeliveryOrder[] {
   try {
@@ -291,16 +322,44 @@ async function startServer() {
   });
 
   // CORS & routes for Gemini AI endpoints (OCR, Letter Templates/Drafting, Voice Commands)
-  app.use('/api/ai', (req, res, next) => {
+  app.use('/api/ai', express.text({ limit: '35mb', type: 'text/plain' }), (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Cache-Control', 'no-store');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
     }
+    if (typeof req.body === 'string' && req.body.trim().startsWith('{')) {
+      try {
+        req.body = JSON.parse(req.body);
+      } catch {
+        // leave as string
+      }
+    }
     next();
   });
+
+  const sendAiRouteError = (
+    res: express.Response,
+    err: unknown,
+    fallbackMsg: string
+  ) => {
+    const rawStatus =
+      typeof err === 'object' && err !== null && 'statusCode' in err
+        ? Number((err as { statusCode?: number }).statusCode) || 500
+        : 500;
+    // Map 502/503/504 to HTTP 422 so AI Studio Cloud Run nginx does not intercept
+    // upstream gateway status codes and replace our JSON body with Starting Server HTML.
+    const safeStatus =
+      rawStatus === 502 || rawStatus === 503 || rawStatus === 504 ? 422 : rawStatus;
+    res.status(safeStatus).json({
+      ok: false,
+      upstreamStatus: rawStatus,
+      error: err instanceof Error ? err.message : fallbackMsg,
+    });
+  };
 
   app.post('/api/ai/ocr', async (req, res) => {
     try {
@@ -330,14 +389,7 @@ async function startServer() {
       });
       res.json({ ok: true, result });
     } catch (err) {
-      const status =
-        typeof err === 'object' && err !== null && 'statusCode' in err
-          ? Number((err as { statusCode?: number }).statusCode) || 500
-          : 500;
-      res.status(status).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'OCR প্রসেসিং ব্যর্থ হয়েছে।',
-      });
+      sendAiRouteError(res, err, 'OCR প্রসেসিং ব্যর্থ হয়েছে।');
     }
   });
 
@@ -369,14 +421,7 @@ async function startServer() {
       });
       res.json({ ok: true, result });
     } catch (err) {
-      const status =
-        typeof err === 'object' && err !== null && 'statusCode' in err
-          ? Number((err as { statusCode?: number }).statusCode) || 500
-          : 500;
-      res.status(status).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'ডিসি প্রকল্প পত্র স্ক্যান করা যায়নি।',
-      });
+      sendAiRouteError(res, err, 'ডিসি প্রকল্প পত্র স্ক্যান করা যায়নি।');
     }
   });
 
@@ -410,14 +455,7 @@ async function startServer() {
       });
       res.json({ ok: true, result });
     } catch (err) {
-      const status =
-        typeof err === 'object' && err !== null && 'statusCode' in err
-          ? Number((err as { statusCode?: number }).statusCode) || 500
-          : 500;
-      res.status(status).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'বিল বা ভাউচার স্ক্যান করা যায়নি।',
-      });
+      sendAiRouteError(res, err, 'বিল বা ভাউচার স্ক্যান করা যায়নি।');
     }
   });
 
@@ -465,14 +503,7 @@ async function startServer() {
       });
       res.json({ ok: true, result });
     } catch (err) {
-      const status =
-        typeof err === 'object' && err !== null && 'statusCode' in err
-          ? Number((err as { statusCode?: number }).statusCode) || 500
-          : 500;
-      res.status(status).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'বরাদ্দপত্র স্ক্যান করা যায়নি।',
-      });
+      sendAiRouteError(res, err, 'বরাদ্দপত্র স্ক্যান করা যায়নি।');
     }
   });
 
@@ -514,14 +545,7 @@ async function startServer() {
       });
       res.json({ ok: true, result });
     } catch (err) {
-      const status =
-        typeof err === 'object' && err !== null && 'statusCode' in err
-          ? Number((err as { statusCode?: number }).statusCode) || 500
-          : 500;
-      res.status(status).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'স্মার্ট ডকুমেন্ট স্ক্যান করা যায়নি।',
-      });
+      sendAiRouteError(res, err, 'স্মার্ট ডকুমেন্ট স্ক্যান করা যায়নি।');
     }
   });
 
@@ -535,14 +559,7 @@ async function startServer() {
       const result = await generateLetterFromTemplate(body);
       res.json({ ok: true, result });
     } catch (err) {
-      const status =
-        typeof err === 'object' && err !== null && 'statusCode' in err
-          ? Number((err as { statusCode?: number }).statusCode) || 500
-          : 500;
-      res.status(status).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'পত্র তৈরি ব্যর্থ হয়েছে।',
-      });
+      sendAiRouteError(res, err, 'পত্র তৈরি ব্যর্থ হয়েছে।');
     }
   });
 
@@ -559,14 +576,7 @@ async function startServer() {
       );
       res.json({ ok: true, result: { transcript } });
     } catch (err) {
-      const status =
-        typeof err === 'object' && err !== null && 'statusCode' in err
-          ? Number((err as { statusCode?: number }).statusCode) || 500
-          : 500;
-      res.status(status).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'ভয়েস ট্রান্সক্রাইব ব্যর্থ হয়েছে।',
-      });
+      sendAiRouteError(res, err, 'ভয়েস ট্রান্সক্রাইব ব্যর্থ হয়েছে।');
     }
   });
 
@@ -580,14 +590,7 @@ async function startServer() {
       const result = await processVoiceCommand(body);
       res.json({ ok: true, result });
     } catch (err) {
-      const status =
-        typeof err === 'object' && err !== null && 'statusCode' in err
-          ? Number((err as { statusCode?: number }).statusCode) || 500
-          : 500;
-      res.status(status).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'ভয়েস কমান্ড প্রসেস করা যায়নি।',
-      });
+      sendAiRouteError(res, err, 'ভয়েস কমান্ড প্রসেস করা যায়নি।');
     }
   });
 
@@ -2145,6 +2148,26 @@ async function startServer() {
     res.json({ ok: true, updatedIds: result.updatedIds, submissions: result.submissions });
   });
 
+  app.post('/api/collab/submissions/:id/row-action', (req, res) => {
+    const authUser = resolveAuthUserFromToken(extractBearerToken(req));
+    if (!authUser || authUser.role !== 'admin') {
+      res.status(403).json({ ok: false, error: 'শুধুমাত্র অ্যাডমিন সারি সম্পাদনা বা অনুমোদন করতে পারবেন।' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = processSubmissionRowAction(authUser, String(req.params.id || ''), body as never);
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      submission: result.submission,
+      ...(result.createdSplit ? { createdSplit: result.createdSplit } : {}),
+      submissions: result.submissions,
+    });
+  });
+
   app.delete('/api/collab/submissions/:id', (req, res) => {
     const authUser = resolveAuthUserFromToken(extractBearerToken(req));
     if (!authUser) {
@@ -2159,52 +2182,12 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        ws: { server: httpServer },
-        hmr: hmrDisabled ? false : { server: httpServer },
-      },
-      appType: 'spa',
-    });
-    app.get(['/entry', '/entry/'], async (req, res, next) => {
-      try {
-        const rawHtml = fs.readFileSync(path.join(__dirname, 'entry.html'), 'utf-8');
-        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
-        res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
-      } catch (err) {
-        next(err);
-      }
-    });
-    app.use(vite.middlewares);
-  } else {
-    app.use(express.static(distDir));
-    app.get(['/entry', '/entry/'], (_req, res) => {
-      const entryFile = path.join(distDir, 'entry.html');
-      if (fs.existsSync(entryFile)) {
-        res.sendFile(entryFile);
-      } else {
-        res.status(404).send('Entry build output not found. Run npm run build first.');
-      }
-    });
-    app.use((_req, res) => {
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build output not found. Run npm run build first.');
-      }
-    });
-  }
-
   httpServer.on('error', (err) => {
     console.error('HTTP server failed to bind/listen:', err);
     process.exit(1);
   });
 
+  // Bind HTTP server immediately so Cloud Run startup & health probes succeed without waiting for Vite
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
@@ -2215,6 +2198,112 @@ async function startServer() {
   };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
+
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled =
+      process.env.DISABLE_HMR === 'true' || Boolean(process.env.K_SERVICE);
+    const viteReady = createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer },
+        ...(hmrDisabled ? { ws: false as const, watch: null } : {}),
+      },
+      appType: 'spa',
+    });
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await viteReady;
+        if (hmrDisabled && req.path === '/@vite/client') {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (transformed?.code) {
+            const safeClientCode = transformed.code.replace(
+              'const createWebSocketModuleRunnerTransport = (options) => {',
+              'const createWebSocketModuleRunnerTransport = (_options) => ({ connect() {}, disconnect() {}, send() {} }); const _disabledWsModuleRunnerTransport = (options) => {'
+            );
+            res
+              .status(200)
+              .set({
+                'Content-Type': 'application/javascript; charset=utf-8',
+                'Cache-Control': 'no-store',
+              })
+              .end(safeClientCode);
+            return;
+          }
+        }
+        if (req.path === '/entry' || req.path === '/entry/') {
+          const rawHtml = fs.readFileSync(path.join(__dirname, 'entry.html'), 'utf-8');
+          const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+          res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+          return;
+        }
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
+  } else {
+    let prodBuildPromise: Promise<void> | null = null;
+    const ensureProdDistReady = async (): Promise<void> => {
+      if (fs.existsSync(path.join(distDir, 'index.html'))) {
+        return;
+      }
+      if (!prodBuildPromise) {
+        prodBuildPromise = (async () => {
+          console.log('Production dist/ not found; building client bundle with Vite...');
+          const { build } = await import('vite');
+          await build();
+        })().catch((err) => {
+          prodBuildPromise = null;
+          throw err;
+        });
+      }
+      await prodBuildPromise;
+    };
+
+    // Kick off background build immediately if dist/ was not pre-built
+    if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+      void ensureProdDistReady().catch((err) => {
+        console.error('Background production build failed:', err);
+      });
+    }
+
+    const staticMiddleware = express.static(distDir);
+    app.use(async (req, res, next) => {
+      try {
+        await ensureProdDistReady();
+        staticMiddleware(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
+    app.get(['/entry', '/entry/'], async (_req, res, next) => {
+      try {
+        await ensureProdDistReady();
+        const entryFile = path.join(distDir, 'entry.html');
+        if (fs.existsSync(entryFile)) {
+          res.sendFile(entryFile);
+        } else {
+          res.status(404).send('Entry build output not found. Run npm run build first.');
+        }
+      } catch (err) {
+        next(err);
+      }
+    });
+    app.use(async (_req, res, next) => {
+      try {
+        await ensureProdDistReady();
+        const indexFile = path.join(distDir, 'index.html');
+        if (fs.existsSync(indexFile)) {
+          res.sendFile(indexFile);
+        } else {
+          res.status(404).send('Build output not found. Run npm run build first.');
+        }
+      } catch (err) {
+        next(err);
+      }
+    });
+  }
 }
 
 startServer().catch((err) => {

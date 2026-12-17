@@ -1,4 +1,8 @@
-import { getApiBaseOrigin, isAndroidWebViewOrigin } from './googleAuth';
+import {
+  LIVE_PWA_APP_URL,
+  getApiBaseOrigin,
+  isAndroidWebViewOrigin,
+} from './googleAuth';
 import {
   callAndroidNativeHttp,
   getAndroidNativeBridgeVersion,
@@ -180,6 +184,24 @@ export interface AllocationStageOcrResult {
 
 let warmedAndroidAiOrigin: string | null = null;
 
+function isWarmupOrTransientHtml(rawText: string): boolean {
+  const lower = (rawText || '').toLowerCase();
+  return (
+    lower.includes('starting server...') ||
+    lower.includes('please wait while your application starts') ||
+    lower.includes('cookie check') ||
+    lower.includes('502 bad gateway') ||
+    lower.includes('503 service') ||
+    lower.includes('504 gateway')
+  );
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
 function parseAiJsonResponse<T>(
   rawText: string,
   status: number,
@@ -190,10 +212,18 @@ function parseAiJsonResponse<T>(
   const bridgeVer = isApk ? getAndroidNativeBridgeVersion() : 0;
 
   if (trimmed.startsWith('<')) {
+    if (
+      trimmed.toLowerCase().includes('starting server...') ||
+      trimmed.toLowerCase().includes('please wait while your application starts')
+    ) {
+      throw new Error(
+        'AI সার্ভার এখন চালু হচ্ছে (Server starting)। কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।'
+      );
+    }
     throw new Error(
       isApk
         ? bridgeVer > 0 && bridgeVer < 2
-          ? 'আপনার ফোনের APK-টি পুরনো ভার্সনের (Bridge v1)। অনুগ্রহ করে AI Studio প্রিভিউ অ্যাপের সেটিংস > সোর্স কোড ও APK থেকে GitHub-এ কোড পুশ করে নতুন APK (v2) ইনস্টল করুন।'
+          ? 'আপনার ফোনের APK-টি পুরনো ভার্সনের (Bridge v1)। অনুগ্রহ করে সর্বশেষ APK ইনস্টল করুন।'
           : 'APK থেকে AI সার্ভারের সাথে সংযোগ অনুমোদিত হয়নি (সাইন-ইন বা কুকি-চেক পেজ এসেছে)। মূল অ্যাপের Share App ("Anyone with link") চালু রাখুন এবং ডিফল্ট সার্ভার লিংক ব্যবহার করুন।'
         : 'AI সার্ভারের সাথে সংযোগ পাওয়া যায়নি (HTML/Sign-in পেজ এসেছে)। পেজটি রিলোড করে আবার চেষ্টা করুন।'
     );
@@ -208,7 +238,7 @@ function parseAiJsonResponse<T>(
   }
   if (isApk && status === 401 && bridgeVer > 0 && bridgeVer < 2) {
     throw new Error(
-      'আপনার ফোনে পুরনো APK (Bridge v1) ইনস্টল আছে। মূল AI Studio অ্যাপের সেটিংস > সোর্স কোড ও APK থেকে GitHub-এ কোড পুশ করে নতুন APK (v2) ডাউনলোড ও ইনস্টল করুন।'
+      'আপনার ফোনে পুরনো APK (Bridge v1) ইনস্টল আছে। অনুগ্রহ করে সর্বশেষ APK ডাউনলোড ও ইনস্টল করুন।'
     );
   }
   if (status < 200 || status >= 300 || !data?.ok || data.result === undefined) {
@@ -221,28 +251,110 @@ function parseAiJsonResponse<T>(
   return data.result;
 }
 
-async function ensureAndroidNativeOriginWarmed(base: string): Promise<void> {
-  if (!base || warmedAndroidAiOrigin === base) return;
-  try {
-    const probe = await callAndroidNativeHttp('GET', `${base}/api/collab/status`);
-    const trimmed = (probe.text || '').trim();
-    if (probe.ok && trimmed.startsWith('{')) {
-      warmedAndroidAiOrigin = base;
+async function ensureAndroidNativeOriginWarmed(base: string, force = false): Promise<void> {
+  if (!base || (!force && warmedAndroidAiOrigin === base)) return;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const probe = await callAndroidNativeHttp('GET', `${base}/api/collab/status`);
+      const trimmed = (probe.text || '').trim();
+      if (probe.ok && trimmed.startsWith('{')) {
+        warmedAndroidAiOrigin = base;
+        return;
+      }
+      if (trimmed.startsWith('<') && isWarmupOrTransientHtml(trimmed) && attempt < 2) {
+        warmedAndroidAiOrigin = null;
+        await waitMs(2200);
+        continue;
+      }
+      if (probe.status === 401 || trimmed.startsWith('<')) {
+        warmedAndroidAiOrigin = null;
+        return parseAiJsonResponse<never>(
+          probe.text,
+          probe.status,
+          probe.error
+        );
+      }
+      return;
+    } catch (err) {
+      if (attempt < 2 && err instanceof Error && err.message.includes('Server starting')) {
+        await waitMs(2200);
+        continue;
+      }
+      if (err instanceof Error && err.message.startsWith('APK থেকে')) {
+        throw err;
+      }
       return;
     }
-    if (probe.status === 401 || trimmed.startsWith('<')) {
-      warmedAndroidAiOrigin = null;
-      return parseAiJsonResponse<never>(
-        probe.text,
-        probe.status,
-        probe.error
-      );
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message.startsWith('APK থেকে')) {
-      throw err;
-    }
   }
+}
+
+function isTransientAiBusyJson(rawText: string, status: number): boolean {
+  if (status === 422 || status === 503 || status === 502 || status === 504 || status === 429) {
+    return true;
+  }
+  const lower = (rawText || '').toLowerCase();
+  return (
+    lower.includes('অতিরিক্ত ব্যস্ত') ||
+    lower.includes('কোটা/রেট লিমিটে') ||
+    lower.includes('high demand') ||
+    lower.includes('unavailable')
+  );
+}
+
+async function postAiToOriginViaNativeBridge<T>(
+  base: string,
+  endpoint: string,
+  jsonBody: string,
+  nativeHeaders: Record<string, string>
+): Promise<T> {
+  const targetUrl = `${base}${endpoint}`;
+  let lastText = '';
+  let lastStatus = 0;
+  let lastError: string | undefined;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (base) {
+      await ensureAndroidNativeOriginWarmed(base, attempt > 0);
+    }
+    const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody, nativeHeaders);
+    lastText = nativeRes.text || '';
+    lastStatus = nativeRes.status || 0;
+    lastError = nativeRes.error;
+
+    const trimmed = lastText.trim();
+    if (trimmed.startsWith('{')) {
+      if (attempt < 2 && !nativeRes.ok && isTransientAiBusyJson(lastText, lastStatus)) {
+        await waitMs(2200);
+        continue;
+      }
+      const parsedResult = parseAiJsonResponse<T>(lastText, lastStatus, lastError);
+      if (base) warmedAndroidAiOrigin = base;
+      return parsedResult;
+    }
+
+    const shouldRetryTransient =
+      attempt < 2 &&
+      ((trimmed.startsWith('<') && isWarmupOrTransientHtml(trimmed)) ||
+        (!nativeRes.ok && !trimmed && !/401|403/.test(String(lastStatus))));
+
+    if (shouldRetryTransient) {
+      warmedAndroidAiOrigin = null;
+      await waitMs(2400);
+      continue;
+    }
+
+    break;
+  }
+
+  if (!lastText.trim()) {
+    throw new Error(
+      lastError ||
+        'AI সার্ভারে সংযোগ করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করুন বা কিছুক্ষণ পর আবার চেষ্টা করুন।'
+    );
+  }
+  const parsedResult = parseAiJsonResponse<T>(lastText, lastStatus, lastError);
+  if (base) warmedAndroidAiOrigin = base;
+  return parsedResult;
 }
 
 async function postAiJson<T>(endpoint: string, payload: unknown, timeoutMs = 95000): Promise<T> {
@@ -252,52 +364,63 @@ async function postAiJson<T>(endpoint: string, payload: unknown, timeoutMs = 950
   const nativeHeaders = { 'Content-Type': 'application/json' };
 
   if (isAndroidWebViewOrigin() && hasAndroidNativeHttpBridge()) {
-    if (base) {
-      await ensureAndroidNativeOriginWarmed(base);
-    }
-    const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody, nativeHeaders);
-    if (!nativeRes.ok && !nativeRes.text) {
-      throw new Error(
-        nativeRes.error ||
-          'AI সার্ভারে সংযোগ করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করুন বা নতুন APK আপডেট ব্যবহার করুন।'
-      );
-    }
-    const parsedResult = parseAiJsonResponse<T>(nativeRes.text, nativeRes.status, nativeRes.error);
-    if (base) warmedAndroidAiOrigin = base;
-    return parsedResult;
-  }
-
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-
-  let fetchErr: unknown = null;
-  try {
-    const res = await fetch(targetUrl, {
-      method: 'POST',
-      headers: nativeHeaders,
-      body: jsonBody,
-      signal: controller.signal,
-    });
-    const rawText = await res.text();
-    const trimmed = rawText.trim();
-    if (isAndroidWebViewOrigin() && (!res.ok || trimmed.startsWith('<'))) {
-      if (hasAndroidNativeHttpBridge()) {
-        const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody, nativeHeaders);
-        if (nativeRes.text || nativeRes.error) {
-          return parseAiJsonResponse<T>(nativeRes.text, nativeRes.status, nativeRes.error);
+    try {
+      return await postAiToOriginViaNativeBridge<T>(base, endpoint, jsonBody, nativeHeaders);
+    } catch (primaryErr) {
+      if (base && LIVE_PWA_APP_URL && base !== LIVE_PWA_APP_URL) {
+        try {
+          return await postAiToOriginViaNativeBridge<T>(
+            LIVE_PWA_APP_URL,
+            endpoint,
+            jsonBody,
+            nativeHeaders
+          );
+        } catch {
+          // fall through to throw primaryErr
         }
       }
+      throw primaryErr;
     }
-    return parseAiJsonResponse<T>(rawText, res.status);
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error(
-        'AI সার্ভার উত্তর দিতে বেশি সময় নিচ্ছে (Timeout)। অনুগ্রহ করে ১-২টি পরিষ্কার ছবি দিয়ে আবার চেষ্টা করুন।'
-      );
+  }
+
+  let fetchErr: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers: nativeHeaders,
+        body: jsonBody,
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      const trimmed = rawText.trim();
+      if (attempt < 2 && trimmed.startsWith('<') && isWarmupOrTransientHtml(trimmed)) {
+        await waitMs(2400);
+        continue;
+      }
+      if (attempt < 2 && !res.ok && trimmed.startsWith('{') && isTransientAiBusyJson(rawText, res.status)) {
+        await waitMs(2200);
+        continue;
+      }
+      if (isAndroidWebViewOrigin() && (!res.ok || trimmed.startsWith('<'))) {
+        if (hasAndroidNativeHttpBridge()) {
+          return await postAiToOriginViaNativeBridge<T>(base, endpoint, jsonBody, nativeHeaders);
+        }
+      }
+      return parseAiJsonResponse<T>(rawText, res.status);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error(
+          'AI সার্ভার উত্তর দিতে বেশি সময় নিচ্ছে (Timeout)। অনুগ্রহ করে ১-২টি পরিষ্কার ছবি দিয়ে আবার চেষ্টা করুন।'
+        );
+      }
+      fetchErr = err;
+      break;
+    } finally {
+      window.clearTimeout(timer);
     }
-    fetchErr = err;
-  } finally {
-    window.clearTimeout(timer);
   }
 
   if (
@@ -305,14 +428,7 @@ async function postAiJson<T>(endpoint: string, payload: unknown, timeoutMs = 950
     hasAndroidNativeHttpBridge() &&
     !(fetchErr instanceof Error && fetchErr.message.startsWith('APK থেকে'))
   ) {
-    const nativeRes = await callAndroidNativeHttp('POST', targetUrl, jsonBody, nativeHeaders);
-    if (!nativeRes.ok && !nativeRes.text) {
-      throw new Error(
-        nativeRes.error ||
-          'AI সার্ভারে সংযোগ করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করুন বা নতুন APK আপডেট ব্যবহার করুন।'
-      );
-    }
-    return parseAiJsonResponse<T>(nativeRes.text, nativeRes.status, nativeRes.error);
+    return await postAiToOriginViaNativeBridge<T>(base, endpoint, jsonBody, nativeHeaders);
   }
 
   if (fetchErr instanceof Error) throw fetchErr;
@@ -449,7 +565,10 @@ export async function prepareImageForOcr(
     ctx.drawImage(img, 0, 0, w, h);
 
     const outMime = 'image/jpeg';
-    const outUrl = canvas.toDataURL(outMime, 0.84);
+    let outUrl = canvas.toDataURL(outMime, 0.82);
+    if (outUrl.length > 1_600_000) {
+      outUrl = canvas.toDataURL(outMime, 0.68);
+    }
     return {
       dataUrl: outUrl,
       base64: outUrl.split(',')[1] || '',
@@ -572,5 +691,5 @@ export function runAiUniversalSmartScan(params: {
   recipientsList?: Array<{ name: string; unionName?: string; salesCenter?: string }>;
   precision?: 'fast' | 'high';
 }): Promise<UniversalSmartScanResult> {
-  return postAiJson<UniversalSmartScanResult>('/api/ai/smart-scan', params, 75000);
+  return postAiJson<UniversalSmartScanResult>('/api/ai/smart-scan', params, 95000);
 }

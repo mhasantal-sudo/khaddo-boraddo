@@ -19,6 +19,7 @@ import {
   toBnDigits,
 } from '../shared/bnUtils';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
+import { useUnsignedReport } from '../shared/unsignedReportContext';
 
 export interface RegisterTopsheetRow {
   monthKey: string;
@@ -280,9 +281,10 @@ export const RegisterCoverPage: React.FC<RegisterCoverPageProps> = ({
         : Math.max(t.allocQty, t.doQty)
     )
   );
+  const isUnsigned = useUnsignedReport();
   const visibleBars = topsheet.slice(0, 12);
   const todayIso = new Date().toISOString().slice(0, 10);
-  const sigSrc = officer.signatureImageUrl || '';
+  const sigSrc = isUnsigned ? '' : officer.signatureImageUrl || '';
   const fontPt = Math.max(8, Math.min(11.5, Number(template.fontSizePt) || 9.5));
 
   const completionPct =
@@ -887,29 +889,31 @@ export const RegisterCoverPage: React.FC<RegisterCoverPageProps> = ({
                 </div>
               </div>
 
-              <div className="w-56 text-center shrink-0">
-                {sigSrc && (
-                  <div className="flex justify-center items-end mb-0.5" style={{ minHeight: '28px' }}>
-                    <img
-                      src={sigSrc}
-                      alt="দায়িত্বপ্রাপ্ত কর্মকর্তার স্বাক্ষর"
-                      crossOrigin="anonymous"
-                      style={{ maxHeight: '28px', maxWidth: '160px', objectFit: 'contain' }}
-                    />
-                  </div>
-                )}
-                <div className="border-t border-slate-800 pt-0.5 text-[8.5pt] font-bold text-slate-950 leading-tight">
-                  <div>{toBnDigits(officer.officerName || 'উপজেলা খাদ্য নিয়ন্ত্রক')}</div>
-                  <div className="font-semibold text-slate-800">
-                    {toBnDigits(officer.officerDesignation || '')}
-                  </div>
-                  {officer.officerPlace && (
-                    <div className="font-normal text-[7.5pt] text-slate-700">
-                      {toBnDigits(officer.officerPlace)}
+              {!isUnsigned && (
+                <div className="w-56 text-center shrink-0">
+                  {sigSrc && (
+                    <div className="flex justify-center items-end mb-0.5" style={{ minHeight: '28px' }}>
+                      <img
+                        src={sigSrc}
+                        alt="দায়িত্বপ্রাপ্ত কর্মকর্তার স্বাক্ষর"
+                        crossOrigin="anonymous"
+                        style={{ maxHeight: '28px', maxWidth: '160px', objectFit: 'contain' }}
+                      />
                     </div>
                   )}
+                  <div className="border-t border-slate-800 pt-0.5 text-[8.5pt] font-bold text-slate-950 leading-tight">
+                    <div>{toBnDigits(officer.officerName || 'উপজেলা খাদ্য নিয়ন্ত্রক')}</div>
+                    <div className="font-semibold text-slate-800">
+                      {toBnDigits(officer.officerDesignation || '')}
+                    </div>
+                    {officer.officerPlace && (
+                      <div className="font-normal text-[7.5pt] text-slate-700">
+                        {toBnDigits(officer.officerPlace)}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           </div>
         </div>
@@ -1021,7 +1025,8 @@ export const RegisterTopsheetPages: React.FC<RegisterTopsheetPagesProps> = ({
     }
   );
 
-  const sigSrc = officer.signatureImageUrl || '';
+  const isUnsignedTopsheet = useUnsignedReport();
+  const sigSrc = isUnsignedTopsheet ? '' : officer.signatureImageUrl || '';
   const compactFontPt = Math.max(7.6, fontPt - 0.8);
 
   return (
@@ -1431,24 +1436,26 @@ export const RegisterTopsheetPages: React.FC<RegisterTopsheetPagesProps> = ({
                       উপরিউক্ত স্মারকভিত্তিক ও মাসভিত্তিক সারসংক্ষেপের প্রতিটি বিস্তারিত এন্ট্রি, স্মারক ও ডিও বিবরণী পরবর্তী রেজিস্টার পাতাসমূহে সংরক্ষিত রয়েছে।
                     </div>
                   </div>
-                  <div className="w-52 text-center shrink-0">
-                    {sigSrc && (
-                      <div className="flex justify-center items-end mb-0.5" style={{ minHeight: '24px' }}>
-                        <img
-                          src={sigSrc}
-                          alt="স্বাক্ষর"
-                          crossOrigin="anonymous"
-                          style={{ maxHeight: '24px', maxWidth: '140px', objectFit: 'contain' }}
-                        />
-                      </div>
-                    )}
-                    <div className="border-t border-slate-700 pt-0.5 font-bold leading-tight text-slate-900">
-                      <div>{toBnDigits(officer.officerName || 'উপজেলা খাদ্য নিয়ন্ত্রক')}</div>
-                      <div className="font-semibold text-[8pt]">
-                        {toBnDigits(officer.officerDesignation || '')}
+                  {!isUnsignedTopsheet && (
+                    <div className="w-52 text-center shrink-0">
+                      {sigSrc && (
+                        <div className="flex justify-center items-end mb-0.5" style={{ minHeight: '24px' }}>
+                          <img
+                            src={sigSrc}
+                            alt="স্বাক্ষর"
+                            crossOrigin="anonymous"
+                            style={{ maxHeight: '24px', maxWidth: '140px', objectFit: 'contain' }}
+                          />
+                        </div>
+                      )}
+                      <div className="border-t border-slate-700 pt-0.5 font-bold leading-tight text-slate-900">
+                        <div>{toBnDigits(officer.officerName || 'উপজেলা খাদ্য নিয়ন্ত্রক')}</div>
+                        <div className="font-semibold text-[8pt]">
+                          {toBnDigits(officer.officerDesignation || '')}
+                        </div>
                       </div>
                     </div>
-                  </div>
+                  )}
                 </div>
               )}
             </div>

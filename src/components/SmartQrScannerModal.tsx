@@ -435,9 +435,21 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
           )}
 
           {error && (
-            <div className="rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-bold text-rose-800 flex items-start gap-2">
-              <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
-              <span>{error}</span>
+            <div className="rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-bold text-rose-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start gap-2 flex-1 min-w-[200px]">
+                <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+              {pages.length > 0 && !scanning && (
+                <button
+                  type="button"
+                  onClick={() => void handleRunSmartScan()}
+                  className="rounded-lg bg-rose-700 hover:bg-rose-800 px-3 py-1.5 text-[11px] font-extrabold text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>আবার চেষ্টা করুন</span>
+                </button>
+              )}
             </div>
           )}
 

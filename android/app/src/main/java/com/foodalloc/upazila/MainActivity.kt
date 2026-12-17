@@ -72,6 +72,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val KEY_PENDING_CAMERA_URI = "pending_camera_uri"
         private val nativeCookieJar = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+        private val offlineStoreLock = Any()
     }
 
     private fun hasUriData(uri: Uri?): Boolean {
@@ -386,7 +387,9 @@ class MainActivity : AppCompatActivity() {
             loadWithOverviewMode = true
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
         }
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
         try {
             val cm = CookieManager.getInstance()
@@ -685,7 +688,64 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getBridgeVersion(): Int {
-            return 2
+            return 4
+        }
+
+        private fun resolveOfflineStoreFile(storeKey: String): File? {
+            val clean = storeKey.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(80)
+            if (clean.isBlank()) return null
+            val dir = File(filesDir, "khaddo_offline_store")
+            if (!dir.exists()) dir.mkdirs()
+            return File(dir, "$clean.json")
+        }
+
+        @JavascriptInterface
+        fun writeOfflineStoreFile(storeKey: String, dataJson: String): Boolean {
+            return try {
+                synchronized(offlineStoreLock) {
+                    val target = resolveOfflineStoreFile(storeKey) ?: return false
+                    val tmp = File(target.parentFile, target.name + ".tmp")
+                    FileOutputStream(tmp).use { os ->
+                        os.write(dataJson.toByteArray(Charsets.UTF_8))
+                        os.fd.sync()
+                    }
+                    if (!tmp.renameTo(target)) {
+                        FileOutputStream(target).use { os ->
+                            os.write(dataJson.toByteArray(Charsets.UTF_8))
+                            os.fd.sync()
+                        }
+                        tmp.delete()
+                    }
+                    true
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun readOfflineStoreFile(storeKey: String): String {
+            return try {
+                synchronized(offlineStoreLock) {
+                    val target = resolveOfflineStoreFile(storeKey) ?: return ""
+                    if (!target.exists() || !target.isFile) return ""
+                    target.readText(Charsets.UTF_8)
+                }
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteOfflineStoreFile(storeKey: String): Boolean {
+            return try {
+                synchronized(offlineStoreLock) {
+                    val target = resolveOfflineStoreFile(storeKey) ?: return false
+                    !target.exists() || target.delete()
+                }
+            } catch (_: Exception) {
+                false
+            }
         }
 
         @JavascriptInterface
@@ -702,8 +762,9 @@ class MainActivity : AppCompatActivity() {
             requestUrl: String,
             headerFields: Map<String, List<String>>?,
             cookieManager: CookieManager?
-        ) {
-            if (headerFields == null) return
+        ): Boolean {
+            if (headerFields == null) return false
+            var sawAuthTokenCookie = false
             val defaultHost = try {
                 URL(requestUrl).host.lowercase()
             } catch (_: Exception) {
@@ -749,6 +810,9 @@ class MainActivity : AppCompatActivity() {
                             domainMap.remove(cName)
                         } else {
                             domainMap[cName] = cVal
+                            if (cName.equals("__SECURE-aistudio_auth_token", ignoreCase = true) && cVal.isNotBlank()) {
+                                sawAuthTokenCookie = true
+                            }
                         }
                     }
 
@@ -767,6 +831,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                 }
             }
+            return sawAuthTokenCookie
         }
 
         private fun buildCookieHeaderForUrl(targetUrl: String, cookieManager: CookieManager?): String {
@@ -842,7 +907,7 @@ class MainActivity : AppCompatActivity() {
                     var currentUrl = originalUrl
                     var currentMethod = originalMethod
                     var currentBody = originalBody
-                    var sawAuthHandshake = false
+                    var sawTokenStage = false
                     var replayedOriginalMethod = false
                     var code = 0
                     var responseText = ""
@@ -862,7 +927,7 @@ class MainActivity : AppCompatActivity() {
                         val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                             instanceFollowRedirects = false
                             connectTimeout = 30000
-                            readTimeout = 120000
+                            readTimeout = 135000
                             requestMethod = currentMethod
                             setRequestProperty("Accept", "application/json, text/plain, */*")
 
@@ -900,13 +965,18 @@ class MainActivity : AppCompatActivity() {
                                     "text/plain;charset=utf-8"
                                 }
                                 setRequestProperty("Content-Type", contentType)
+                                val bodyBytes = currentBody.toByteArray(Charsets.UTF_8)
+                                setFixedLengthStreamingMode(bodyBytes.size)
                                 outputStream.use { os ->
-                                    os.write(currentBody.toByteArray(Charsets.UTF_8))
+                                    os.write(bodyBytes)
+                                    os.flush()
                                 }
                             }
                         }
                         code = conn.responseCode
-                        storeSetCookieHeaders(currentUrl, conn.headerFields, cookieManager)
+                        if (storeSetCookieHeaders(currentUrl, conn.headerFields, cookieManager)) {
+                            sawTokenStage = true
+                        }
 
                         if (code in 301..308 && code != 304) {
                             val loc = conn.getHeaderField("Location")
@@ -928,7 +998,6 @@ class MainActivity : AppCompatActivity() {
                             }
 
                             if (nextUrl.contains("/__cookie_check.html", ignoreCase = true)) {
-                                sawAuthHandshake = true
                                 val host = try {
                                     URL(currentUrl).host.lowercase()
                                 } catch (_: Exception) {
@@ -940,22 +1009,36 @@ class MainActivity : AppCompatActivity() {
                                 val retUrl = extractCookieCheckReturnUrl(nextUrl)
                                 if (!retUrl.isNullOrBlank()) {
                                     nextUrl = retUrl
+                                    // Follow the return URL with GET to reach applet-auth-bridge and mint __SECURE-aistudio_auth_token
+                                    currentUrl = nextUrl
+                                    if (currentMethod != "GET" && currentMethod != "HEAD") {
+                                        currentMethod = "GET"
+                                        currentBody = ""
+                                    }
+                                    continue
                                 }
                             } else if (
                                 nextUrl.contains("aistudio.google.com/applet-auth-bridge", ignoreCase = true) ||
                                 nextUrl.contains("__aistudio_auth_token=", ignoreCase = true)
                             ) {
-                                sawAuthHandshake = true
+                                sawTokenStage = true
                             }
 
-                            val authCompletedBackToOrigin =
-                                sawAuthHandshake &&
-                                !replayedOriginalMethod &&
-                                originalMethod != "GET" &&
-                                originalMethod != "HEAD" &&
+                            val isSameOriginPathTarget =
                                 !nextUrl.contains("aistudio.google.com", ignoreCase = true) &&
                                 !nextUrl.contains("__aistudio_auth_token=", ignoreCase = true) &&
                                 !nextUrl.contains("__cookie_check.html", ignoreCase = true)
+
+                            val redirectedBackToOriginalUrl =
+                                isSameOriginPathTarget &&
+                                nextUrl.trimEnd('/') == originalUrl.trimEnd('/')
+
+                            val authCompletedBackToOrigin =
+                                (sawTokenStage || redirectedBackToOriginalUrl) &&
+                                !replayedOriginalMethod &&
+                                originalMethod != "GET" &&
+                                originalMethod != "HEAD" &&
+                                isSameOriginPathTarget
 
                             if (authCompletedBackToOrigin) {
                                 currentUrl = originalUrl
@@ -982,7 +1065,6 @@ class MainActivity : AppCompatActivity() {
                         ) {
                             val retUrl = extractCookieCheckReturnUrl(currentUrl)
                             if (!retUrl.isNullOrBlank()) {
-                                sawAuthHandshake = true
                                 val host = try {
                                     URL(retUrl).host.lowercase()
                                 } catch (_: Exception) {
@@ -999,7 +1081,7 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         if (
-                            sawAuthHandshake &&
+                            sawTokenStage &&
                             !replayedOriginalMethod &&
                             originalMethod != "GET" &&
                             originalMethod != "HEAD" &&

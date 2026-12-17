@@ -37,8 +37,9 @@ export const OfficialDualLogoHeader: React.FC<OfficialDualLogoHeaderProps> = ({
     return <div className={className}>{children}</div>;
   }
 
+  const minLogoPx = customSizePx !== undefined ? 18 : 28;
   const sizePx = Math.max(
-    28,
+    minLogoPx,
     Math.min(110, Number(customSizePx ?? officer?.logoSizePx ?? 54) || 54)
   );
 

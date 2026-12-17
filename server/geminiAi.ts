@@ -3,7 +3,57 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 const USER_AGENT_HEADER = 'aistudio-build';
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_LITE_MODEL = 'gemini-3.1-flash-lite';
+const FALLBACK_FLASH_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+] as const;
 const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+
+const modelCooldownUntil = new Map<string, number>();
+
+function isModelOnCooldown(model: string): boolean {
+  const until = modelCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function recordModelFailureCooldown(model: string, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const statusFromErr =
+    typeof err === 'object' && err !== null && 'statusCode' in err
+      ? Number((err as { statusCode?: number }).statusCode)
+      : typeof err === 'object' && err !== null && 'status' in err
+        ? Number((err as { status?: number }).status)
+        : 0;
+  if (statusFromErr === 404 || msg.includes('NOT_FOUND') || msg.includes('404')) {
+    modelCooldownUntil.set(model, Date.now() + 3600_000);
+  } else if (
+    statusFromErr === 429 ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('quota') ||
+    msg.includes('429')
+  ) {
+    modelCooldownUntil.set(model, Date.now() + 180_000);
+  } else if (
+    statusFromErr === 503 ||
+    statusFromErr === 502 ||
+    statusFromErr === 504 ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    msg.includes('503')
+  ) {
+    modelCooldownUntil.set(model, Date.now() + 60_000);
+  } else if (msg.includes('TIMEOUT') || msg.includes('timed out')) {
+    modelCooldownUntil.set(model, Date.now() + 90_000);
+  }
+}
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey = '';
@@ -112,15 +162,20 @@ function isFallbackEligible(err: unknown): boolean {
         : 0;
   return (
     statusFromErr === 503 ||
+    statusFromErr === 502 ||
+    statusFromErr === 504 ||
     statusFromErr === 500 ||
     statusFromErr === 429 ||
     statusFromErr === 404 ||
     msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
     msg.includes('500') ||
     msg.includes('429') ||
     msg.includes('404') ||
     msg.includes('UNAVAILABLE') ||
     msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('NOT_FOUND') ||
     msg.includes('high demand') ||
     msg.includes('TIMEOUT') ||
     msg.includes('ECONNRESET') ||
@@ -136,47 +191,89 @@ async function generateWithFallback(params: {
   timeoutMs?: number;
 }) {
   const ai = getAiClient();
-  const timeoutMs = params.timeoutMs || 45000;
+  const baseTimeout = params.timeoutMs || 35000;
+  const allCandidates: Array<{ model: string; useThinking: boolean; timeoutMs: number }> = [
+    { model: PRIMARY_MODEL, useThinking: true, timeoutMs: Math.min(baseTimeout, 12000) },
+    { model: FALLBACK_LITE_MODEL, useThinking: false, timeoutMs: Math.min(baseTimeout, 12000) },
+    { model: 'gemini-3.5-flash-lite', useThinking: false, timeoutMs: Math.max(26000, baseTimeout) },
+    { model: 'gemma-4-31b-it', useThinking: false, timeoutMs: Math.max(26000, baseTimeout) },
+    { model: 'gemma-4-26b-a4b-it', useThinking: false, timeoutMs: Math.max(22000, baseTimeout) },
+    { model: 'gemini-3.6-flash', useThinking: false, timeoutMs: Math.min(baseTimeout, 18000) },
+    { model: 'gemini-3.5-flash', useThinking: false, timeoutMs: Math.min(baseTimeout, 18000) },
+  ];
 
-  try {
-    return await withTimeout(
-      ai.models.generateContent({
-        model: PRIMARY_MODEL,
-        contents: params.contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
-        config: {
-          systemInstruction: params.systemInstruction,
-          thinkingConfig: { thinkingLevel: params.thinkingLevel },
-          responseMimeType: 'application/json',
-          responseSchema: params.responseSchema as Parameters<
-            typeof ai.models.generateContent
-          >[0]['config'] extends { responseSchema?: infer S }
-            ? S
-            : never,
-        },
-      }),
-      timeoutMs
-    );
-  } catch (primaryErr) {
-    if (!isFallbackEligible(primaryErr)) {
-      throw primaryErr;
+  const activeCandidates = allCandidates.filter((c) => !isModelOnCooldown(c.model));
+  const round1 = activeCandidates.length > 0 ? activeCandidates : allCandidates;
+
+  const tryOne = async (candidate: {
+    model: string;
+    useThinking: boolean;
+    timeoutMs: number;
+  }) => {
+    const config: Parameters<typeof ai.models.generateContent>[0]['config'] = {
+      systemInstruction: params.systemInstruction,
+      responseMimeType: 'application/json',
+      responseSchema: params.responseSchema as Parameters<
+        typeof ai.models.generateContent
+      >[0]['config'] extends { responseSchema?: infer S }
+        ? S
+        : never,
+    };
+    if (candidate.useThinking) {
+      config.thinkingConfig = { thinkingLevel: params.thinkingLevel };
     }
-    return await withTimeout(
+    const res = await withTimeout(
       ai.models.generateContent({
-        model: FALLBACK_LITE_MODEL,
+        model: candidate.model,
         contents: params.contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
-        config: {
-          systemInstruction: params.systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: params.responseSchema as Parameters<
-            typeof ai.models.generateContent
-          >[0]['config'] extends { responseSchema?: infer S }
-            ? S
-            : never,
-        },
+        config,
       }),
-      40000
+      candidate.timeoutMs
     );
+    modelCooldownUntil.delete(candidate.model);
+    return res;
+  };
+
+  let lastErr: unknown;
+  for (let i = 0; i < round1.length; i++) {
+    const candidate = round1[i];
+    try {
+      return await tryOne(candidate);
+    } catch (err) {
+      lastErr = err;
+      recordModelFailureCooldown(candidate.model, err);
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      const thinkingOrGemmaArg =
+        (candidate.useThinking && /thinking/i.test(errMsg)) ||
+        (candidate.model.startsWith('gemma-') && /INVALID_ARGUMENT|schema|systemInstruction/i.test(errMsg));
+      if (!isFallbackEligible(err) && !thinkingOrGemmaArg) {
+        throw err;
+      }
+    }
   }
+
+  // Brief transient burst recovery pass on highest-availability models
+  if (isFallbackEligible(lastErr)) {
+    await new Promise((r) => setTimeout(r, 1200));
+    const retryModels = [
+      { model: 'gemini-3.5-flash-lite', useThinking: false, timeoutMs: 28000 },
+      { model: PRIMARY_MODEL, useThinking: true, timeoutMs: 18000 },
+      { model: 'gemma-4-26b-a4b-it', useThinking: false, timeoutMs: 24000 },
+    ];
+    for (let i = 0; i < retryModels.length; i++) {
+      try {
+        return await tryOne(retryModels[i]);
+      } catch (err) {
+        lastErr = err;
+        recordModelFailureCooldown(retryModels[i].model, err);
+        if (!isFallbackEligible(err) || i === retryModels.length - 1) {
+          throw err;
+        }
+      }
+    }
+  }
+
+  throw lastErr;
 }
 
 async function withRetry<T>(fn: () => Promise<T>, attempts = 2): Promise<T> {
@@ -564,29 +661,39 @@ export async function transcribeAudioBase64(
 ): Promise<string> {
   const ai = getAiClient();
   const cleanBase64 = audioBase64.replace(/^data:[^;]+;base64,/, '');
+  const models = [TRANSCRIBE_MODEL, ...FALLBACK_FLASH_MODELS];
+  let lastErr: unknown;
   try {
-    const response = await withRetry(() =>
-      withTimeout(
-        ai.models.generateContent({
-          model: TRANSCRIBE_MODEL,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: mimeType || 'audio/webm',
-                  data: cleanBase64,
+    for (let i = 0; i < models.length; i++) {
+      try {
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: models[i],
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: mimeType || 'audio/webm',
+                    data: cleanBase64,
+                  },
                 },
-              },
-              {
-                text: 'Transcribe this audio accurately. The speaker is speaking Bengali (Bangla) or Banglish mixed with Bangladesh Food Office terms (DO, ডিও, LSD, এলএসডি, OMS, ওএমএস, VGF, ভিজিএফ, খাদ্য বান্ধব, চালান, চিঠি, পত্র, টেমপ্লেট, OCR, Google Sheet, সিঙ্ক, রিপোর্ট, রেজিস্টার, অর্থ). Return only the transcribed text.',
-              },
-            ],
-          },
-        }),
-        25000
-      )
-    );
-    return (response.text || '').trim();
+                {
+                  text: 'Transcribe this audio accurately. The speaker is speaking Bengali (Bangla) or Banglish mixed with Bangladesh Food Office terms (DO, ডিও, LSD, এলএসডি, OMS, ওএমএস, VGF, ভিজিএফ, খাদ্য বান্ধব, চালান, চিঠি, পত্র, টেমপ্লেট, OCR, Google Sheet, সিঙ্ক, রিপোর্ট, রেজিস্টার, অর্থ). Return only the transcribed text.',
+                },
+              ],
+            },
+          }),
+          25000
+        );
+        return (response.text || '').trim();
+      } catch (err) {
+        lastErr = err;
+        if (!isFallbackEligible(err) || i === models.length - 1) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr;
   } catch (err) {
     throwFormattedGeminiError(err);
   }
@@ -764,10 +871,10 @@ export async function runDcProjectLetterOcr(
     'মূল কাজ: প্রদত্ত ডিসি বরাদ্দপত্রের (১ বা একাধিক পাতা) প্রতিটি প্রকল্পের তথ্য শতভাগ নির্ভুলভাবে পড়ে JSON আকারে রিটার্ন করা।',
     'কঠোর নির্দেশনা:',
     '১। ডিসি স্মারক নম্বর (dcMemo), তারিখ (dcMemoDateIso -> YYYY-MM-DD), এবং যদি মন্ত্রণালয়ের সূত্র/স্মারক থাকে তবে ministryMemoHint বের করুন।',
-    '২। তালিকা বা ছকের **একটি প্রকল্পও বাদ দেবেন না**। সকল পাতার প্রতিটি প্রকল্প সারি projects অ্যারেতে তুলুন:',
+    '২। তালিকা বা ছকের **একটি প্রকল্পও বাদ দেবেন না**। যদি ছক না থেকে শুধুমাত্র চিঠির "বিষয়" বা মূল অনুচ্ছেদে ১টি প্রকল্পের নাম লেখা থাকে, তবুও সেটি projects অ্যারেতে ১ম আইটেম হিসেবে তুলুন:',
     '   - projectNo: প্রকল্প নম্বর / ক্রমিক নং (যেমন "১", "P-101" ইত্যাদি)। না থাকলে ক্রমিক অনুযায়ী "১", "২"... দিন।',
-    '   - projectName: প্রকল্পের সম্পূর্ণ নাম/কাজের বিবরণ (যেমন রাস্তার মাটি ভরাট, ব্রিজ/রাস্তা সংস্কার, প্রতিষ্ঠান/মসজিদ/মাদ্রাসার নাম ইত্যাদি)।',
-    '   - presidentName: প্রকল্প সভাপতি / বাস্তবায়ন কমিটির সভাপতি / সাধারণ সম্পাদক / প্রতিষ্ঠানের প্রধান / বাস্তবায়নকারীর নাম (যদি মোবাইল নম্বর বা পদবি থাকে তবে নামটি স্পষ্ট রাখুন, বা প্রয়োজনে পদবিসহ সংক্ষেপে দিন)। পত্রে সভাপতির নাম না থাকলে ফাঁকা "" দিন।',
+    '   - projectName: প্রকল্পের সম্পূর্ণ নাম/কাজের বিবরণ (যেমন রাস্তার মাটি ভরাট, ব্রিজ/রাস্তা সংস্কার, মসজিদ/মাদ্রাসা/স্কুল/মন্দির/প্রতিষ্ঠান উন্নয়ন ইত্যাদি — কখনোই ফাঁকা রাখবেন না)।',
+    '   - presidentName: প্রকল্প সভাপতি / বাস্তবায়ন কমিটির সভাপতি / সাধারণ সম্পাদক / প্রতিষ্ঠানের প্রধান / বাস্তবায়নকারীর নাম (যদি মোবাইল নম্বর বা পদবি থাকে তবে নামটি স্পষ্ট রাখুন, বা প্রয়োজনে পদবিসহ সংক্ষেপে দিন)। পত্রে সভাপতির নাম না থাকলে ফাঁকা "" দিন। প্রকল্পের নাম এই ঘরে বসাবেন না।',
     '   - unionName: পত্রে উল্লিখিত ইউনিয়ন/পৌরসভার নাম। যদি আলাদা কলাম না থাকে কিন্তু প্রকল্পের নামে এলাকার/ইউনিয়নের নাম থাকে তবে পরিচিত ইউনিয়ন তালিকা থেকে মিলিয়ে দিন; না পাওয়া গেলে ফাঁকা "" দিন।',
     '   - allocationQtyMt: বরাদ্দের পরিমাণ অবশ্যই **মেট্রিক টন (MT)** এককে ইংরেজি ফ্লোট সংখ্যা হিসেবে দিন (যেমন ২.৫০০ -> 2.5, ৫ -> 5)। যদি পত্রে **কেজি (KG)** লেখা থাকে (যেমন ২০০০ কেজি বা ১৫০০ কেজি), তবে ১০০০ দিয়ে ভাগ করে মেট্রিক টনে রূপান্তর করুন (যেমন 2.0 বা 1.5)।',
     '৩। totalAllocationMt: পত্রে উল্লিখিত মোট বরাদ্দ (মে.টন); না পেলে প্রকল্পগুলোর যোগফল দিন।',
@@ -1063,13 +1170,13 @@ export async function runAllocationLetterOcr(
             'ধাপ: জেলা প্রশাসক (ডিসি) / জেলা খাদ্য নিয়ন্ত্রক (ডিএফসি) বরাদ্দপত্র।',
             '১। পত্রে উল্লিখিত ডিসি/ডিএফসি স্মারক নম্বর (memoNo), তারিখ (memoDateIso -> YYYY-MM-DD), এবং সূত্র/রেফারেন্সে উল্লিখিত মন্ত্রণালয়ের স্মারক নম্বর (sourceMemoHint) বের করুন।',
             '২। allocationQtyMt ঘরে মোট বরাদ্দ (মেট্রিক টন) দিন।',
-            '৩। যদি পত্রে কাবিখা বা জি-আর প্রকল্প তালিকা বা ছক থাকে, তবে একটি প্রকল্পও বাদ না দিয়ে allocations অ্যারেতে প্রতিটি প্রকল্প দিন: projectNo, projectName, recipientName (প্রকল্প সভাপতি/সম্পাদক), unionName (পরিচিত তালিকা থেকে মিলিয়ে), allocationQtyMt (মে.টন, কেজিতে থাকলে ১০০০ দিয়ে ভাগ করুন)। প্রকল্প না থাকলে allocations: [] দিন।',
+            '৩। যদি পত্রে কাবিখা বা জি-আর/টিআর প্রকল্প তালিকা/ছক থাকে অথবা চিঠির "বিষয়"/অনুচ্ছেদে কোনো প্রকল্পের নাম/কাজের বিবরণ লেখা থাকে, তবে একটি প্রকল্পও বাদ না দিয়ে allocations অ্যারেতে তুলুন (মাত্র ১টি প্রকল্প টেক্সট আকারে থাকলেও allocations-এ ১টি আইটেম দিন): projectNo (না থাকলে "১"), projectName (প্রকল্পের সম্পূর্ণ নাম/কাজের বিবরণ — যেমন রাস্তা সংস্কার, মাটি ভরাট, কালভার্ট, মসজিদ/মাদ্রাসা/স্কুল/মন্দির ইত্যাদি — অবশ্যই আলাদা করে projectName ঘরে লিখুন), recipientName (প্রকল্প সভাপতি/সম্পাদক), unionName (পরিচিত তালিকা থেকে মিলিয়ে), allocationQtyMt (মে.টন, কেজিতে থাকলে ১০০০ দিয়ে ভাগ করুন)। প্রকল্পের নাম কখনোই comment বা recipientName ঘরে ঢুকিয়ে projectName ফাঁকা রাখবেন না। সত্যিই কোনো প্রকল্প উল্লেখ না থাকলে allocations: [] দিন।',
           ].join('\n')
         : stage === 'uno'
           ? [
               'ধাপ: উপজেলা নির্বাহী অফিসার (ইউএনও) উপবরাদ্দপত্র।',
               '১। পত্রে উল্লিখিত ইউএনও উপবরাদ্দ স্মারক নং (memoNo), তারিখ (memoDateIso -> YYYY-MM-DD), এবং সূত্রে উল্লিখিত ডিসি/মন্ত্রণালয় স্মারক (sourceMemoHint) বের করুন।',
-              '২। পত্রে উল্লিখিত প্রতিটি ইউনিয়ন/চেয়ারম্যান/প্রতিষ্ঠান/প্রকল্পের সারি allocations অ্যারেতে তুলুন: unionName (পরিচিত তালিকা অনুযায়ী), recipientName (চেয়ারম্যান/প্রাপক/প্রতিষ্ঠান/সভাপতির নাম), projectNo (থাকলে), projectName (থাকলে), allocationQtyMt (মে.টন; কেজিতে থাকলে ১০০০ দিয়ে ভাগ করুন)।',
+              '২। পত্রে উল্লিখিত প্রতিটি ইউনিয়ন/চেয়ারম্যান/প্রতিষ্ঠান/প্রকল্পের সারি allocations অ্যারেতে তুলুন (ছক না থেকে চিঠির বিষয়/অনুচ্ছেদে ১টি প্রকল্প থাকলেও allocations-এ ১টি সারি দিন): unionName (পরিচিত তালিকা অনুযায়ী), recipientName (চেয়ারম্যান/প্রাপক/সভাপতির নাম; প্রকল্পের নাম এখানে ঢুকাবেন না), projectNo (থাকলে, নতুবা প্রকল্পের ক্ষেত্রে "১"), projectName (পত্রে উল্লিখিত প্রকল্পের নাম/কাজের বিবরণ — কখনোই বাদ দেবেন না বা শুধু comment-এ রাখবেন না), allocationQtyMt (মে.টন; কেজিতে থাকলে ১০০০ দিয়ে ভাগ করুন)।',
               '৩। allocationQtyMt মূল ফিল্ডে মোট উপবরাদ্দের পরিমাণ (মে.টন) দিন।',
             ].join('\n')
           : [
@@ -1132,7 +1239,7 @@ export async function runAllocationLetterOcr(
                 cardCount: { type: Type.NUMBER },
                 allocationQtyMt: { type: Type.NUMBER },
               },
-              required: ['unionName', 'recipientName', 'allocationQtyMt'],
+              required: ['unionName', 'recipientName', 'projectNo', 'projectName', 'allocationQtyMt'],
             },
           },
         },
@@ -1294,8 +1401,8 @@ export async function runUniversalSmartAllocationOcr(
     '=== স্বয়ংক্রিয় নথি শ্রেণিবিন্যাস নিয়ম ===',
     '১। উপজেলা বরাদ্দপত্র (branch = "upazila"):',
     '   - চিঠির শিরোনাম যদি "খাদ্য মন্ত্রণালয়" বা "খাদ্য অধিদপ্তর" বা "দুর্যোগ ব্যবস্থাপনা ও ত্রাণ মন্ত্রণালয় / অধিদপ্তর" হয় -> entryKind = "ministry"।',
-    '   - চিঠির শিরোনাম যদি "জেলা প্রশাসকের কার্যালয়" বা "জেলা খাদ্য নিয়ন্ত্রকের কার্যালয়" (ডিসি / ডিএফসি) হয় -> entryKind = "dc"।',
-    '   - চিঠির শিরোনাম যদি "উপজেলা নির্বাহী অফিসারের কার্যালয়" (ইউএনও / উপজেলা প্রকল্প বাস্তবায়ন) হয় এবং প্রাপক হিসেবে ইউনিয়ন/চেয়ারম্যান/প্রকল্প থাকে -> entryKind = "uno"।',
+    '   - চিঠির শিরোনাম যদি "জেলা প্রশাসকের কার্যালয়" বা "জেলা খাদ্য নিয়ন্ত্রকের কার্যালয়" বা "জেলা ত্রাণ ও পুনর্বাসন" (ডিসি / ডিএফসি / ডিআরআরও) হয় -> entryKind = "dc"।',
+    '   - চিঠির শিরোনাম যদি "উপজেলা নির্বাহী অফিসারের কার্যালয়" বা "উপজেলা প্রকল্প বাস্তবায়ন অফিসারের কার্যালয়" (ইউএনও / পিআইও) হয় এবং প্রাপক হিসেবে ইউনিয়ন/চেয়ারম্যান/প্রকল্প থাকে -> entryKind = "uno" (কাবিখা/জিআর প্রকল্পের চিঠি কখনোই "ucf" দেবেন না)।',
     '   - চিঠির শিরোনাম যদি "উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়" হয় এবং প্রাপক হিসেবে খাদ্য বান্ধব ডিলার / ওএমএস ডিলার / ফায়ার সার্ভিস (ইপি) / মিলার থাকে -> entryKind = "ucf"।',
     '   - সোনালী ব্যাংক / বাংলাদেশ ব্যাংক ট্রেজারি চালান হলে -> entryKind = "challan" ও challan অবজেক্ট পূরণ করুন।',
     '২। অর্থ শাখার নথি (branch = "accounts"):',
@@ -1308,6 +1415,7 @@ export async function runUniversalSmartAllocationOcr(
     '- detectionReasonBn: ১-২ বাক্যে বাংলায় পরিষ্কার ব্যাখ্যা দিন কেন এই শাখা, ধাপ ও খাত নির্বাচন করা হলো।',
     '- confidence: "high", "medium" অথবা "low"।',
     '- memoDateIso / receiptDateIso / challanDateIso অবশ্যই YYYY-MM-DD (ইংরেজি অঙ্ক)। কেজি থাকলে ১০০০ দিয়ে ভাগ করে মে.টনে রূপান্তর করুন।',
+    '- প্রকল্পের নাম উদ্ধার (অত্যন্ত গুরুত্বপূর্ণ): পত্রে যদি কোনো প্রকল্পের নাম / কাজের বিবরণ থাকে (কাবিখা, জিআর, টিআর ইত্যাদি — টেবিলে বা চিঠির "বিষয়"/অনুচ্ছেদে রাস্তা/মাটি ভরাট/সংস্কার/কালভার্ট/মসজিদ/মাদ্রাসা/স্কুল/মন্দির ইত্যাদি), তবে অবশ্যই allocations অ্যারেতে প্রতিটি প্রকল্পের জন্য আলাদা অবজেক্ট দিন এবং projectName ঘরে সম্পূর্ণ প্রকল্পের নাম ও projectNo ঘরে প্রকল্প নম্বর (না থাকলে "১") বসান। পত্রে ১টি মাত্র প্রকল্প টেক্সট আকারে থাকলেও allocations-এ ১টি আইটেম তৈরি করুন এবং projectName পূরণ করুন। কখনোই projectName ফাঁকা রেখে সেটি comment বা recipientName-এ ঢুকাবেন না।',
     '- allocations অ্যারেতে ডিসি প্রকল্প (কাবিখা/জিআর), ইউএনও প্রাপক বা ইউসিএফ ডিলার সারণির সবগুলো সারি তুলুন।',
     '- ছবিতে না থাকা কোনো কাল্পনিক স্মারক/টাকা/নাম লিখবেন না।',
   ]
@@ -1353,7 +1461,7 @@ export async function runUniversalSmartAllocationOcr(
                 cardCount: { type: Type.NUMBER },
                 allocationQtyMt: { type: Type.NUMBER },
               },
-              required: ['unionName', 'recipientName', 'allocationQtyMt'],
+              required: ['unionName', 'recipientName', 'projectNo', 'projectName', 'allocationQtyMt'],
             },
           },
           challan: {

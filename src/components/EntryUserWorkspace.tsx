@@ -4,14 +4,12 @@ import {
   Camera,
   CheckCircle2,
   ClipboardList,
-  Edit3,
   Eye,
   FileCheck2,
   FilePlus2,
   FileText,
   LogOut,
   Plus,
-  QrCode,
   RefreshCw,
   RotateCcw,
   Send,
@@ -44,8 +42,10 @@ import {
 import {
   deleteSubmission,
   fetchCollabMe,
+  fetchCollabStatus,
   fetchMasterRef,
   fetchSubmissions,
+  getCollabAuthToken,
   resubmitEntry,
   submitPendingEntry,
 } from '../shared/collabClient';
@@ -53,6 +53,8 @@ import {
   findMemoUsageInCategory,
   type DuplicateMemoCheckResult,
 } from '../shared/memoDuplicateGuard';
+import { loadDurableEntryJson, saveDurableEntryJson } from '../shared/offlineDbStorage';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { compressLetterPageForArchive } from '../shared/scannedLetterStore';
 import {
   bnToEnDigits,
@@ -72,6 +74,10 @@ interface EntryUserWorkspaceProps {
   user: CollabAuthUser;
   localFallbackDb: AllocationDatabase;
   onLogout: () => void;
+  embeddedShell?: boolean;
+  controlledTab?: 'new' | 'history';
+  onTabChange?: (tab: 'new' | 'history') => void;
+  onCountsChange?: (counts: { pending: number; returned: number }) => void;
 }
 
 interface SubRowDraft {
@@ -93,19 +99,62 @@ interface BillItemDraft {
   unit: string;
 }
 
+interface OfflineQueuedSubmission {
+  localId: string;
+  mode: 'create' | 'resubmit';
+  targetSubmissionId?: string;
+  queuedAt: string;
+  syncError?: string;
+  data: {
+    branch: RbacBranch;
+    entryKind: RbacEntryKind;
+    category?: AllocationCategory;
+    fy: string;
+    memoNo: string;
+    entryDate: string;
+    summaryTitle: string;
+    summaryQtyOrAmt: string;
+    payload: Record<string, unknown>;
+    scannedPages: ScannedAttachmentPage[];
+  };
+}
+
+function isLikelyOfflineNetworkError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /network|failed to fetch|timeout|সার্ভারে সংযোগ|বেশি সময় নিচ্ছে|চালু হচ্ছে|কুকি-চেক|502|503|504/i.test(
+    msg
+  );
+}
+
 const makeRowId = () => `r-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
 export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
   user,
   localFallbackDb,
   onLogout,
+  embeddedShell = false,
+  controlledTab,
+  onTabChange,
+  onCountsChange,
 }) => {
-  const [activeTab, setActiveTab] = useState<'new' | 'history'>('new');
+  const isOnline = useOnlineStatus();
+  const [internalTab, setInternalTab] = useState<'new' | 'history'>('new');
+  const activeTab = controlledTab ?? internalTab;
+  const setActiveTab = useCallback(
+    (next: 'new' | 'history') => {
+      setInternalTab(next);
+      onTabChange?.(next);
+    },
+    [onTabChange]
+  );
   const [entryMode, setEntryMode] = useState<'smart' | 'manual'>('smart');
   const [scannerOpen, setScannerOpen] = useState(false);
 
   const [masterRef, setMasterRef] = useState<SharedMasterReferenceBundle | null>(null);
   const [submissions, setSubmissions] = useState<PendingEntrySubmission[]>([]);
+  const [offlineOutbox, setOfflineOutbox] = useState<OfflineQueuedSubmission[]>([]);
+  const [flushingOutbox, setFlushingOutbox] = useState(false);
   const [loadingList, setLoadingList] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -113,6 +162,9 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
   const [editingSubmission, setEditingSubmission] = useState<PendingEntrySubmission | null>(null);
   const [historyFilter, setHistoryFilter] = useState<'all' | 'pending' | 'returned' | 'approved'>('all');
   const [previewSubmission, setPreviewSubmission] = useState<PendingEntrySubmission | null>(null);
+  const outboxRef = useRef<OfflineQueuedSubmission[]>([]);
+  const flushingOutboxRef = useRef(false);
+  outboxRef.current = offlineOutbox;
 
   // Selected branch & kind within user's RBAC scope
   const [branch, setBranch] = useState<RbacBranch>(user.branches[0] || 'upazila');
@@ -227,32 +279,185 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
   const [dupModalMatch, setDupModalMatch] = useState<DuplicateMemoCheckResult | null>(null);
   const [dupConfirmedKey, setDupConfirmedKey] = useState<string>('');
 
-  const loadWorkspaceData = useCallback(async () => {
-    setLoadingList(true);
-    try {
-      const [, mRef, subs] = await Promise.all([
-        fetchCollabMe(),
-        fetchMasterRef(),
-        fetchSubmissions(),
+  const lastRevisionRef = useRef<string>('');
+
+  const persistOutbox = useCallback(
+    (next: OfflineQueuedSubmission[]) => {
+      outboxRef.current = next;
+      setOfflineOutbox(next);
+      void saveDurableEntryJson(`outbox_${user.id}`, next);
+    },
+    [user.id]
+  );
+
+  // Instant hydration from phone storage (IndexedDB + native Android filesDir)
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const [cachedMaster, cachedSubs, cachedOutbox] = await Promise.all([
+        loadDurableEntryJson<SharedMasterReferenceBundle>('master_ref_v1'),
+        loadDurableEntryJson<PendingEntrySubmission[]>(`submissions_${user.id}`),
+        loadDurableEntryJson<OfflineQueuedSubmission[]>(`outbox_${user.id}`),
       ]);
-      if (mRef) {
-        setMasterRef(mRef);
-        if (mRef.defaultFiscalYear) setFy(mRef.defaultFiscalYear);
-        if (mRef.lsdNames?.[0] && !doLsds) setDoLsds(mRef.lsdNames[0]);
-        if (mRef.lsdReceiptSectors?.[0] && !lsdSectorId) setLsdSectorId(mRef.lsdReceiptSectors[0].id);
-        if (mRef.accountsSectors?.[0] && !accSectorCode) setAccSectorCode(mRef.accountsSectors[0].code);
+      if (!active) return;
+      if (cachedMaster && typeof cachedMaster === 'object') {
+        setMasterRef((prev) => prev || cachedMaster);
       }
-      setSubmissions(subs);
-    } catch {
-      // ignore initial offline read
-    } finally {
-      setLoadingList(false);
-    }
-  }, [accSectorCode, doLsds, lsdSectorId]);
+      if (Array.isArray(cachedSubs)) {
+        setSubmissions((prev) => (prev.length > 0 ? prev : cachedSubs));
+      }
+      if (Array.isArray(cachedOutbox)) {
+        outboxRef.current = cachedOutbox;
+        setOfflineOutbox(cachedOutbox);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [user.id]);
+
+  const loadWorkspaceData = useCallback(
+    async (silent = false) => {
+      if (!getCollabAuthToken() || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        return;
+      }
+      if (!silent) setLoadingList(true);
+      try {
+        const [, mRef, subs] = await Promise.all([
+          fetchCollabMe(),
+          fetchMasterRef(),
+          fetchSubmissions(),
+        ]);
+        if (mRef) {
+          setMasterRef(mRef);
+          void saveDurableEntryJson('master_ref_v1', mRef);
+          if (mRef.defaultFiscalYear) setFy(mRef.defaultFiscalYear);
+          if (mRef.lsdNames?.[0]) {
+            setDoLsds((prev) => prev || mRef.lsdNames[0]);
+          }
+          if (mRef.lsdReceiptSectors?.[0]) {
+            setLsdSectorId((prev) => prev || mRef.lsdReceiptSectors[0].id);
+          }
+          if (mRef.accountsSectors?.[0]) {
+            setAccSectorCode((prev) => prev || mRef.accountsSectors[0].code);
+          }
+        }
+        setSubmissions(subs);
+        void saveDurableEntryJson(`submissions_${user.id}`, subs);
+      } catch {
+        // ignore transient offline read; cached phone records stay active
+      } finally {
+        if (!silent) setLoadingList(false);
+      }
+    },
+    [user.id]
+  );
+
+  const flushOfflineOutbox = useCallback(
+    async (silent = false) => {
+      if (flushingOutboxRef.current) return;
+      if (outboxRef.current.length === 0) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (!getCollabAuthToken()) return;
+
+      flushingOutboxRef.current = true;
+      setFlushingOutbox(true);
+      let remaining = [...outboxRef.current];
+      let sentCount = 0;
+
+      try {
+        while (remaining.length > 0) {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+          if (!getCollabAuthToken()) break;
+          const item = remaining[0];
+          try {
+            if (item.mode === 'resubmit' && item.targetSubmissionId) {
+              await resubmitEntry(item.targetSubmissionId, item.data);
+            } else {
+              await submitPendingEntry(item.data);
+            }
+            remaining = remaining.slice(1);
+            sentCount += 1;
+            persistOutbox(remaining);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'সিঙ্ক ব্যর্থ হয়েছে।';
+            remaining[0] = { ...item, syncError: msg };
+            persistOutbox(remaining);
+            if (!silent) {
+              setFeedback({
+                type: 'err',
+                text: `অফলাইন এন্ট্রি পাঠাতে সমস্যা হয়েছে: ${msg}`,
+              });
+            }
+            break;
+          }
+        }
+        if (sentCount > 0) {
+          await loadWorkspaceData(true);
+          setFeedback({
+            type: 'ok',
+            text: `নেট সংযোগের পর ফোনের অফলাইন কিউ থেকে ${toBnDigits(sentCount)}টি এন্ট্রি সরাসরি অ্যাডমিনের কাছে জমা হয়েছে।`,
+          });
+        }
+      } finally {
+        flushingOutboxRef.current = false;
+        setFlushingOutbox(false);
+      }
+    },
+    [loadWorkspaceData, persistOutbox]
+  );
 
   useEffect(() => {
-    void loadWorkspaceData();
-  }, [loadWorkspaceData]);
+    if (isOnline && getCollabAuthToken()) {
+      void loadWorkspaceData(false);
+      void flushOfflineOutbox(true);
+    }
+  }, [isOnline, loadWorkspaceData, flushOfflineOutbox]);
+
+  useEffect(() => {
+    let active = true;
+    const pollForUpdates = async () => {
+      if (!active || document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (outboxRef.current.length > 0 && getCollabAuthToken()) {
+        await flushOfflineOutbox(true);
+      }
+      if (!getCollabAuthToken()) return;
+      try {
+        const st = await fetchCollabStatus();
+        if (!active) return;
+        const rev = st.revision || `${st.pendingCount}:${st.returnedCount}:${st.masterRefUpdatedAt || ''}`;
+        if (lastRevisionRef.current && rev !== lastRevisionRef.current) {
+          lastRevisionRef.current = rev;
+          await loadWorkspaceData(true);
+        } else if (!lastRevisionRef.current) {
+          lastRevisionRef.current = rev;
+        }
+      } catch {
+        // ignore transient offline checks
+      }
+    };
+
+    const onWake = () => {
+      if (document.visibilityState === 'visible') {
+        void pollForUpdates();
+      }
+    };
+    window.addEventListener('focus', onWake);
+    window.addEventListener('online', onWake);
+    document.addEventListener('visibilitychange', onWake);
+    const intervalId = window.setInterval(() => {
+      void pollForUpdates();
+    }, 5000);
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onWake);
+      window.removeEventListener('online', onWake);
+      document.removeEventListener('visibilitychange', onWake);
+      window.clearInterval(intervalId);
+    };
+  }, [loadWorkspaceData, flushOfflineOutbox]);
 
   const fallbackAccounts = useMemo(
     () => ensureAccountsData(localFallbackDb.accounts, localFallbackDb.officer),
@@ -312,9 +517,13 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
     [submissions]
   );
   const pendingCount = useMemo(
-    () => submissions.filter((s) => s.status === 'pending').length,
-    [submissions]
+    () => submissions.filter((s) => s.status === 'pending').length + offlineOutbox.length,
+    [submissions, offlineOutbox.length]
   );
+
+  useEffect(() => {
+    onCountsChange?.({ pending: pendingCount, returned: returnedCount });
+  }, [pendingCount, returnedCount, onCountsChange]);
 
   const resetFormFields = () => {
     setEditingSubmission(null);
@@ -369,7 +578,6 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
     setActiveTab('new');
     setEditingSubmission(null);
     setBranch(res.branch);
-    setEntryKind(res.entryKind);
     setScannedPages(attachedPages);
 
     const matchedCat =
@@ -378,6 +586,31 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
       allowedCategories[0] ||
       'খাদ্য বান্ধব';
     setCategory(matchedCat);
+
+    const looksLikeProjectText = (s: string) =>
+      /(রাস্তা|সড়ক|মাটি|সংস্কার|মেরামত|কালভার্ট|ব্রিজ|সেতু|মসজিদ|মাদ্রাসা|স্কুল|বিদ্যালয়|মন্দির|গির্জা|ঈদগাহ|কবরস্থান|শ্মশান|নির্মাণ|উন্নয়ন|প্রকল্প|খাল|পুকুর|হাট|বাজার|আশ্রয়ণ|মাঠ|হল|ঘর|সোলার|নলকূপ|ড্রেন)/i.test(
+        s || ''
+      );
+
+    const isProjCat = Boolean(CATEGORY_BY_NAME[matchedCat]?.supportsProjects);
+    const hasScannedProjects =
+      Array.isArray(res.allocations) &&
+      res.allocations.some(
+        (a) =>
+          (a.projectName || '').trim() ||
+          (a.projectNo || '').trim() ||
+          looksLikeProjectText(a.recipientName || '')
+      );
+
+    let effectiveKind: RbacEntryKind = res.entryKind;
+    if (res.branch === 'upazila' && (isProjCat || hasScannedProjects)) {
+      if (res.entryKind === 'ucf') {
+        effectiveKind = 'uno';
+      } else if (res.entryKind === 'ministry' && hasScannedProjects && res.sourceMemoHint) {
+        effectiveKind = 'dc';
+      }
+    }
+    setEntryKind(effectiveKind);
 
     if (res.memoNo) setMemoNo(res.memoNo);
     if (res.memoDateIso) setEntryDate(res.memoDateIso);
@@ -393,17 +626,46 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
 
     if (Array.isArray(res.allocations) && res.allocations.length > 0) {
       setSubRows(
-        res.allocations.map((a) => ({
-          id: makeRowId(),
-          unionName: a.unionName || '',
-          recipientName: a.recipientName || '',
-          salesCenter: a.salesCenter || '',
-          projectNo: a.projectNo || '',
-          projectName: a.projectName || '',
-          cardCount: a.cardCount ? String(a.cardCount) : '',
-          qtyMt: a.allocationQtyMt ? String(a.allocationQtyMt) : '',
-        }))
+        res.allocations.map((a, idx) => {
+          let projName = (a.projectName || '').trim();
+          let recName = (a.recipientName || '').trim();
+          if (!projName && (isProjCat || effectiveKind === 'dc' || effectiveKind === 'uno')) {
+            if (looksLikeProjectText(recName)) {
+              projName = recName;
+              recName = '';
+            } else if (res.allocations.length === 1 && looksLikeProjectText(res.comment || '')) {
+              projName = (res.comment || '').trim();
+            }
+          }
+          return {
+            id: makeRowId(),
+            unionName: a.unionName || '',
+            recipientName: recName,
+            salesCenter: a.salesCenter || '',
+            projectNo: (a.projectNo || '').trim() || (projName ? toBnDigits(String(idx + 1)) : ''),
+            projectName: projName,
+            cardCount: a.cardCount ? String(a.cardCount) : '',
+            qtyMt: a.allocationQtyMt ? String(a.allocationQtyMt) : '',
+          };
+        })
       );
+    } else if (
+      (effectiveKind === 'dc' || effectiveKind === 'uno') &&
+      (res.comment || '').trim() &&
+      res.allocationQtyMt > 0
+    ) {
+      setSubRows([
+        {
+          id: makeRowId(),
+          unionName: '',
+          recipientName: '',
+          salesCenter: '',
+          projectNo: '১',
+          projectName: res.comment.trim(),
+          cardCount: '',
+          qtyMt: String(res.allocationQtyMt),
+        },
+      ]);
     }
 
     if (res.challan) {
@@ -642,7 +904,9 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
     }
 
     if (entryKind === 'dc') {
-      const validRows = subRows.filter((r) => parseNum(r.qtyMt) > 0 && (r.projectName || r.projectNo));
+      const validRows = subRows.filter(
+        (r) => parseNum(r.qtyMt) > 0 && (r.projectName || r.projectNo || r.recipientName)
+      );
       if (!cleanMemo || !(mainQty > 0)) {
         return {
           ok: false,
@@ -679,7 +943,9 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
     }
 
     if (entryKind === 'uno') {
-      const validRows = subRows.filter((r) => parseNum(r.qtyMt) > 0 && (r.recipientName || r.unionName));
+      const validRows = subRows.filter(
+        (r) => parseNum(r.qtyMt) > 0 && (r.recipientName || r.unionName || r.projectName || r.projectNo)
+      );
       if (!cleanMemo || validRows.length === 0) {
         return {
           ok: false,
@@ -1073,39 +1339,53 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
       return;
     }
 
+    const submissionData: OfflineQueuedSubmission['data'] = {
+      branch,
+      entryKind,
+      ...(built.includeCategory ? { category } : {}),
+      fy,
+      memoNo: built.memoNoClean,
+      entryDate,
+      summaryTitle: built.summaryTitle,
+      summaryQtyOrAmt: built.summaryQtyOrAmt,
+      payload: built.payload,
+      scannedPages,
+    };
+
+    const enqueueLocally = (reasonText: string) => {
+      const queued: OfflineQueuedSubmission = {
+        localId: `off-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        mode: editingSubmission ? 'resubmit' : 'create',
+        ...(editingSubmission ? { targetSubmissionId: editingSubmission.id } : {}),
+        queuedAt: new Date().toISOString(),
+        data: submissionData,
+      };
+      persistOutbox([queued, ...outboxRef.current]);
+      resetFormFields();
+      setFeedback({
+        type: 'ok',
+        text: reasonText,
+      });
+    };
+
+    if (!isOnline || !getCollabAuthToken()) {
+      enqueueLocally(
+        'অফলাইন মোডে এন্ট্রিটি ফোনের স্টোরেজে সংরক্ষিত হয়েছে — নেট সংযোগ ও সেশন চালু হলেই স্বয়ংক্রিয়ভাবে অ্যাডমিনের কাছে জমা হবে।'
+      );
+      return;
+    }
+
     setSubmitting(true);
     setFeedback(null);
     try {
       if (editingSubmission) {
-        await resubmitEntry(editingSubmission.id, {
-          branch,
-          entryKind,
-          ...(built.includeCategory ? { category } : {}),
-          fy,
-          memoNo: built.memoNoClean,
-          entryDate,
-          summaryTitle: built.summaryTitle,
-          summaryQtyOrAmt: built.summaryQtyOrAmt,
-          payload: built.payload,
-          scannedPages,
-        });
+        await resubmitEntry(editingSubmission.id, submissionData);
         setFeedback({
           type: 'ok',
           text: 'সংশোধিত এন্ট্রিটি পুনরায় অ্যাডমিনের অনুমোদনের জন্য পাঠানো হয়েছে।',
         });
       } else {
-        await submitPendingEntry({
-          branch,
-          entryKind,
-          ...(built.includeCategory ? { category } : {}),
-          fy,
-          memoNo: built.memoNoClean,
-          entryDate,
-          summaryTitle: built.summaryTitle,
-          summaryQtyOrAmt: built.summaryQtyOrAmt,
-          payload: built.payload,
-          scannedPages,
-        });
+        await submitPendingEntry(submissionData);
         setFeedback({
           type: 'ok',
           text: 'এন্ট্রি সফলভাবে অ্যাডমিনের পেন্ডিং অনুমোদনের তালিকায় জমা হয়েছে। অ্যাডমিন অনুমোদন করলে এটি মূল শিটে যুক্ত হবে।',
@@ -1114,10 +1394,16 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
       resetFormFields();
       await loadWorkspaceData();
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'এন্ট্রি জমা দেওয়া যায়নি।',
-      });
+      if (isLikelyOfflineNetworkError(err)) {
+        enqueueLocally(
+          'সার্ভার সংযোগ না পাওয়ায় এন্ট্রিটি ফোনের অফলাইন কিউ-তে সেভ রাখা হয়েছে — নেট ফিরলেই অটো জমা হবে।'
+        );
+      } else {
+        setFeedback({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'এন্ট্রি জমা দেওয়া যায়নি।',
+        });
+      }
     } finally {
       setSubmitting(false);
     }
@@ -1141,77 +1427,61 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
   }, [submissions, historyFilter]);
 
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-900">
-      {/* Entry User Top Bar */}
-      <header className="sticky top-0 z-30 bg-slate-900 text-white border-b border-slate-800 shadow-sm">
-        <div className="max-w-5xl mx-auto px-3 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm sm:text-base font-extrabold text-white">
+    <div
+      className={
+        embeddedShell ? 'text-slate-900 pb-24' : 'min-h-screen bg-slate-100 text-slate-900'
+      }
+    >
+      {/* Entry User Top Bar (hidden when inside EntryPortalShell) */}
+      {!embeddedShell && (
+        <header className="sticky top-0 z-30 bg-gradient-to-r from-[#0D6E4E] to-[#074E38] text-white border-b border-emerald-900/40 shadow-sm">
+          <div className="max-w-5xl mx-auto px-3 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5">
+            <div>
+              <span className="text-sm sm:text-base font-extrabold text-white block">
                 {effectiveMaster.officeLine1 || 'উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়'}
               </span>
-              <span className="rounded-md bg-emerald-500/20 border border-emerald-400/30 px-2 py-0.5 text-[10px] font-extrabold text-emerald-300">
-                এন্ট্রি ইউজার মোড
-              </span>
+              <div className="text-[11px] text-emerald-100 mt-0.5">
+                অপারেটর: <strong className="text-white">{user.name}</strong>
+              </div>
             </div>
-            <div className="text-[11px] text-slate-300 mt-0.5">
-              ইউজার: <strong className="text-white">{user.name}</strong> ({user.email}) · অনুমোদিত শাখা:{' '}
-              {user.branches
-                .map((b) => RBAC_BRANCH_META.find((m) => m.key === b)?.label || b)
-                .join(', ')}
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadWorkspaceData()}
+                className="min-h-[44px] rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 px-3 py-1.5 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`h-4 w-4 ${loadingList ? 'animate-spin' : ''}`} />
+                <span>রিফ্রেশ</span>
+              </button>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="min-h-[44px] rounded-xl bg-rose-600/90 hover:bg-rose-600 px-3 py-1.5 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <LogOut className="h-4 w-4" />
+                <span>লগআউট</span>
+              </button>
             </div>
           </div>
+        </header>
+      )}
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void loadWorkspaceData()}
-              className="rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 text-xs font-bold text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? 'animate-spin' : ''}`} />
-              <span>রিফ্রেশ</span>
-            </button>
-            <button
-              type="button"
-              onClick={onLogout}
-              className="rounded-xl bg-rose-600/90 hover:bg-rose-600 px-3 py-1.5 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              <span>লগআউট</span>
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <main className="max-w-5xl mx-auto px-3 sm:px-5 py-4 space-y-4">
-        {/* Prominent Top QR Smart Scanner Bar */}
-        <div className="rounded-2xl bg-gradient-to-r from-slate-900 via-slate-800 to-emerald-950 text-white p-4 shadow-md flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="h-12 w-12 rounded-2xl bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-300 shrink-0">
-              <QrCode className="h-7 w-7" />
-            </div>
-            <div>
-              <h2 className="text-sm sm:text-base font-extrabold">
-                স্মার্ট QR স্ক্যানার (যেকোনো বরাদ্দপত্র, চালান, খামাল বা বিল)
-              </h2>
-              <p className="text-xs text-slate-300">
-                ক্যামেরায় স্ক্যান বা PDF আপলোড করুন — অ্যাপ নিজেই শাখা, খাত ও ধাপ চিনে ফর্ম পূরণ করবে
-              </p>
-            </div>
-          </div>
-
+      <main className="max-w-5xl mx-auto px-3 sm:px-5 py-3 sm:py-4 space-y-3.5">
+        {/* Clean Single Primary Document Scan Action */}
+        {activeTab === 'new' && (
           <button
             type="button"
             onClick={() => {
               setEntryMode('smart');
               setScannerOpen(true);
             }}
-            className="min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 px-4 py-2.5 text-xs sm:text-sm font-extrabold text-slate-950 shadow-sm cursor-pointer"
+            className="w-full min-h-[50px] rounded-2xl bg-[#0D6E4E] hover:bg-[#074E38] active:scale-[0.99] text-white font-extrabold text-sm shadow-sm inline-flex items-center justify-center gap-2.5 cursor-pointer transition"
           >
-            <Camera className="h-4 w-4" />
-            <span>QR স্ক্যান চালু করুন</span>
+            <Camera className="h-5 w-5" />
+            <span>ডকুমেন্ট স্ক্যান করুন</span>
           </button>
-        </div>
+        )}
 
         {/* Returned-for-Correction Alert Banner */}
         {returnedCount > 0 && (
@@ -1221,16 +1491,13 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
               setActiveTab('history');
               setHistoryFilter('returned');
             }}
-            className="w-full text-left rounded-2xl border-2 border-rose-400 bg-rose-50 hover:bg-rose-100/80 px-4 py-3 flex items-center justify-between gap-3 cursor-pointer"
+            className="w-full min-h-[48px] text-left rounded-2xl border-2 border-rose-400 bg-rose-50 hover:bg-rose-100/80 px-4 py-2.5 flex items-center justify-between gap-3 cursor-pointer"
           >
             <div className="flex items-center gap-2.5 text-rose-900">
               <AlertTriangle className="h-5 w-5 text-rose-600 shrink-0" />
               <div>
                 <div className="text-xs sm:text-sm font-extrabold">
-                  সংশোধনের জন্য {toBnDigits(returnedCount)}টি এন্ট্রি অ্যাডমিন ফেরত পাঠিয়েছেন!
-                </div>
-                <div className="text-[11px] text-rose-700">
-                  এখানে ক্লিক করে অ্যাডমিনের মন্তব্য দেখে সংশোধন করে পুনরায় জমা দিন।
+                  সংশোধনের জন্য {toBnDigits(returnedCount)}টি এন্ট্রি ফেরত এসেছে
                 </div>
               </div>
             </div>
@@ -1240,67 +1507,38 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
           </button>
         )}
 
-        {/* Primary Navigation Tabs */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Inner Tabs only shown when standalone / uncontrolled */}
+        {!controlledTab && (
           <div className="inline-flex rounded-xl bg-white border border-slate-200 p-1 shadow-xs">
             <button
               type="button"
               onClick={() => setActiveTab('new')}
-              className={`rounded-lg px-4 py-2 text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 cursor-pointer ${
+              className={`min-h-[44px] rounded-lg px-4 py-2 text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 cursor-pointer ${
                 activeTab === 'new'
-                  ? 'bg-slate-900 text-white'
+                  ? 'bg-[#0D6E4E] text-white'
                   : 'text-slate-700 hover:bg-slate-50'
               }`}
             >
               <FilePlus2 className="h-4 w-4" />
-              <span>{editingSubmission ? 'ফেরত এন্ট্রি সংশোধন' : 'নতুন এন্ট্রি জমা'}</span>
+              <span>{editingSubmission ? 'সংশোধন' : 'নতুন এন্ট্রি'}</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('history')}
-              className={`rounded-lg px-4 py-2 text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 cursor-pointer ${
+              className={`min-h-[44px] rounded-lg px-4 py-2 text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 cursor-pointer ${
                 activeTab === 'history'
-                  ? 'bg-slate-900 text-white'
+                  ? 'bg-[#0D6E4E] text-white'
                   : 'text-slate-700 hover:bg-slate-50'
               }`}
             >
               <ClipboardList className="h-4 w-4" />
               <span>
-                জমাকৃত ও ফেরত তালিকা ({toBnDigits(pendingCount)} পেন্ডিং
+                তালিকা ({toBnDigits(pendingCount)}
                 {returnedCount > 0 ? ` · ${toBnDigits(returnedCount)} ফেরত` : ''})
               </span>
             </button>
           </div>
-
-          {activeTab === 'new' && (
-            <div className="inline-flex rounded-xl bg-white border border-slate-200 p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setScannerOpen(true)}
-                className={`rounded-lg px-3 py-1.5 font-bold inline-flex items-center gap-1 cursor-pointer ${
-                  entryMode === 'smart'
-                    ? 'bg-emerald-600 text-white'
-                    : 'text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <QrCode className="h-3.5 w-3.5" />
-                <span>AI স্মার্ট স্ক্যান</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setEntryMode('manual')}
-                className={`rounded-lg px-3 py-1.5 font-bold inline-flex items-center gap-1 cursor-pointer ${
-                  entryMode === 'manual'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <Edit3 className="h-3.5 w-3.5" />
-                <span>ম্যানুয়াল এন্ট্রি</span>
-              </button>
-            </div>
-          )}
-        </div>
+        )}
 
         {feedback && (
           <div
@@ -1603,126 +1841,137 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
                       ))}
                     </datalist>
 
-                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                    <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
                       {subRows.map((row, idx) => (
                         <div
                           key={row.id}
-                          className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center"
+                          className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-2"
                         >
-                          <div className="sm:col-span-3">
-                            <input
-                              type="text"
-                              list="collab-unions-list"
-                              value={row.unionName}
-                              onChange={(e) =>
-                                setSubRows((prev) =>
-                                  prev.map((x) =>
-                                    x.id === row.id ? { ...x, unionName: e.target.value } : x
-                                  )
-                                )
-                              }
-                              placeholder={`ইউনিয়ন (${toBnDigits(idx + 1)})`}
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-                            />
-                          </div>
-                          <div className="sm:col-span-3">
-                            <input
-                              type="text"
-                              list="collab-recipients-list"
-                              value={row.recipientName}
-                              onChange={(e) =>
-                                setSubRows((prev) =>
-                                  prev.map((x) =>
-                                    x.id === row.id ? { ...x, recipientName: e.target.value } : x
-                                  )
-                                )
-                              }
-                              placeholder={
-                                entryKind === 'dc'
-                                  ? 'সভাপতির নাম'
-                                  : entryKind === 'ucf'
-                                    ? 'ডিলার/মিলারের নাম *'
-                                    : 'চেয়ারম্যান/প্রাপক *'
-                              }
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold"
-                            />
-                          </div>
-                          {entryKind === 'ucf' ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                             <div className="sm:col-span-3">
                               <input
                                 type="text"
-                                value={row.salesCenter}
+                                list="collab-unions-list"
+                                value={row.unionName}
                                 onChange={(e) =>
                                   setSubRows((prev) =>
                                     prev.map((x) =>
-                                      x.id === row.id ? { ...x, salesCenter: e.target.value } : x
+                                      x.id === row.id ? { ...x, unionName: e.target.value } : x
                                     )
                                   )
                                 }
-                                placeholder="বিক্রয় কেন্দ্র / বাজার"
-                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                                placeholder={`ইউনিয়ন (${toBnDigits(idx + 1)})`}
+                                className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                               />
                             </div>
-                          ) : (
-                            <div className="sm:col-span-3 grid grid-cols-2 gap-1">
+                            <div className={entryKind === 'ucf' ? 'sm:col-span-3' : 'sm:col-span-5'}>
                               <input
                                 type="text"
-                                value={row.projectNo}
+                                list="collab-recipients-list"
+                                value={row.recipientName}
                                 onChange={(e) =>
                                   setSubRows((prev) =>
                                     prev.map((x) =>
-                                      x.id === row.id ? { ...x, projectNo: e.target.value } : x
+                                      x.id === row.id ? { ...x, recipientName: e.target.value } : x
                                     )
                                   )
                                 }
-                                placeholder="প্রকল্প নং"
-                                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                                placeholder={
+                                  entryKind === 'dc'
+                                    ? 'সভাপতির নাম'
+                                    : entryKind === 'ucf'
+                                      ? 'ডিলার/মিলারের নাম *'
+                                      : 'চেয়ারম্যান/প্রাপক/সভাপতি *'
+                                }
+                                className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold"
                               />
+                            </div>
+                            {entryKind === 'ucf' && (
+                              <div className="sm:col-span-3">
+                                <input
+                                  type="text"
+                                  value={row.salesCenter}
+                                  onChange={(e) =>
+                                    setSubRows((prev) =>
+                                      prev.map((x) =>
+                                        x.id === row.id ? { ...x, salesCenter: e.target.value } : x
+                                      )
+                                    )
+                                  }
+                                  placeholder="বিক্রয় কেন্দ্র / বাজার"
+                                  className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                                />
+                              </div>
+                            )}
+                            <div className={entryKind === 'ucf' ? 'sm:col-span-2' : 'sm:col-span-3'}>
                               <input
                                 type="text"
-                                value={row.projectName}
+                                value={row.qtyMt}
                                 onChange={(e) =>
                                   setSubRows((prev) =>
                                     prev.map((x) =>
-                                      x.id === row.id ? { ...x, projectName: e.target.value } : x
+                                      x.id === row.id
+                                        ? { ...x, qtyMt: bnToEnDigits(e.target.value) }
+                                        : x
                                     )
                                   )
                                 }
-                                placeholder="প্রকল্প নাম"
-                                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                                placeholder="পরিমাণ (মে.টন) *"
+                                className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold"
                               />
+                            </div>
+                            <div className="sm:col-span-1 flex justify-end">
+                              {subRows.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSubRows((prev) => prev.filter((x) => x.id !== row.id))
+                                  }
+                                  className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                                  title="সারি মুছুন"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {(entryKind === 'dc' ||
+                            entryKind === 'uno' ||
+                            Boolean(CATEGORY_BY_NAME[category]?.supportsProjects)) && (
+                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                              <div className="sm:col-span-3">
+                                <input
+                                  type="text"
+                                  value={row.projectNo}
+                                  onChange={(e) =>
+                                    setSubRows((prev) =>
+                                      prev.map((x) =>
+                                        x.id === row.id ? { ...x, projectNo: e.target.value } : x
+                                      )
+                                    )
+                                  }
+                                  placeholder="প্রকল্প নং"
+                                  className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                                />
+                              </div>
+                              <div className="sm:col-span-9">
+                                <input
+                                  type="text"
+                                  value={row.projectName}
+                                  onChange={(e) =>
+                                    setSubRows((prev) =>
+                                      prev.map((x) =>
+                                        x.id === row.id ? { ...x, projectName: e.target.value } : x
+                                      )
+                                    )
+                                  }
+                                  placeholder="প্রকল্পের নাম / কাজের বিবরণ"
+                                  className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold"
+                                />
+                              </div>
                             </div>
                           )}
-                          <div className="sm:col-span-2">
-                            <input
-                              type="text"
-                              value={row.qtyMt}
-                              onChange={(e) =>
-                                setSubRows((prev) =>
-                                  prev.map((x) =>
-                                    x.id === row.id
-                                      ? { ...x, qtyMt: bnToEnDigits(e.target.value) }
-                                      : x
-                                  )
-                                )
-                              }
-                              placeholder="মে.টন *"
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold"
-                            />
-                          </div>
-                          <div className="sm:col-span-1 flex justify-end">
-                            {subRows.length > 1 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setSubRows((prev) => prev.filter((x) => x.id !== row.id))
-                                }
-                                className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </div>
                         </div>
                       ))}
                     </div>
@@ -2470,13 +2719,69 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
             </div>
           </form>
         ) : (
-          /* MY SUBMISSIONS & RETURNED LIST */
+          /* MY SUBMISSIONS & RETURNED LIST + OFFLINE QUEUE */
           <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 shadow-xs">
+            {offlineOutbox.length > 0 && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-extrabold text-amber-950">
+                    ফোনের অফলাইন কিউ-তে অপেক্ষমাণ এন্ট্রি ({toBnDigits(offlineOutbox.length)}টি — নেট পেলে অটো যাবে)
+                  </div>
+                  <button
+                    type="button"
+                    disabled={flushingOutbox || !isOnline || !getCollabAuthToken()}
+                    onClick={() => void flushOfflineOutbox(false)}
+                    className="min-h-[36px] rounded-lg bg-[#0D6E4E] hover:bg-[#074E38] disabled:opacity-60 px-3 py-1 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${flushingOutbox ? 'animate-spin' : ''}`} />
+                    <span>{flushingOutbox ? 'পাঠানো হচ্ছে...' : 'এখনই পাঠান'}</span>
+                  </button>
+                </div>
+                <div className="divide-y divide-amber-200/80">
+                  {offlineOutbox.map((item) => (
+                    <div
+                      key={item.localId}
+                      className="py-2 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded bg-amber-200 text-amber-950 px-1.5 py-0.5 text-[10px] font-extrabold">
+                            অফলাইনে সংরক্ষিত
+                          </span>
+                          <span className="text-xs font-extrabold text-slate-900">
+                            {item.data.summaryTitle}
+                          </span>
+                          <span className="text-xs font-bold text-indigo-800">
+                            {item.data.summaryQtyOrAmt}
+                          </span>
+                        </div>
+                        {item.syncError && (
+                          <div className="text-[11px] font-bold text-rose-700">
+                            ত্রুটি: {item.syncError}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          persistOutbox(offlineOutbox.filter((x) => x.localId !== item.localId));
+                        }}
+                        className="rounded-lg border border-rose-200 bg-white p-1.5 text-rose-700 hover:bg-rose-50 cursor-pointer"
+                        title="অফলাইন কিউ থেকে মুছুন"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap gap-1.5">
                 {[
                   { key: 'all', label: `সব (${toBnDigits(submissions.length)})` },
-                  { key: 'pending', label: `পেন্ডিং (${toBnDigits(pendingCount)})` },
+                  { key: 'pending', label: `পেন্ডিং (${toBnDigits(submissions.filter((s) => s.status === 'pending').length)})` },
                   { key: 'returned', label: `সংশোধনের জন্য ফেরত (${toBnDigits(returnedCount)})` },
                   {
                     key: 'approved',
@@ -2571,8 +2876,22 @@ export const EntryUserWorkspace: React.FC<EntryUserWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={async () => {
-                            await deleteSubmission(sub.id);
-                            await loadWorkspaceData();
+                            if (!isOnline || !getCollabAuthToken()) {
+                              setFeedback({
+                                type: 'err',
+                                text: 'মূল সার্ভারের এন্ট্রি মুছতে ইন্টারনেট সংযোগ ও লগইন প্রয়োজন।',
+                              });
+                              return;
+                            }
+                            try {
+                              await deleteSubmission(sub.id);
+                              await loadWorkspaceData();
+                            } catch (err) {
+                              setFeedback({
+                                type: 'err',
+                                text: err instanceof Error ? err.message : 'এন্ট্রি মোছা যায়নি।',
+                              });
+                            }
                           }}
                           className="rounded-lg border border-rose-200 bg-rose-50 p-1.5 text-rose-700 cursor-pointer"
                           title="মুছুন"

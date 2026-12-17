@@ -45,6 +45,7 @@ export function buildUnsignedOfficerProfile(
   return {
     ...DEFAULT_OFFICER_PROFILE,
     ...(baseOfficer || {}),
+    ...(masterRef?.officerDisplay || {}),
     ...(masterRef?.officeLine1 ? { officeLine1: masterRef.officeLine1 } : {}),
     ...(masterRef?.officePlace
       ? { officeLine2: masterRef.officePlace, officerPlace: masterRef.officePlace }
@@ -57,21 +58,29 @@ export function buildUnsignedOfficerProfile(
     ...(masterRef?.customFiscalYears?.length
       ? { customFiscalYears: masterRef.customFiscalYears }
       : {}),
-    // Strict Entry App rule: NEVER attach digital signature image
+    // Strict Entry App rule: NEVER attach digital signature image or admin lock PIN
     signatureImageUrl: '',
+    lockPin: '',
   };
 }
 
 export function buildUnsignedTemplatesMap(
   officer: OfficerProfileSettings,
-  existing?: Partial<Record<ReportTemplateId, ReportTemplateConfig>>
+  existing?: Partial<Record<ReportTemplateId, ReportTemplateConfig>>,
+  masterTemplates?: Partial<Record<ReportTemplateId, ReportTemplateConfig>>
 ): Record<ReportTemplateId, ReportTemplateConfig> {
   const out = {} as Record<ReportTemplateId, ReportTemplateConfig>;
   for (const item of REPORT_TEMPLATE_CATALOG) {
-    const base = existing?.[item.id] || createDefaultTemplate(item, officer);
+    const defTpl = createDefaultTemplate(item, officer);
+    const merged = {
+      ...defTpl,
+      ...(existing?.[item.id] || {}),
+      ...(masterTemplates?.[item.id] || {}),
+    };
     out[item.id] = {
-      ...base,
+      ...merged,
       showSignature: false,
+      showCopySignature: false,
     };
   }
   return out;
@@ -87,7 +96,7 @@ export function buildUnsignedEntryDatabase(opts: {
   const fallbackTs = m?.updatedAt || new Date().toISOString();
 
   const officer = buildUnsignedOfficerProfile(base.officer, m);
-  const templates = buildUnsignedTemplatesMap(officer, base.templates);
+  const templates = buildUnsignedTemplatesMap(officer, base.templates, m?.templates);
 
   const lsdSettings = {
     ...DEFAULT_LSD_SETTINGS,
@@ -103,24 +112,42 @@ export function buildUnsignedEntryDatabase(opts: {
         : [...DEFAULT_LSD_RECEIPT_SECTORS];
 
   const baseAccounts = ensureAccountsData(base.accounts, officer);
+  const masterAccounts = m?.accounts ? ensureAccountsData(m.accounts, officer) : null;
   const accounts = ensureAccountsData(
     {
-      ...baseAccounts,
+      ...(masterAccounts || baseAccounts),
+      reg1: baseAccounts.reg1.length > 0 ? baseAccounts.reg1 : masterAccounts?.reg1 || [],
+      bills: baseAccounts.bills.length > 0 ? baseAccounts.bills : masterAccounts?.bills || [],
+      mexp:
+        (baseAccounts.mexp || []).length > 0
+          ? baseAccounts.mexp
+          : masterAccounts?.mexp || [],
+      salary:
+        baseAccounts.salary.length > 0 ? baseAccounts.salary : masterAccounts?.salary || [],
+      kha: baseAccounts.kha.length > 0 ? baseAccounts.kha : masterAccounts?.kha || [],
+      notes:
+        (baseAccounts.notes || []).length > 0
+          ? baseAccounts.notes
+          : masterAccounts?.notes || [],
       sectors:
         m?.accountsSectors && m.accountsSectors.length > 0
           ? m.accountsSectors
-          : baseAccounts.sectors,
+          : masterAccounts?.sectors?.length
+            ? masterAccounts.sectors
+            : baseAccounts.sectors,
       taxRates:
         m?.accountsTaxRates && Object.keys(m.accountsTaxRates).length > 0
-          ? { ...baseAccounts.taxRates, ...m.accountsTaxRates }
-          : baseAccounts.taxRates,
+          ? { ...(masterAccounts?.taxRates || baseAccounts.taxRates), ...m.accountsTaxRates }
+          : masterAccounts?.taxRates || baseAccounts.taxRates,
       payMaster:
-        m?.accountsPayMaster && m.accountsPayMaster.length > 0
-          ? m.accountsPayMaster
-          : baseAccounts.payMaster,
+        baseAccounts.payMaster.length > 0
+          ? baseAccounts.payMaster
+          : m?.accountsPayMaster && m.accountsPayMaster.length > 0
+            ? m.accountsPayMaster
+            : masterAccounts?.payMaster || [],
       settings: {
-        ...baseAccounts.settings,
-        office: officer.officeLine1 || baseAccounts.settings.office,
+        ...(masterAccounts?.settings || baseAccounts.settings),
+        office: officer.officeLine1 || masterAccounts?.settings?.office || baseAccounts.settings.office,
         fy: m?.accountsFy || officer.defaultFiscalYear || baseAccounts.settings.fy,
       },
     },
@@ -214,6 +241,14 @@ export function buildUnsignedEntryDatabase(opts: {
     ...base,
     officer,
     templates,
+    reportMemos: {
+      ...(m?.reportMemos || {}),
+      ...(base.reportMemos || {}),
+    },
+    allocOrderForms: {
+      ...(m?.allocOrderForms || {}),
+      ...(base.allocOrderForms || {}),
+    },
     ministryAllocations:
       base.ministryAllocations.length > 0 ? base.ministryAllocations : masterMinistry,
     dcAllocations:
@@ -224,6 +259,7 @@ export function buildUnsignedEntryDatabase(opts: {
       base.dealerSuballocations.length > 0 ? base.dealerSuballocations : masterDealerSub,
     doBooks: base.doBooks.length > 0 ? base.doBooks : m?.doBooks || [],
     doIssues: base.doIssues.length > 0 ? base.doIssues : masterDoIssues,
+    challans: base.challans.length > 0 ? base.challans : m?.challans || [],
     foodDealers: base.foodDealers.length > 0 ? base.foodDealers : masterFoodDealers,
     omsDealers: base.omsDealers.length > 0 ? base.omsDealers : masterOmsDealers,
     projects: base.projects.length > 0 ? base.projects : masterProjects,
@@ -235,6 +271,14 @@ export function buildUnsignedEntryDatabase(opts: {
     lsdReceiptSectors,
     lsdKhamars:
       (base.lsdKhamars || []).length > 0 ? base.lsdKhamars || [] : masterLsdKhamars,
+    lsdDeliveries:
+      (base.lsdDeliveries || []).length > 0
+        ? base.lsdDeliveries || []
+        : m?.lsdDeliveries || [],
+    lsdEmptyBags:
+      (base.lsdEmptyBags || []).length > 0
+        ? base.lsdEmptyBags || []
+        : m?.lsdEmptyBags || [],
     accounts,
   };
 

@@ -30,6 +30,7 @@ import {
 } from '../types/allocation';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
+import { useUnsignedReport } from '../shared/unsignedReportContext';
 import {
   ACCOUNTS_MONTHS,
   MXL_GROUPS,
@@ -117,6 +118,8 @@ function AccountsSignBlock({
   signPlace: string;
   className?: string;
 }) {
+  const isUnsigned = useUnsignedReport();
+  if (isUnsigned) return null;
   return (
     <div data-pdf-role="sign-footer" className={className}>
       <div className="font-bold">{signName}</div>
@@ -165,6 +168,64 @@ export function useAccountsSheetPdf(
       const padY = customFontPx ? 12 : fitOnePage ? 14 : 16;
       const padX = customFontPx ? 16 : fitOnePage ? 18 : 20;
 
+      const makeFitCss = (scopeSelector: string, bal: number) => {
+        const outBase = (landscape ? 11.2 : 11.6) * reportScale * bal;
+        const tblBase = (landscape ? 10.6 : 11.0) * tableScale * bal;
+        const logoPx = Math.max(24, Math.round((Number(officer?.logoSizePx ?? 54) || 54) * bal));
+        const pY = (3.4 * bal).toFixed(2);
+        const pX = (4.2 * bal).toFixed(2);
+        const lh = (1.16 + 0.2 * bal).toFixed(2);
+        const mLg = Math.round(16 * bal);
+        const mMd = Math.round(10 * bal);
+        const mSm = Math.round(6 * bal);
+        return `
+          ${scopeSelector} * { box-sizing: border-box; }
+          ${scopeSelector},
+          ${scopeSelector} .text-xs,
+          ${scopeSelector} p,
+          ${scopeSelector} div,
+          ${scopeSelector} span,
+          ${scopeSelector} input {
+            font-size: ${outBase.toFixed(2)}px !important;
+            line-height: ${lh} !important;
+          }
+          ${scopeSelector} .text-sm {
+            font-size: ${(outBase * 1.14).toFixed(2)}px !important;
+            line-height: ${lh} !important;
+          }
+          ${scopeSelector} .text-base {
+            font-size: ${(outBase * 1.28).toFixed(2)}px !important;
+            line-height: ${lh} !important;
+          }
+          ${scopeSelector} img[alt="বাম লোগো"],
+          ${scopeSelector} img[alt="ডান লোগো"] {
+            max-width: ${logoPx}px !important;
+            max-height: ${logoPx}px !important;
+          }
+          ${scopeSelector} .mb-1\.5 { margin-bottom: ${mSm}px !important; }
+          ${scopeSelector} .mb-2,
+          ${scopeSelector} .mb-3 { margin-bottom: ${mMd}px !important; }
+          ${scopeSelector} .mt-5,
+          ${scopeSelector} .mt-8 { margin-top: ${mLg}px !important; }
+          ${scopeSelector} table.official-table { width: 100% !important; max-width: 100% !important; border-collapse: collapse !important; }
+          ${scopeSelector} table.official-table,
+          ${scopeSelector} table.official-table th,
+          ${scopeSelector} table.official-table td,
+          ${scopeSelector} table.official-table th *,
+          ${scopeSelector} table.official-table td * {
+            font-size: ${tblBase.toFixed(2)}px !important;
+          }
+          ${scopeSelector} table.official-table th,
+          ${scopeSelector} table.official-table td {
+            padding: ${pY}px ${pX}px !important;
+            line-height: ${lh} !important;
+          }
+          ${scopeSelector} .no-print { display: none !important; }
+          ${scopeSelector} .pdf-print-only { display: inline !important; }
+        `;
+      };
+
+      let activeFitBal = 1;
       const buildPdfCssText = (scopeSelector: string) =>
         customFontPx
           ? `
@@ -196,19 +257,7 @@ export function useAccountsSheetPdf(
             ${scopeSelector} .pdf-print-only { display: inline !important; }
           `
           : fitOnePage
-          ? `
-            ${scopeSelector} * { box-sizing: border-box; }
-            ${scopeSelector} table.official-table { width: 100% !important; max-width: 100% !important; border-collapse: collapse !important; }
-            ${scopeSelector} table.official-table th,
-            ${scopeSelector} table.official-table td {
-              padding: ${landscape ? '2.5px 3px' : '2px 4px'} !important;
-              font-size: ${fitTablePx}px !important;
-              line-height: 1.2 !important;
-            }
-            ${scopeSelector} .mt-8 { margin-top: 14px !important; }
-            ${scopeSelector} .no-print { display: none !important; }
-            ${scopeSelector} .pdf-print-only { display: inline !important; }
-          `
+          ? makeFitCss(scopeSelector, activeFitBal)
           : `
             ${scopeSelector} * { box-sizing: border-box; }
             ${scopeSelector} table.official-table { width: 100% !important; max-width: 100% !important; border-collapse: collapse !important; }
@@ -277,7 +326,15 @@ export function useAccountsSheetPdf(
         );
       }
 
-      const totalNaturalH = Math.ceil(measureClone.getBoundingClientRect().height);
+      let totalNaturalH = Math.ceil(measureClone.getBoundingClientRect().height);
+      if (fitOnePage && !customFontPx && totalNaturalH > pageBoxH - 8) {
+        for (let iter = 0; iter < 4 && totalNaturalH > pageBoxH - 8 && activeFitBal > 0.58; iter++) {
+          const factor = Math.max(0.75, Math.min(0.96, Math.sqrt((pageBoxH - 8) / totalNaturalH)));
+          activeFitBal = Math.max(0.58, Math.floor(activeFitBal * factor * 1000) / 1000);
+          sharedStyleEl.textContent = buildPdfCssText(`[${sandboxAttr}="1"]`);
+          totalNaturalH = Math.ceil(measureClone.getBoundingClientRect().height);
+        }
+      }
       const isUserEnlargedCustom =
         Boolean(customFontPx) &&
         (customFontPx!.outsidePx > 12.2 || customFontPx!.tablePx > 12.2);

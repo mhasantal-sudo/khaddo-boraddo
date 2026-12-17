@@ -1,11 +1,6 @@
 @import "../index.css";
 
-/* Ensure EntryUserWorkspace inner header yields to the unified EntryStandaloneApp header */
-[data-entry-host="1"] > div > header {
-  display: none !important;
-}
-
-/* Hard guarantee: NEVER render or print any digital signature images inside the Entry App */
+/* Hard guarantee: NEVER render or print any digital signature images or signature boxes inside unsigned Entry mode */
 [data-unsigned-mode="1"] img[alt="স্বাক্ষর"],
 [data-unsigned-mode="1"] img[alt="কর্মকর্তার স্বাক্ষর"],
 [data-unsigned-mode="1"] [data-signature-image="1"] {

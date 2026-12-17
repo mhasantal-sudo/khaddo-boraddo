@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -16,7 +17,31 @@ import type { AllocationCategory } from '../src/types/allocation.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const COLLAB_DATA_FILE = path.join(__dirname, '..', 'data', 'collab-state.json');
+
+function resolveCollabDataDir(): string {
+  const primary = path.join(__dirname, '..', 'data');
+  try {
+    if (!fs.existsSync(primary)) {
+      fs.mkdirSync(primary, { recursive: true });
+    }
+    fs.accessSync(primary, fs.constants.W_OK);
+    return primary;
+  } catch {
+    const tmpDir = path.join(os.tmpdir(), 'khaddo-boraddo-data');
+    try {
+      if (!fs.existsSync(tmpDir)) {
+        fs.mkdirSync(tmpDir, { recursive: true });
+      }
+    } catch {
+      // ignore
+    }
+    return tmpDir;
+  }
+}
+
+const COLLAB_DATA_DIR = resolveCollabDataDir();
+const COLLAB_DATA_FILE = path.join(COLLAB_DATA_DIR, 'collab-state.json');
+const COLLAB_SECRET_FILE = path.join(COLLAB_DATA_DIR, '.collab-secret');
 
 interface StoredEntryUser extends EntryUserAccount {
   passwordHash: string;
@@ -30,6 +55,7 @@ interface CollabPersistedState {
   users: StoredEntryUser[];
   submissions: PendingEntrySubmission[];
   masterRef: SharedMasterReferenceBundle | null;
+  stateRevision?: number;
 }
 
 const VALID_BRANCHES = new Set<RbacBranch>(['upazila', 'lsd', 'accounts']);
@@ -49,9 +75,23 @@ const VALID_PERMS = new Set<RbacEntryKind>([
   'acc_salary',
 ]);
 
-// Ephemeral fallback secret kept ONLY in process memory if SESSION_SECRET is unset
-const PROCESS_SESSION_SECRET =
-  (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+function resolveSessionSecret(): string {
+  const fromEnv = (process.env.SESSION_SECRET || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    if (fs.existsSync(COLLAB_SECRET_FILE)) {
+      const existing = fs.readFileSync(COLLAB_SECRET_FILE, 'utf-8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(COLLAB_SECRET_FILE, generated, { encoding: 'utf-8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const PROCESS_SESSION_SECRET = resolveSessionSecret();
 
 const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -111,11 +151,15 @@ function timingSafeStringEqual(a: string, b: string): boolean {
 }
 
 let cachedState: CollabPersistedState | null = null;
+let cachedFileMtimeMs = -1;
 
 function readState(): CollabPersistedState {
-  if (cachedState) return cachedState;
   try {
     if (fs.existsSync(COLLAB_DATA_FILE)) {
+      const stat = fs.statSync(COLLAB_DATA_FILE);
+      if (cachedState && stat.mtimeMs === cachedFileMtimeMs) {
+        return cachedState;
+      }
       const raw = fs.readFileSync(COLLAB_DATA_FILE, 'utf-8');
       const parsed = JSON.parse(raw) as Partial<CollabPersistedState>;
       cachedState = {
@@ -125,12 +169,15 @@ function readState(): CollabPersistedState {
         users: Array.isArray(parsed.users) ? parsed.users : [],
         submissions: Array.isArray(parsed.submissions) ? parsed.submissions : [],
         masterRef: parsed.masterRef && typeof parsed.masterRef === 'object' ? parsed.masterRef : null,
+        stateRevision: typeof parsed.stateRevision === 'number' ? parsed.stateRevision : 1,
       };
+      cachedFileMtimeMs = stat.mtimeMs;
       return cachedState;
     }
   } catch {
     // ignore corrupt/missing file
   }
+  if (cachedState) return cachedState;
   cachedState = {
     adminEmail: null,
     adminPassHash: null,
@@ -138,20 +185,26 @@ function readState(): CollabPersistedState {
     users: [],
     submissions: [],
     masterRef: null,
+    stateRevision: 1,
   };
   return cachedState;
 }
 
 function writeState(next: CollabPersistedState): void {
-  cachedState = next;
+  const stamped: CollabPersistedState = {
+    ...next,
+    stateRevision: (typeof next.stateRevision === 'number' ? next.stateRevision : 1) + 1,
+  };
+  cachedState = stamped;
   try {
     const dir = path.dirname(COLLAB_DATA_FILE);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
     const tmp = `${COLLAB_DATA_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf-8');
+    fs.writeFileSync(tmp, JSON.stringify(stamped, null, 2), 'utf-8');
     fs.renameSync(tmp, COLLAB_DATA_FILE);
+    cachedFileMtimeMs = fs.statSync(COLLAB_DATA_FILE).mtimeMs;
   } catch {
     // ignore disk error if ephemeral fs is read-only
   }
@@ -266,6 +319,7 @@ export function getCollabServerStatus(): CollabServerStatus {
   const hint = state.adminEmail
     ? state.adminEmail.replace(/(^.{2})[^@]*(@.*$)/, '$1***$2')
     : null;
+  const rev = typeof state.stateRevision === 'number' ? state.stateRevision : 1;
   return {
     adminConfigured: Boolean(envPass || state.adminPassHash || state.adminEmail),
     adminEmailHint: hint,
@@ -274,6 +328,7 @@ export function getCollabServerStatus(): CollabServerStatus {
     pendingCount,
     returnedCount,
     masterRefUpdatedAt: state.masterRef?.updatedAt || null,
+    revision: `${rev}:${state.users.length}:${pendingCount}:${returnedCount}:${state.masterRef?.updatedAt || ''}`,
   };
 }
 
@@ -828,6 +883,184 @@ export function reviewSubmissionsByAdmin(
   return {
     ok: true,
     updatedIds,
+    submissions: nextList,
+  };
+}
+
+function summarizeRowsQtyOrAmt(
+  entryKind: RbacEntryKind,
+  rows: Array<Record<string, unknown>>,
+  fallback: string
+): string {
+  if (rows.length === 0) return fallback;
+  if (entryKind === 'acc_bill') {
+    const total = rows.reduce((s, r) => s + (Number(r.amt) || 0), 0);
+    return `${rows.length}টি আইটেম · ${total.toLocaleString('en-US')} টাকা`;
+  }
+  const totalMt = rows.reduce((s, r) => s + (Number(r.allocationQty) || 0), 0);
+  return `${rows.length}টি রো · ${Number(totalMt.toFixed(4))} মে.টন`;
+}
+
+export function processSubmissionRowAction(
+  adminUser: CollabAuthUser,
+  submissionId: string,
+  params: {
+    action: 'save_edit' | 'approve_rows' | 'return_rows';
+    rowIndices?: number[];
+    reviewNote?: string;
+    category?: AllocationCategory;
+    memoNo?: string;
+    entryDate?: string;
+    summaryTitle?: string;
+    summaryQtyOrAmt?: string;
+    payload?: Record<string, unknown>;
+  }
+):
+  | {
+      ok: true;
+      submission: PendingEntrySubmission;
+      createdSplit?: PendingEntrySubmission;
+      submissions: PendingEntrySubmission[];
+    }
+  | { ok: false; error: string; status: number } {
+  const state = readState();
+  const target = state.submissions.find((s) => s.id === submissionId);
+  if (!target) {
+    return { ok: false, error: 'এন্ট্রিটি খুঁজে পাওয়া যায়নি।', status: 404 };
+  }
+  if (target.status === 'approved' && params.action !== 'save_edit') {
+    return { ok: false, error: 'অনুমোদিত এন্ট্রিতে এই কাজ করা যাবে না।', status: 400 };
+  }
+
+  const nowIso = new Date().toISOString();
+  const basePayload: Record<string, unknown> =
+    params.payload && typeof params.payload === 'object' ? { ...params.payload } : { ...target.payload };
+
+  const arrayKey: 'rows' | 'items' | null = Array.isArray(basePayload.rows)
+    ? 'rows'
+    : Array.isArray(basePayload.items)
+      ? 'items'
+      : null;
+
+  const currentArr = arrayKey
+    ? (basePayload[arrayKey] as Array<Record<string, unknown>>)
+    : null;
+
+  if (params.action === 'save_edit') {
+    const nextSummaryQtyOrAmt =
+      params.summaryQtyOrAmt !== undefined
+        ? params.summaryQtyOrAmt
+        : currentArr
+          ? summarizeRowsQtyOrAmt(target.entryKind, currentArr, target.summaryQtyOrAmt)
+          : target.summaryQtyOrAmt;
+    const updated: PendingEntrySubmission = {
+      ...target,
+      ...(params.category !== undefined ? { category: params.category } : {}),
+      ...(params.memoNo !== undefined ? { memoNo: String(params.memoNo).trim() } : {}),
+      ...(params.entryDate !== undefined ? { entryDate: String(params.entryDate).trim() } : {}),
+      ...(params.summaryTitle !== undefined ? { summaryTitle: String(params.summaryTitle).trim() } : {}),
+      summaryQtyOrAmt: nextSummaryQtyOrAmt,
+      payload: basePayload,
+      updatedAt: nowIso,
+      editRevision: (target.editRevision || 1) + 1,
+    };
+    const nextList = state.submissions.map((s) => (s.id === submissionId ? updated : s));
+    writeState({ ...state, submissions: nextList });
+    return { ok: true, submission: updated, submissions: nextList };
+  }
+
+  const idxSet = new Set(
+    Array.isArray(params.rowIndices)
+      ? params.rowIndices.filter((n) => Number.isInteger(n) && n >= 0)
+      : []
+  );
+
+  // Single-record OR full array action
+  if (!currentArr || currentArr.length === 0 || idxSet.size === 0 || idxSet.size >= currentArr.length) {
+    const isApprove = params.action === 'approve_rows';
+    const updated: PendingEntrySubmission = {
+      ...target,
+      ...(params.category !== undefined ? { category: params.category } : {}),
+      ...(params.memoNo !== undefined ? { memoNo: String(params.memoNo).trim() } : {}),
+      ...(params.entryDate !== undefined ? { entryDate: String(params.entryDate).trim() } : {}),
+      ...(params.summaryTitle !== undefined ? { summaryTitle: String(params.summaryTitle).trim() } : {}),
+      ...(params.summaryQtyOrAmt !== undefined
+        ? { summaryQtyOrAmt: String(params.summaryQtyOrAmt).trim() }
+        : currentArr
+          ? { summaryQtyOrAmt: summarizeRowsQtyOrAmt(target.entryKind, currentArr, target.summaryQtyOrAmt) }
+          : {}),
+      payload: basePayload,
+      status: isApprove ? 'approved' : 'returned',
+      reviewedByEmail: adminUser.email,
+      reviewedAt: nowIso,
+      ...(isApprove ? { approvedAt: nowIso } : {}),
+      reviewNote: isApprove
+        ? params.reviewNote?.trim() || undefined
+        : params.reviewNote?.trim() || 'অনুগ্রহ করে তথ্য যাচাই করে সংশোধনপূর্বক পুনরায় পাঠান।',
+      updatedAt: nowIso,
+    };
+    const nextList = state.submissions.map((s) => (s.id === submissionId ? updated : s));
+    writeState({ ...state, submissions: nextList });
+    return { ok: true, submission: updated, submissions: nextList };
+  }
+
+  // Partial split on multi-row array
+  const selectedRows = currentArr.filter((_, idx) => idxSet.has(idx));
+  const remainingRows = currentArr.filter((_, idx) => !idxSet.has(idx));
+  const isApprove = params.action === 'approve_rows';
+
+  const splitPayload: Record<string, unknown> = {
+    ...basePayload,
+    [arrayKey!]: selectedRows,
+  };
+  const remPayload: Record<string, unknown> = {
+    ...basePayload,
+    [arrayKey!]: remainingRows,
+  };
+
+  if (selectedRows.length === 0) {
+    return { ok: false, error: 'অন্তত একটি সারি নির্বাচন করুন।', status: 400 };
+  }
+
+  const createdSplit: PendingEntrySubmission = {
+    ...target,
+    ...(params.category !== undefined ? { category: params.category } : {}),
+    ...(params.memoNo !== undefined ? { memoNo: String(params.memoNo).trim() } : {}),
+    ...(params.entryDate !== undefined ? { entryDate: String(params.entryDate).trim() } : {}),
+    id: `sub-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    status: isApprove ? 'approved' : 'returned',
+    summaryTitle: `${params.summaryTitle?.trim() || target.summaryTitle} (${selectedRows.length}টি)`,
+    summaryQtyOrAmt: summarizeRowsQtyOrAmt(target.entryKind, selectedRows, target.summaryQtyOrAmt),
+    payload: splitPayload,
+    reviewedByEmail: adminUser.email,
+    reviewedAt: nowIso,
+    ...(isApprove ? { approvedAt: nowIso } : {}),
+    reviewNote: isApprove
+      ? undefined
+      : params.reviewNote?.trim() || 'নির্বাচিত সারিগুলো সংশোধন করে পুনরায় পাঠান।',
+    submittedAt: target.submittedAt,
+    updatedAt: nowIso,
+  };
+
+  const updatedRemaining: PendingEntrySubmission = {
+    ...target,
+    ...(params.category !== undefined ? { category: params.category } : {}),
+    ...(params.memoNo !== undefined ? { memoNo: String(params.memoNo).trim() } : {}),
+    ...(params.entryDate !== undefined ? { entryDate: String(params.entryDate).trim() } : {}),
+    summaryQtyOrAmt: summarizeRowsQtyOrAmt(target.entryKind, remainingRows, target.summaryQtyOrAmt),
+    payload: remPayload,
+    updatedAt: nowIso,
+  };
+
+  const nextList = [
+    createdSplit,
+    ...state.submissions.map((s) => (s.id === submissionId ? updatedRemaining : s)),
+  ];
+  writeState({ ...state, submissions: nextList });
+  return {
+    ok: true,
+    submission: updatedRemaining,
+    createdSplit,
     submissions: nextList,
   };
 }

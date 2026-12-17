@@ -3374,12 +3374,301 @@ export function buildSyncBaselineMap(db: AllocationDatabase): Record<string, str
   return map;
 }
 
+type SyncCollectionDescriptor = {
+  prefix: string;
+  getArr: (db: AllocationDatabase) => unknown[];
+  getKeys: (item: unknown) => string[];
+};
+
+const SYNC_TOMBSTONE_DESCRIPTORS: SyncCollectionDescriptor[] = [
+  {
+    prefix: 'min',
+    getArr: (db) => db.ministryAllocations || [],
+    getKeys: (x) => {
+      const m = x as AllocationDatabase['ministryAllocations'][number];
+      return [m.id, m.memoNo ? `${m.category}::${normMemoNo(m.memoNo)}` : ''];
+    },
+  },
+  {
+    prefix: 'dc',
+    getArr: (db) => db.dcAllocations || [],
+    getKeys: (x) => {
+      const d = x as AllocationDatabase['dcAllocations'][number];
+      return [d.id, d.dcMemo ? `${d.category}::${normMemoNo(d.dcMemo)}` : ''];
+    },
+  },
+  {
+    prefix: 'dsub',
+    getArr: (db) => db.dealerSuballocations || [],
+    getKeys: (x) => [(x as AllocationDatabase['dealerSuballocations'][number]).id],
+  },
+  {
+    prefix: 'prj',
+    getArr: (db) => db.projects || [],
+    getKeys: (x) => {
+      const p = x as AllocationDatabase['projects'][number];
+      return [p.id, p.dcMemo && p.projectNo ? `${p.category}::${normMemoNo(p.dcMemo)}::${p.projectNo}` : ''];
+    },
+  },
+  {
+    prefix: 'usub',
+    getArr: (db) => db.unoSuballocations || [],
+    getKeys: (x) => [(x as AllocationDatabase['unoSuballocations'][number]).id],
+  },
+  {
+    prefix: 'dob',
+    getArr: (db) => db.doBooks || [],
+    getKeys: (x) => {
+      const b = x as AllocationDatabase['doBooks'][number];
+      return [b.id, `${b.bookNo}::${b.startPage}::${b.endPage}`];
+    },
+  },
+  {
+    prefix: 'doi',
+    getArr: (db) => db.doIssues || [],
+    getKeys: (x) => {
+      const d = x as AllocationDatabase['doIssues'][number];
+      return [d.id, d.doNo ? `${normDoNo(d.doNo)}::${d.category}` : ''];
+    },
+  },
+  {
+    prefix: 'chl',
+    getArr: (db) => db.challans || [],
+    getKeys: (x) => {
+      const c = x as ChallanRecord;
+      const n = normChallanNo(c.challanNo);
+      return [c.id, n ? `${n}::${c.challanType}` : ''];
+    },
+  },
+  {
+    prefix: 'fd',
+    getArr: (db) => db.foodDealers || [],
+    getKeys: (x) => {
+      const d = x as AllocationDatabase['foodDealers'][number];
+      return [d.id, `${normPersonName(d.dealerName)}::${normPersonName(d.unionName)}`];
+    },
+  },
+  {
+    prefix: 'od',
+    getArr: (db) => db.omsDealers || [],
+    getKeys: (x) => {
+      const d = x as AllocationDatabase['omsDealers'][number];
+      return [d.id, `${normPersonName(d.dealerName)}::${normPersonName(d.salesCenter || d.unionName)}`];
+    },
+  },
+  {
+    prefix: 'chm',
+    getArr: (db) => db.chairmen || [],
+    getKeys: (x) => {
+      const c = x as AllocationDatabase['chairmen'][number];
+      return [c.id, `${normPersonName(c.unionName)}::${normPersonName(c.chairmanName)}`];
+    },
+  },
+  {
+    prefix: 'fs',
+    getArr: (db) => db.fireServices || [],
+    getKeys: (x) => {
+      const f = x as AllocationDatabase['fireServices'][number];
+      return [f.id, normPersonName(f.officeName)];
+    },
+  },
+  {
+    prefix: 'ml',
+    getArr: (db) => db.millers || [],
+    getKeys: (x) => {
+      const m = x as AllocationDatabase['millers'][number];
+      return [m.id, `${normPersonName(m.millerName)}::${normPersonName(m.millName)}`];
+    },
+  },
+  {
+    prefix: 'rt',
+    getArr: (db) => db.rates || [],
+    getKeys: (x) => {
+      const r = x as AllocationDatabase['rates'][number];
+      return [r.category, r.id];
+    },
+  },
+  {
+    prefix: 'lsdS',
+    getArr: (db) => db.lsdReceiptSectors || [],
+    getKeys: (x) => {
+      const s = x as NonNullable<AllocationDatabase['lsdReceiptSectors']>[number];
+      return [s.id, `${s.commodity}::${s.name.trim()}`];
+    },
+  },
+  {
+    prefix: 'lsdK',
+    getArr: (db) => db.lsdKhamars || [],
+    getKeys: (x) => {
+      const k = x as NonNullable<AllocationDatabase['lsdKhamars']>[number];
+      return [k.id, k.khamarNo ? `${k.commodity}::${k.godownNo}::${k.khamarNo}::${k.receiptDate}` : ''];
+    },
+  },
+  {
+    prefix: 'lsdD',
+    getArr: (db) => db.lsdDeliveries || [],
+    getKeys: (x) => {
+      const d = x as NonNullable<AllocationDatabase['lsdDeliveries']>[number];
+      return [
+        d.id,
+        `${d.deliveryType || 'do'}::${d.deliveryDate}::${d.doId || d.vInvoiceNo || d.millName || d.doNo}::${roundKernel(d.totalRequestedQty)}::${d.createdAt}`,
+      ];
+    },
+  },
+  {
+    prefix: 'lsdE',
+    getArr: (db) => db.lsdEmptyBags || [],
+    getKeys: (x) => [(x as NonNullable<AllocationDatabase['lsdEmptyBags']>[number]).id],
+  },
+  {
+    prefix: 'accTx',
+    getArr: (db) => db.accountTransactions || [],
+    getKeys: (x) => [(x as NonNullable<AllocationDatabase['accountTransactions']>[number]).id],
+  },
+  {
+    prefix: 'accBg',
+    getArr: (db) => db.accountBudgets || [],
+    getKeys: (x) => {
+      const b = x as NonNullable<AllocationDatabase['accountBudgets']>[number];
+      return [b.id, `${b.fiscalYear}::${b.economicCode}`];
+    },
+  },
+  {
+    prefix: 'sl',
+    getArr: (db) => db.savedLetters || [],
+    getKeys: (x) => [(x as NonNullable<AllocationDatabase['savedLetters']>[number]).id],
+  },
+  {
+    prefix: 'oa',
+    getArr: (db) => db.officialArchives || [],
+    getKeys: (x) => [(x as NonNullable<AllocationDatabase['officialArchives']>[number]).id],
+  },
+  {
+    prefix: 'aSec',
+    getArr: (db) => db.accounts?.sectors || [],
+    getKeys: (x) => [(x as AccountsDataBundle['sectors'][number]).code],
+  },
+  {
+    prefix: 'aReg1',
+    getArr: (db) => db.accounts?.reg1 || [],
+    getKeys: (x) => [(x as AccountsDataBundle['reg1'][number]).id],
+  },
+  {
+    prefix: 'aBill',
+    getArr: (db) => db.accounts?.bills || [],
+    getKeys: (x) => [(x as AccountsDataBundle['bills'][number]).id],
+  },
+  {
+    prefix: 'aPm',
+    getArr: (db) => db.accounts?.payMaster || [],
+    getKeys: (x) => {
+      const p = x as AccountsDataBundle['payMaster'][number];
+      return [
+        `${bnToEnDigits(p.fy || '').trim()}::${p.id}`,
+        `${bnToEnDigits(p.fy || '').trim()}::${String(p.name || '').trim().toLowerCase()}`,
+      ];
+    },
+  },
+  {
+    prefix: 'aSal',
+    getArr: (db) => db.accounts?.salary || [],
+    getKeys: (x) => [(x as AccountsDataBundle['salary'][number]).id],
+  },
+  {
+    prefix: 'aKha',
+    getArr: (db) => db.accounts?.kha || [],
+    getKeys: (x) => {
+      const k = x as AccountsDataBundle['kha'][number];
+      return [k.id, `${k.fy}::${k.code}`];
+    },
+  },
+  {
+    prefix: 'aMexp',
+    getArr: (db) => db.accounts?.mexp || [],
+    getKeys: (x) => {
+      const m = x as AccountsDataBundle['mexp'][number];
+      return [m.id, `${m.fy}::${m.month}`];
+    },
+  },
+  {
+    prefix: 'aNotes',
+    getArr: (db) => db.accounts?.notes || [],
+    getKeys: (x) => {
+      const n = x as AccountsDataBundle['notes'][number];
+      return [n.id, `${n.fy}::${n.key}`];
+    },
+  },
+];
+
+export function syncDeletedTombstonesDelta(
+  prevDb: AllocationDatabase,
+  nextDb: AllocationDatabase,
+  deletedSyncKeys: Set<string>,
+  deletedChallanKeys: Set<string>
+): boolean {
+  let changed = false;
+
+  for (const desc of SYNC_TOMBSTONE_DESCRIPTORS) {
+    const prevArr = desc.getArr(prevDb);
+    const nextArr = desc.getArr(nextDb);
+    if (prevArr === nextArr) continue;
+
+    const nextKeySet = new Set<string>();
+    const nextChallanKeySet = new Set<string>();
+    for (let i = 0; i < nextArr.length; i++) {
+      const item = nextArr[i];
+      for (const k of desc.getKeys(item)) {
+        if (k) {
+          const full = `${desc.prefix}:${k}`;
+          nextKeySet.add(full);
+          if (deletedSyncKeys.delete(full)) changed = true;
+        }
+      }
+      if (desc.prefix === 'chl') {
+        const c = item as ChallanRecord;
+        const n = normChallanNo(c.challanNo);
+        const ck = n ? `${n}::${c.challanType}` : `id::${c.id}`;
+        nextChallanKeySet.add(ck);
+        if (deletedChallanKeys.delete(ck)) changed = true;
+      }
+    }
+
+    for (let i = 0; i < prevArr.length; i++) {
+      const item = prevArr[i];
+      const pKeys = desc
+        .getKeys(item)
+        .filter(Boolean)
+        .map((k) => `${desc.prefix}:${k}`);
+      if (pKeys.length > 0 && !pKeys.some((pk) => nextKeySet.has(pk))) {
+        for (const pk of pKeys) {
+          if (!deletedSyncKeys.has(pk)) {
+            deletedSyncKeys.add(pk);
+            changed = true;
+          }
+        }
+        if (desc.prefix === 'chl') {
+          const c = item as ChallanRecord;
+          const n = normChallanNo(c.challanNo);
+          const ck = n ? `${n}::${c.challanType}` : `id::${c.id}`;
+          if (!nextChallanKeySet.has(ck) && !deletedChallanKeys.has(ck)) {
+            deletedChallanKeys.add(ck);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  return changed;
+}
+
 export function mergeAllocationDatabasesThreeWay(
   localDb: AllocationDatabase,
   remoteDb: AllocationDatabase,
   baselineMap: Record<string, string> | null,
   opts?: {
     deletedChallanKeys?: Set<string>;
+    deletedSyncKeys?: Set<string>;
     respectLocalDeletions?: boolean;
     preferRemoteOnBothModified?: boolean;
   }
@@ -3392,6 +3681,7 @@ export function mergeAllocationDatabasesThreeWay(
   let importedFromRemoteCount = 0;
   const respectLocalDeletions = Boolean(opts?.respectLocalDeletions);
   const preferRemoteOnBoth = Boolean(opts?.preferRemoteOnBothModified);
+  const deletedSyncKeys = opts?.deletedSyncKeys;
 
   const mergeCollection = <T>(
     prefix: string,
@@ -3490,11 +3780,19 @@ export function mergeAllocationDatabasesThreeWay(
         const c = r as unknown as ChallanRecord;
         const n = normChallanNo(c.challanNo);
         const ck = n ? `${n}::${c.challanType}` : `id::${c.id}`;
-        if (opts?.deletedChallanKeys?.has(ck)) continue;
+        if (opts?.deletedChallanKeys?.has(ck)) {
+          needsPushBack = true;
+          continue;
+        }
       }
 
-      if (respectLocalDeletions && existedAtBaseline) {
-        // Existed at last sync and was explicitly deleted locally
+      const rKeys = getKeys(r).filter(Boolean);
+      const hasExplicitTombstone = Boolean(
+        deletedSyncKeys && rKeys.some((k) => deletedSyncKeys.has(`${prefix}:${k}`))
+      );
+
+      if (hasExplicitTombstone || (respectLocalDeletions && existedAtBaseline)) {
+        // Existed at last sync or was explicitly deleted offline/locally -> preserve local deletion
         needsPushBack = true;
         continue;
       }

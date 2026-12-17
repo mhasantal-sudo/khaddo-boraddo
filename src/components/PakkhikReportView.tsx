@@ -23,6 +23,8 @@ interface PakkhikReportViewProps {
   onSaveReportMemo: (key: string, no: string, date: string) => void;
   onEditTemplate: () => void;
   onSaveArchive?: (input: SaveArchiveInput) => SaveArchiveResult;
+  hideEditControls?: boolean;
+  unsignedMode?: boolean;
 }
 
 export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
@@ -30,6 +32,8 @@ export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
   onSaveReportMemo,
   onEditTemplate,
   onSaveArchive,
+  hideEditControls = false,
+  unsignedMode,
 }) => {
   const savedMemo = db.reportMemos?.['lsd-pakkhik'];
   const lsdSettings = db.lsdSettings || DEFAULT_LSD_SETTINGS;
@@ -219,14 +223,16 @@ export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onEditTemplate}
-              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
-            >
-              <Edit3 className="h-3.5 w-3.5 text-slate-600" />
-              <span>টেমপ্লেট এডিট</span>
-            </button>
+            {!hideEditControls && (
+              <button
+                type="button"
+                onClick={onEditTemplate}
+                className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
+              >
+                <Edit3 className="h-3.5 w-3.5 text-slate-600" />
+                <span>টেমপ্লেট এডিট</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -247,7 +253,7 @@ export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
               <span>{isExportingPdf ? 'তৈরি হচ্ছে...' : 'PDF'}</span>
             </button>
 
-            {onSaveArchive && (
+            {onSaveArchive && !hideEditControls && (
               <>
                 <button
                   type="button"
@@ -329,6 +335,7 @@ export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
         zoomPct={FIXED_REPORT_ZOOM_PCT}
         pagesContainerRef={pagesContainerRef}
         onPageCountChange={setPageCount}
+        unsignedMode={unsignedMode}
       />
     </div>
   );

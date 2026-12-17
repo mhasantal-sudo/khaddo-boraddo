@@ -12,6 +12,7 @@ import type {
   ReportTemplateConfig,
 } from '../types/allocation';
 import { formatBnDate, toBnDigits } from '../shared/bnUtils';
+import { useUnsignedReport } from '../shared/unsignedReportContext';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
 
@@ -342,6 +343,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
     },
     ref
   ) => {
+    const isUnsigned = useUnsignedReport();
     const isLandscape = template.orientation === 'landscape';
     const pageWidthPx = isLandscape ? 1123 : 794;
     const pageHeightPx = isLandscape ? 794 : 1123;
@@ -522,7 +524,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       Math.min(18, Math.round(Math.max(6.5, baseFontPt - 0.5) * tableScale * 10) / 10)
     );
 
-    const sigSrc = officer.signatureImageUrl || '/default-signature.png';
+    const sigSrc = isUnsigned ? '' : officer.signatureImageUrl || '/default-signature.png';
     const fallbackSigHeight =
       template.kind === 'register'
         ? (officer.registerSignatureHeightPx ?? 26)
@@ -532,10 +534,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       Math.min(120, Number(template.signatureHeightPx) || fallbackSigHeight)
     );
 
-    const [pageFitScale, setPageFitScale] = useState(1);
-    const [tableFitScale, setTableFitScale] = useState(1);
-    const [compactPadY, setCompactPadY] = useState<number>(() => (isLandscape ? 3.5 : 2.5));
-    const [compactPadX, setCompactPadX] = useState<number>(() => (isLandscape ? 4 : 1.5));
+    const [balancedScale, setBalancedScale] = useState(1);
     const fitAttemptRef = useRef(0);
     const zeroAllocKey = (zeroAllocationCategories || []).join(',');
     const fitResetKey = compactSinglePage
@@ -543,19 +542,33 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       : 'off';
     const lastAppliedResetKeyRef = useRef<string>(fitResetKey);
 
-    const activePageScale = compactSinglePage ? pageFitScale : 1;
-    const activeTableScale = compactSinglePage ? Math.min(pageFitScale, tableFitScale) : 1;
-    const fontPt = Math.max(5.5, Math.round(reqFontPt * activePageScale * 10) / 10);
-    const tableFontPt = Math.max(5.5, Math.round(reqTableFontPt * activeTableScale * 10) / 10);
+    const activeScale = compactSinglePage ? balancedScale : 1;
+    const defPadY = isLandscape ? 3.5 : 3.0;
+    const defPadX = isLandscape ? 4.5 : 2.5;
+    const compactPadY = Math.max(1.1, Math.round(defPadY * activeScale * 100) / 100);
+    const compactPadX = Math.max(0.8, Math.round(defPadX * activeScale * 100) / 100);
+    const compactLh = +(1.14 + 0.22 * activeScale).toFixed(2);
+    const effLogoPx = compactSinglePage
+      ? Math.max(20, Math.round((Number(officer.logoSizePx) || (template.kind === 'register' ? 44 : 54)) * activeScale))
+      : undefined;
+    const effSigHeight = compactSinglePage
+      ? Math.max(14, Math.round(sigHeight * activeScale))
+      : sigHeight;
+    const effSigWidth = compactSinglePage ? Math.max(130, Math.round(256 * activeScale)) : 256;
+    const bsp = (px: number) => `${Math.max(1, +(px * activeScale).toFixed(1))}px`;
+    const effBodyLh = compactSinglePage ? +(1.16 + 0.22 * activeScale).toFixed(2) : undefined;
+
+    const fontPt = Math.max(5.0, Math.round(reqFontPt * activeScale * 10) / 10);
+    const tableFontPt = Math.max(5.0, Math.round(reqTableFontPt * activeScale * 10) / 10);
     const effectiveTableFontPt = compactSinglePage ? tableFontPt : Math.max(6.5, tableFontPt);
     const effectiveTheadTopFontPt = compactSinglePage
       ? Math.max(
-          5.5,
-          Math.round(Math.max(reqFontPt - 0.5, reqTableFontPt - 0.2) * activeTableScale * 10) / 10
+          5.0,
+          Math.round(Math.max(reqFontPt - 0.5, reqTableFontPt - 0.2) * activeScale * 10) / 10
         )
       : Math.max(6.5, fontPt - 0.5);
     const effectiveTheadSubFontPt = compactSinglePage
-      ? Math.max(5.2, Math.round((reqTableFontPt - 0.8) * activeTableScale * 10) / 10)
+      ? Math.max(4.8, Math.round((reqTableFontPt - 0.8) * activeScale * 10) / 10)
       : Math.max(6, fontPt - 1);
 
     const uniqueMergedCells = useMemo(() => {
@@ -753,7 +766,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         }
       };
 
-      if (compactSinglePage && rows.length <= 30) {
+      if (compactSinglePage && rows.length <= 45) {
         computedPages.push({
           pageNumber: 1,
           hasDocHeader: true,
@@ -912,7 +925,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
     ]);
 
     useLayoutEffect(() => {
-      if (compactSinglePage && rows.length <= 30) return;
+      if (compactSinglePage && rows.length <= 45) return;
       const container = pagesContainerRef.current;
       if (!container || pages.length === 0) return;
       if (overflowFixCountRef.current >= 28) return;
@@ -1089,35 +1102,23 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
     }, [pages, compactSinglePage, rows.length]);
 
     useLayoutEffect(() => {
-      if (!compactSinglePage || rows.length > 30) {
-        if (pageFitScale !== 1) setPageFitScale(1);
-        if (tableFitScale !== 1) setTableFitScale(1);
+      if (!compactSinglePage || rows.length > 45) {
+        if (balancedScale !== 1) setBalancedScale(1);
         lastAppliedResetKeyRef.current = fitResetKey;
         fitAttemptRef.current = 0;
         return;
       }
 
-      const defY = isLandscape ? 3.5 : 2.5;
-      const defX = isLandscape ? 4 : 1.5;
-
       if (lastAppliedResetKeyRef.current !== fitResetKey) {
         lastAppliedResetKeyRef.current = fitResetKey;
         fitAttemptRef.current = 0;
-        if (
-          pageFitScale !== 1 ||
-          tableFitScale !== 1 ||
-          compactPadY !== defY ||
-          compactPadX !== defX
-        ) {
-          setPageFitScale(1);
-          setTableFitScale(1);
-          setCompactPadY(defY);
-          setCompactPadX(defX);
+        if (balancedScale !== 1) {
+          setBalancedScale(1);
           return;
         }
       }
 
-      if (fitAttemptRef.current >= 28) return;
+      if (fitAttemptRef.current >= 24) return;
 
       const container = pagesContainerRef.current;
       if (!container) return;
@@ -1149,42 +1150,24 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       }
       const vertOverflow = Math.ceil(naturalH - availH);
 
-      const minPadX = isLandscape ? 1.5 : 0.4;
-      if (horizOverflow > 1) {
-        if (compactPadX > minPadX) {
-          fitAttemptRef.current += 1;
-          setCompactPadX(Math.max(minPadX, Math.round((compactPadX - 0.4) * 100) / 100));
-          return;
-        }
-        if (tableFitScale > 0.55) {
-          fitAttemptRef.current += 1;
-          const step = horizOverflow > 24 ? 0.05 : 0.025;
-          setTableFitScale(Math.max(0.55, Math.floor((tableFitScale - step) * 1000) / 1000));
-          return;
-        }
-      }
-
-      if (vertOverflow > 1) {
-        if (compactPadY > 1) {
-          fitAttemptRef.current += 1;
-          setCompactPadY(Math.max(1, Math.round((compactPadY - 0.5) * 10) / 10));
-          return;
-        }
-        if (pageFitScale > 0.55) {
-          fitAttemptRef.current += 1;
-          const step = vertOverflow > 60 ? 0.05 : 0.025;
-          setPageFitScale(Math.max(0.55, Math.floor((pageFitScale - step) * 1000) / 1000));
-          return;
+      if ((horizOverflow > 1 || vertOverflow > 1) && balancedScale > 0.48) {
+        fitAttemptRef.current += 1;
+        const vFactor =
+          vertOverflow > 1
+            ? Math.max(0.76, Math.min(0.97, Math.sqrt(Math.max(80, availH - 2) / Math.max(1, naturalH))))
+            : 1;
+        const hFactor = horizOverflow > 20 ? 0.94 : horizOverflow > 1 ? 0.97 : 1;
+        const stepFactor = Math.min(vFactor, hFactor);
+        const nextScale = Math.max(0.48, Math.floor(balancedScale * stepFactor * 1000) / 1000);
+        if (nextScale < balancedScale - 0.002) {
+          setBalancedScale(nextScale);
         }
       }
     }, [
       compactSinglePage,
       isLandscape,
       fitResetKey,
-      pageFitScale,
-      tableFitScale,
-      compactPadY,
-      compactPadX,
+      balancedScale,
       pages,
       rows.length,
     ]);
@@ -1287,8 +1270,8 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                 }
                 .official-table--compact th,
                 .official-table--compact td {
-                  padding: var(--compact-pad-y, 2px) var(--compact-pad-x, 1.5px) !important;
-                  line-height: 1.22 !important;
+                  padding: var(--compact-pad-y, 3.5px) var(--compact-pad-x, 4px) !important;
+                  line-height: var(--compact-lh, 1.32) !important;
                   box-sizing: border-box !important;
                 }
               `;
@@ -1332,21 +1315,29 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         <OfficialDualLogoHeader
           officer={officer}
           mode={template.kind}
-          className={compactSinglePage ? 'mb-1' : 'mb-2'}
+          customSizePx={effLogoPx}
+          gapPx={compactSinglePage ? Math.max(6, Math.round(12 * activeScale)) : 12}
+          className=""
         >
-          <div className="text-center leading-snug">
+          <div
+            className="text-center"
+            style={{
+              marginBottom: bsp(5),
+              lineHeight: effBodyLh ?? 1.38,
+            }}
+          >
             {template.govLine && (
-              <div style={{ fontSize: `${fontPt + 0.5}pt` }} className="font-bold">
+              <div style={{ fontSize: `${+(fontPt + 0.5 * activeScale).toFixed(2)}pt` }} className="font-bold">
                 {toBnDigits(template.govLine)}
               </div>
             )}
             {template.office1 && (
-              <div style={{ fontSize: `${fontPt + 2}pt` }} className="font-bold">
+              <div style={{ fontSize: `${+(fontPt + 2 * activeScale).toFixed(2)}pt` }} className="font-bold">
                 {toBnDigits(template.office1)}
               </div>
             )}
             {template.office2 && (
-              <div style={{ fontSize: `${fontPt + 0.5}pt` }} className="font-semibold">
+              <div style={{ fontSize: `${+(fontPt + 0.5 * activeScale).toFixed(2)}pt` }} className="font-semibold">
                 {toBnDigits(template.office2)}
               </div>
             )}
@@ -1355,8 +1346,11 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
             )}
             {template.reportTitle && (
               <div
-                style={{ fontSize: `${fontPt + 1.5}pt` }}
-                className={`font-bold ${compactSinglePage ? 'mt-0.5' : 'mt-1.5'} inline-block border-b border-slate-800 px-3 pb-0.5`}
+                style={{
+                  fontSize: `${+(fontPt + 1.5 * activeScale).toFixed(2)}pt`,
+                  marginTop: bsp(4),
+                }}
+                className="font-bold inline-block border-b border-slate-800 px-3 pb-0.5"
               >
                 {toBnDigits(template.reportTitle)}
               </div>
@@ -1366,10 +1360,12 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
 
         {!(hideTopMemoRow ?? template.hideTopMemoRow) && (showRecipientBlock || memoNo !== undefined) && (
           <div
-            style={{ fontSize: `${fontPt}pt` }}
-            className={`flex justify-between items-baseline border-b border-slate-300 ${
-              compactSinglePage ? 'pb-0.5 mb-1' : 'pb-1 mb-2'
-            }`}
+            style={{
+              fontSize: `${fontPt}pt`,
+              paddingBottom: bsp(3),
+              marginBottom: bsp(6),
+            }}
+            className="flex justify-between items-baseline border-b border-slate-300"
           >
             <div>
               <span className="font-semibold">{template.memoLabel}</span>
@@ -1383,7 +1379,13 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         )}
 
         {(subjectResolved || template.subject) && (
-          <div style={{ fontSize: `${fontPt}pt` }} className={`${compactSinglePage ? 'mb-1' : 'mb-1.5'} leading-snug`}>
+          <div
+            style={{
+              fontSize: `${fontPt}pt`,
+              marginBottom: bsp(5),
+              lineHeight: effBodyLh ?? 1.38,
+            }}
+          >
             <span className="font-bold">বিষয়ঃ </span>
             <span>{renderBoxedBn(subjectResolved || template.subject)}</span>
           </div>
@@ -1391,8 +1393,12 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
 
         {showIntroBlock && (introResolved || template.introText) && (
           <div
-            style={{ fontSize: `${fontPt}pt` }}
-            className={`${compactSinglePage ? 'mb-1' : 'mb-2'} leading-snug text-justify whitespace-pre-line`}
+            style={{
+              fontSize: `${fontPt}pt`,
+              marginBottom: bsp(6),
+              lineHeight: effBodyLh ?? 1.38,
+            }}
+            className="text-justify whitespace-pre-line"
           >
             {renderBoxedBn(introResolved || template.introText)}
           </div>
@@ -1400,8 +1406,11 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
 
         {tableTopHeading && (
           <div
-            style={{ fontSize: `${fontPt + 0.5}pt` }}
-            className="text-center font-bold whitespace-nowrap mb-1.5 text-slate-950 font-nikosh"
+            style={{
+              fontSize: `${+(fontPt + 0.5 * activeScale).toFixed(2)}pt`,
+              marginBottom: bsp(5),
+            }}
+            className="text-center font-bold whitespace-nowrap text-slate-950 font-nikosh"
           >
             {toBnDigits(tableTopHeading)}
           </div>
@@ -1457,6 +1466,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
     );
 
     const renderSigBoxElement = (linesText: string) => {
+      if (isUnsigned) return null;
       const defaultOfficerSignText = [
         officer.officerName,
         officer.officerDesignation,
@@ -1466,22 +1476,31 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         .join('\n');
 
       return (
-        <div className="w-64 text-center shrink-0">
+        <div style={{ width: `${effSigWidth}px` }} className="text-center shrink-0">
           {template.showSignature && sigSrc && (
-            <div className="flex justify-center items-end mb-0.5" style={{ minHeight: `${sigHeight}px` }}>
+            <div
+              className="flex justify-center items-end"
+              style={{ minHeight: `${effSigHeight}px`, marginBottom: bsp(2) }}
+            >
               <img
                 src={sigSrc}
                 alt="স্বাক্ষর"
                 crossOrigin="anonymous"
                 style={{
-                  maxHeight: `${sigHeight}px`,
-                  maxWidth: `${Math.max(150, Math.min(280, Math.round(sigHeight * 4.4)))}px`,
+                  maxHeight: `${effSigHeight}px`,
+                  maxWidth: `${Math.max(115, Math.min(280, Math.round(effSigHeight * 4.4)))}px`,
                   objectFit: 'contain',
                 }}
               />
             </div>
           )}
-          <div className="border-t border-slate-700 pt-1 font-semibold whitespace-pre-line leading-tight">
+          <div
+            className="border-t border-slate-700 font-semibold whitespace-pre-line"
+            style={{
+              paddingTop: bsp(3),
+              lineHeight: effBodyLh ?? 1.28,
+            }}
+          >
             {toBnDigits(linesText || defaultOfficerSignText)}
           </div>
         </div>
@@ -1489,7 +1508,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
     };
 
     const renderFooterMainBlock = (isMeasure = false) => {
-      const showSigArea = showOfficerSignatureBlock;
+      const showSigArea = !isUnsigned && showOfficerSignatureBlock;
       const isCopyEnabled = showCopyBlock ?? template.showCopyBlock;
       const effectiveCopyList = (copyListResolved ?? template.copyList ?? '').trim();
       const showCopyArea = Boolean(isCopyEnabled && effectiveCopyList.length > 0);
@@ -1504,14 +1523,18 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
 
       const sigBox = showSigArea ? renderSigBoxElement(template.signLines) : null;
       const recipientBox = showRecipientArea ? (
-        <div className="text-left leading-snug whitespace-pre-line max-w-[55%]">
+        <div
+          className="text-left whitespace-pre-line max-w-[55%]"
+          style={{ lineHeight: effBodyLh ?? 1.38 }}
+        >
           <div className="font-semibold">প্রাপক,</div>
           <div className="pl-4">{toBnDigits(template.recipientLines)}</div>
         </div>
       ) : null;
       const sigAndRecipientRow = (recipientBox || sigBox) && (
         <div
-          className={`flex items-end gap-6 ${
+          style={{ gap: bsp(18) }}
+          className={`flex items-end ${
             recipientBox && sigBox
               ? 'justify-between'
               : sigBox
@@ -1527,11 +1550,21 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       return (
         <div
           {...(isMeasure ? { 'data-measure': 'footer-main' } : {})}
-          style={{ fontSize: `${fontPt}pt` }}
-          className={`${compactSinglePage ? 'mt-3 pt-1' : 'mt-3.5 pt-1.5'} font-nikosh text-slate-950`}
+          style={{
+            fontSize: `${fontPt}pt`,
+            marginTop: bsp(12),
+            paddingTop: bsp(4),
+          }}
+          className="font-nikosh text-slate-950"
         >
           {resolvedConditions && (
-            <div className="mb-2.5 leading-snug text-left whitespace-pre-line">
+            <div
+              style={{
+                marginBottom: bsp(8),
+                lineHeight: effBodyLh ?? 1.38,
+              }}
+              className="text-left whitespace-pre-line"
+            >
               {renderBoxedBn(resolvedConditions)}
             </div>
           )}
@@ -1540,8 +1573,12 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
 
           {includeNoteHere && (
             <div
-              style={{ fontSize: `${Math.max(6, fontPt - 0.5)}pt` }}
-              className="mt-2 pt-1 border-t border-slate-300 text-center text-slate-700"
+              style={{
+                fontSize: `${Math.max(4.8, +(fontPt - 0.5 * activeScale).toFixed(2))}pt`,
+                marginTop: bsp(7),
+                paddingTop: bsp(3),
+              }}
+              className="border-t border-slate-300 text-center text-slate-700"
             >
               {toBnDigits(template.footerNote)}
             </div>
@@ -1561,7 +1598,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       }
 
       const copySigBox =
-        template.showCopySignature !== false
+        !isUnsigned && template.showCopySignature !== false
           ? renderSigBoxElement(template.copySignLines || template.signLines)
           : null;
 
@@ -1577,12 +1614,26 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       return (
         <div
           {...(isMeasure ? { 'data-measure': 'footer-copy' } : {})}
-          style={{ fontSize: `${fontPt}pt` }}
-          className={`${compactSinglePage ? 'mt-1.5' : 'mt-3'} font-nikosh text-slate-950`}
+          style={{
+            fontSize: `${fontPt}pt`,
+            marginTop: bsp(10),
+          }}
+          className="font-nikosh text-slate-950"
         >
-          <div className="leading-snug text-left space-y-1.5">
+          <div
+            className="text-left"
+            style={{
+              lineHeight: effBodyLh ?? 1.38,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: bsp(5),
+            }}
+          >
             {template.showCopyMemo !== false && (
-              <div className="flex justify-between items-baseline border-t border-slate-300 pt-1.5 pb-0.5">
+              <div
+                style={{ paddingTop: bsp(5), paddingBottom: bsp(2) }}
+                className="flex justify-between items-baseline border-t border-slate-300"
+              >
                 <div>
                   {customCopyMemo ? (
                     <span className="font-semibold">{renderBoxedBn(resolvedCustomCopyMemo)}</span>
@@ -1601,10 +1652,13 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
             )}
 
             <div>
-              <div className="font-bold underline mb-0.5">
+              <div className="font-bold underline" style={{ marginBottom: bsp(2) }}>
                 {toBnDigits(template.copyTitle)}
               </div>
-              <ol className="list-none space-y-0.5 pl-1">
+              <ol
+                className="list-none pl-1"
+                style={{ display: 'flex', flexDirection: 'column', gap: bsp(1.5) }}
+              >
                 {effectiveCopyList
                   .split('\n')
                   .map((l) => l.trim())
@@ -1617,13 +1671,21 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               </ol>
             </div>
 
-            {copySigBox && <div className="flex justify-end pt-1.5">{copySigBox}</div>}
+            {copySigBox && (
+              <div className="flex justify-end" style={{ paddingTop: bsp(5) }}>
+                {copySigBox}
+              </div>
+            )}
           </div>
 
           {hasFooterNote && (
             <div
-              style={{ fontSize: `${Math.max(6, fontPt - 0.5)}pt` }}
-              className="mt-2 pt-1 border-t border-slate-300 text-center text-slate-700"
+              style={{
+                fontSize: `${Math.max(4.8, +(fontPt - 0.5 * activeScale).toFixed(2))}pt`,
+                marginTop: bsp(7),
+                paddingTop: bsp(3),
+              }}
+              className="border-t border-slate-300 text-center text-slate-700"
             >
               {toBnDigits(template.footerNote)}
             </div>
@@ -1773,6 +1835,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               ? ({
                   '--compact-pad-y': `${compactPadY}px`,
                   '--compact-pad-x': `${compactPadX}px`,
+                  '--compact-lh': `${compactLh}`,
                 } as React.CSSProperties)
               : {}),
           }}
@@ -2084,6 +2147,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                 ? ({
                     '--compact-pad-y': `${compactPadY}px`,
                     '--compact-pad-x': `${compactPadX}px`,
+                    '--compact-lh': `${compactLh}`,
                   } as React.CSSProperties)
                 : {}),
             }}
@@ -2302,8 +2366,11 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                 </div>
 
                 <div
-                  style={{ fontSize: `${Math.max(6, fontPt - 1.5)}pt` }}
-                  className="pt-1.5 border-t border-slate-200 flex justify-between items-center text-slate-500 shrink-0 bg-white"
+                  style={{
+                    fontSize: `${Math.max(4.8, +((fontPt - 1.5 * activeScale)).toFixed(2))}pt`,
+                    paddingTop: bsp(5),
+                  }}
+                  className="border-t border-slate-200 flex justify-between items-center text-slate-500 shrink-0 bg-white"
                 >
                   <span>{toBnDigits(template.office1)}, {toBnDigits(template.office2)}</span>
                   <span className="font-semibold text-slate-700">

@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
   Edit3,
+  ExternalLink,
   KeyRound,
   Lock,
   Plus,
@@ -81,23 +82,77 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
   const [uNote, setUNote] = useState('');
 
   const isAdminUnlocked = collabUser?.role === 'admin';
+  const lastRevRef = useRef<string>('');
 
-  const refreshData = useCallback(async () => {
-    try {
-      const st = await fetchCollabStatus();
-      setStatus(st);
-      if (isAdminUnlocked) {
-        const list = await listAdminUsers();
-        setUsers(list);
+  const refreshData = useCallback(
+    async (forceAdminUnlocked?: boolean) => {
+      const unlocked = forceAdminUnlocked ?? isAdminUnlocked;
+      try {
+        const st = await fetchCollabStatus();
+        lastRevRef.current = st.revision || `${st.entryUserCount}:${st.pendingCount}`;
+        setStatus(st);
+        if (unlocked) {
+          const list = await listAdminUsers();
+          setUsers(list);
+          setStatus((prev) =>
+            prev
+              ? { ...prev, entryUserCount: Math.max(prev.entryUserCount, list.length) }
+              : prev
+          );
+        }
+      } catch (err) {
+        if (unlocked) {
+          setFeedback({
+            type: 'err',
+            text:
+              err instanceof Error
+                ? err.message
+                : 'সার্ভার থেকে এন্ট্রি ইউজার তালিকা রিফ্রেশ করা যায়নি।',
+          });
+        }
       }
-    } catch {
-      // silent
-    }
-  }, [isAdminUnlocked]);
+    },
+    [isAdminUnlocked]
+  );
 
   useEffect(() => {
     void refreshData();
   }, [refreshData]);
+
+  // Live background sync so new submissions or edits appear without manual refresh
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      if (!active || document.visibilityState !== 'visible') return;
+      try {
+        const st = await fetchCollabStatus();
+        if (!active) return;
+        const rev = st.revision || `${st.entryUserCount}:${st.pendingCount}`;
+        if (rev !== lastRevRef.current) {
+          lastRevRef.current = rev;
+          setStatus(st);
+          if (isAdminUnlocked) {
+            const list = await listAdminUsers();
+            if (active) setUsers(list);
+          }
+        }
+      } catch {
+        // ignore transient offline checks
+      }
+    };
+    const onWake = () => {
+      if (document.visibilityState === 'visible') void poll();
+    };
+    window.addEventListener('focus', onWake);
+    document.addEventListener('visibilitychange', onWake);
+    const id = window.setInterval(() => void poll(), 5000);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onWake);
+      window.clearInterval(id);
+    };
+  }, [isAdminUnlocked]);
 
   useEffect(() => {
     if (googleEmail && !adminEmailInput) {
@@ -141,7 +196,7 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
       }
       onAdminSessionChanged?.();
       setFeedback({ type: 'ok', text: 'অ্যাডমিন প্যানেল আনলক হয়েছে এবং মাস্টার ডেটা সিঙ্ক হয়েছে।' });
-      await refreshData();
+      await refreshData(true);
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -165,7 +220,7 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
       }
       onAdminSessionChanged?.();
       setFeedback({ type: 'ok', text: 'Google অ্যাকাউন্ট দিয়ে অ্যাডমিন সেশন চালু হয়েছে।' });
-      await refreshData();
+      await refreshData(true);
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -260,7 +315,7 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
     setFeedback(null);
     try {
       if (editingUserId) {
-        await updateAdminUser(editingUserId, {
+        const updated = await updateAdminUser(editingUserId, {
           name: uName,
           email: uEmail,
           ...(uPassword.trim() ? { password: uPassword.trim() } : {}),
@@ -270,9 +325,10 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
           allowedCategories: uCategories,
           note: uNote,
         });
+        setUsers((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
         setFeedback({ type: 'ok', text: `ইউজার "${uName}"-এর তথ্য ও অনুমতি হালনাগাদ হয়েছে।` });
       } else {
-        await createAdminUser({
+        const created = await createAdminUser({
           name: uName,
           email: uEmail,
           password: uPassword,
@@ -281,6 +337,13 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
           permissions: uPerms,
           allowedCategories: uCategories,
           note: uNote,
+        });
+        setUsers((prev) => {
+          const next = [created, ...prev.filter((item) => item.id !== created.id)];
+          setStatus((st) =>
+            st ? { ...st, entryUserCount: Math.max(st.entryUserCount, next.length) } : st
+          );
+          return next;
         });
         setFeedback({
           type: 'ok',
@@ -294,7 +357,7 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
       } catch {
         // non-fatal background master ref sync
       }
-      await refreshData();
+      await refreshData(true);
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -309,8 +372,9 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
     setLoading(true);
     setFeedback(null);
     try {
-      await updateAdminUser(u.id, { isActive: !u.isActive });
-      await refreshData();
+      const updated = await updateAdminUser(u.id, { isActive: !u.isActive });
+      setUsers((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      await refreshData(true);
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -326,8 +390,13 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
     setFeedback(null);
     try {
       await deleteAdminUser(u.id);
+      setUsers((prev) => {
+        const next = prev.filter((item) => item.id !== u.id);
+        setStatus((st) => (st ? { ...st, entryUserCount: next.length } : st));
+        return next;
+      });
       setFeedback({ type: 'ok', text: `"${u.name}" অ্যাকাউন্ট মুছে ফেলা হয়েছে।` });
-      await refreshData();
+      await refreshData(true);
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -345,6 +414,9 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
       ? window.location.origin
       : LIVE_PWA_APP_URL;
   const shareEntryAppUrl = `${shareAppUrl.replace(/\/+$/, '')}/entry.html`;
+  const displayedUserCount = isAdminUnlocked
+    ? Math.max(users.length, status?.entryUserCount ?? 0)
+    : (status?.entryUserCount ?? 0);
 
   return (
     <div className="space-y-4">
@@ -366,7 +438,7 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-bold text-slate-700">
-            ইউজার: {toBnDigits(status?.entryUserCount ?? users.length)} জন
+            ইউজার: {toBnDigits(displayedUserCount)} জন
           </span>
           <span className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 font-bold text-amber-800">
             পেন্ডিং: {toBnDigits(status?.pendingCount ?? 0)}টি
@@ -475,10 +547,19 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={shareEntryAppUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-xs font-extrabold text-white cursor-pointer"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>এন্ট্রি অ্যাপ ওয়েব খুলুন</span>
+              </a>
               <button
                 type="button"
                 onClick={() => setShowEntryApkModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 px-3 py-2 text-xs font-extrabold text-white cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-800 hover:bg-emerald-900 px-3 py-2 text-xs font-extrabold text-white cursor-pointer"
               >
                 <Smartphone className="h-3.5 w-3.5" />
                 <span>এন্ট্রি অ্যাপ APK ও GitHub পুশ</span>
@@ -510,8 +591,13 @@ export const AdminAccessPanel: React.FC<AdminAccessPanelProps> = ({
             </div>
           </div>
 
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-[11px] text-emerald-950 leading-relaxed">
-            <strong>স্বয়ংক্রিয় অ্যাক্সেস সিঙ্ক:</strong> মূল অ্যাপের (এমনকি ফোনে আগে থেকে ইনস্টল করা মূল APK থেকেও) অ্যাডমিন প্যানেল থেকে এন্ট্রি ইউজারের শাখা, কাজের ধাপ বা খাত পরিবর্তন করলে তা সাথে সাথে স্বতন্ত্র এন্ট্রি অ্যাপে (<code className="font-mono font-bold">com.foodalloc.entry</code>) অটোমেটিক্যালি কার্যকর ও প্রদর্শিত হবে।
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-[11px] text-emerald-950 leading-relaxed space-y-1">
+            <div>
+              <strong>স্বয়ংক্রিয় রিয়েল-টাইম লিংক ও অ্যাক্সেস সিঙ্ক:</strong> এখান থেকে তৈরি যেকোনো এন্ট্রি ইউজার আইডি দিয়ে এন্ট্রি অ্যাপ (<code className="font-mono font-bold">/entry.html</code> বা <code className="font-mono font-bold">com.foodalloc.entry</code>) থেকে লগইন করে এন্ট্রি পাঠালে তা সাথে সাথে (স্বয়ংক্রিয় রিফ্রেশে) মূল অ্যাপের উপরের <strong>অনুমোদন</strong> বাটনে শো করবে।
+            </div>
+            <div className="text-[10.5px] text-emerald-900">
+              <strong>সংযুক্ত সার্ভার:</strong> <code className="font-mono">{shareEntryAppUrl}</code>
+            </div>
           </div>
 
           {/* Create / Edit Entry User Form */}
